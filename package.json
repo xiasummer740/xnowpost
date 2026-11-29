@@ -15,6 +15,7 @@
     "dev:engine:post": "node src/index.js --post-only",
     "build": "vite build",
     "package": "npm run verify && node scripts/package.mjs",
+    "release": "node scripts/check-release.mjs",
     "collect": "node src/collector/index.js",
     "report": "node src/analyzer/daily.js",
     "test": "node --test tests/unit/*.test.js",
