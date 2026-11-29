@@ -5,6 +5,53 @@
 >
 > git 提醒：HEAD 停在 `1.2.18`，工作区已到 `1.6.0`（55 改 + 83 未跟踪）。**别 `git checkout -- .` / `git stash`**。
 
+## 🚨 第一铁律：真实链路验证（2026-11-14 用户强制要求）
+
+用户原话：「每次解决完问题后，都要前端窗口或者浏览器，真实验证整条链路，截图确认真实结果已解决，
+确保真实操作没有问题……这个要求适用本机所有项目包括后续新建项目」
+
+**编译通过不算解决，日志说成功不算解决，我自己看到截图里的正确结果才算解决。**
+
+交付前五步，缺一步等于没做完：
+1. **重新打包 + 部署 + 重启**（只改源码不部署 = 测的是旧代码）
+2. **真实操作走完整链路**（点那个按钮 / 跑那条命令 / 开真浏览器）
+3. **截图**（界面、浏览器窗口、或生成物抽帧）
+4. **自己看图确认**（结果出现、文案对、无报错红字、无错位）
+5. **截图给用户看**
+
+本项目验证命令：
+```powershell
+# 界面：打包 → 部署 → 重启 → 点导航 → 截图
+npm run package
+robocopy release\win-unpacked E:\software\XNOWPost /MIR /XD "E:\software\XNOWPost\import"
+Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+Start-Process E:\software\XNOWPost\XNOWPost.exe
+pwsh -NoProfile -File scripts\win-shot.ps1 -ClickX 52 -ClickY 154    # 点导航（账号页）
+pwsh -NoProfile -File scripts\win-shot.ps1 -Out output\shot.png      # 截图
+# 浏览器：真窗口截图，不看返回值（参考 scripts\_shot-ins09.mjs 的 page.screenshot() 落盘）
+# 生成物：ffmpeg -y -ss 1 -i video.mp4 -frames:v 1 frame.png 然后直接看画面
+# 任何 HTTP 服务（哪怕"没有界面"）：浏览器 headless 打开 URL 截图 —— 2026-11-14 用户提醒
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless=new `
+  --disable-gpu --hide-scrollbars --window-size=1280,860 `
+  --screenshot="F:\summer\vs-code\xnowpost\output\api.png" "http://127.0.0.1:8000/api/v1/profiles"
+```
+
+### ⚠️「截图」只认**前端界面**（2026-11-14 祥哥纠正：「我要的是前端截图，不是其它的」）
+
+**算数**：XNOWPost 应用窗口（`win-shot.ps1`）、浏览器渲染的网页（`page.screenshot()`）、生成的图片/视频抽帧。
+**不算**：API 返回的 JSON 文本、日志、命令行输出、落盘 JSON —— 这些只能当**辅助证据**，
+不能替代界面截图。判断标准：**祥哥看一眼就能确认"界面上确实对了"**。
+
+服务真没 UI → **给它做个能看的页面**，而不是拿 JSON 交差。
+
+（上面那条 Edge headless 命令仍然有用 —— 但要用它打开**页面**，不是打开 API 端点截 JSON。
+本项目曾用截图法发现"所有 Ins 环境 `timezone: null`"，那次是辅助证据的价值，不是前端截图。）
+
+**本项目已踩过三次同类事故**（都是"以为好了其实没验"）：
+- `job is not defined`：`node --check` + `vite build` 全过，点「保存全部」才炸
+- 健康体检"没反应"：其实是首次测 18 个 IP 要 37 秒 + 我那次点击坐标偏了
+- Ins 养号解析修完没打包就测试：白等 3 分钟，记录仍是 `accounts=0`
+
 ## 界面：一套设计变量 + 一套通用组件类（新页面必须遵守）
 - 变量和通用 class 全在 `src/renderer/styles/theme.css`（`main.js` 里 import，全局生效）。
 - **颜色只留一个品牌色** `--brand: #FF2E5B`（TikTok 粉）；`--ok/--warn/--danger` **只用来表示状态**，
@@ -85,6 +132,44 @@
   挂在循环外面，渲染时报 `Cannot read properties of undefined (reading 'file')` → **整个首页白屏**
   （侧栏还在，内容区全空）。排查手段：`XNOWPost.exe --remote-debugging-port=9223` +
   `node scripts/_probe-console.mjs 9223`（Node 24 自带 WebSocket，直连 CDP 抓渲染进程报错）。
+
+### 逐号结论必须**流式**收，不能事后扫缓冲（2026-11-03 v1.9.13）
+- 现象：首页「已完成任务」表里 11-02 / 11-03 两轮批量都显示「这轮没记逐号结论」，
+  而日志里 `✅ 批量 · 账号 01（1/11） 完成 … 11（11/11）` 11 条一条不少。
+- 根因：调度器 `captureLines` 只留最近 **400** 行（开头固定 40 行）。批量轮一个号就几百行
+  （配音/生图/上传每步都打日志），前几个号的完成行早被滚动淘汰 → 收尾
+  `parseAccountResults(captureLines)` 拿到空数组。11-01 那轮能出来纯粹是每号输出更短。
+- 现在：`src/run-accounts.js#createAccountCollector()`，`executeJob()` 每轮新建，
+  `forward()` 里**边转发边收**（和 `runCounters` 同一处），收尾用 `collector.list()`；
+  流式一条都没收到才退回扫缓冲行。**别再事后从 captureLines 里解析逐号结论。**
+- 单测里留了对照断言：同样的行只留最后 400 行 → 只剩 `TK11` 一条。改这块先跑那条。
+
+### 缺的号必须画出来，不能静默消失（2026-11-03 v1.9.14）
+- 用户口径：「还有其它账号呢，什么状态也没说呀」——14:00 养号实际是 11 个号、日志 11 条结论齐全，
+  记录里只有 8 个（上面那条 400 行缓冲的化石），表格就只画 8 个 chip。
+  **少的那几个号既不画也不说，用户无法区分「没让它跑」和「跑了但记录丢了」。**
+- 现在轮次记录带 `planned`（`buildRunRecord` 的新字段，由 `scheduler.js#plannedEnvs(job)`
+  按 job 的账号配置 + `resolveEnvs()` 算出），`runs:recent` 透传，界面用
+  `src/run-accounts.js#mergePlannedAccounts(accounts, planned)` 补位：缺的号画成**虚线灰牌**
+  （`.acc-chip.lv-none`），展开明细多一行「计划覆盖 N 个号，其中 M 个没有结论（TK01、TK02）
+  ——记录里没落地，不代表它们失败」，「账号」列文案变成 `11 个号 · 缺 3`。
+- **`r.accounts` = 有结论的号；`r.chips` = 这一排要画的号**（`loadRuns()` 里算好）。改渲染别搞混。
+- `planned` 只从 v1.9.14 起写入，老记录没有这个字段就按 `accounts` 数显示，**不虚构"缺号"**。
+- `scripts/backfill-run-accounts.mjs` 已改成**按环境合并**（已有的优先、只补缺的）：
+  以前是「有结论就整条跳过」，所以被 400 行缓冲挤掉的号永远补不回来。
+
+### `forward()` 只转发**子进程 stdout**（2026-11-04 v1.9.15）
+- 用户口径：「怎么这里发布了 又不显示状态呀」——07:00 批量生成+发布 11 个号全成功、
+  日志 11 条 `✅ 批量 · 账号 NN 完成`，首页那轮却写着「11 个号 · 缺 11」+ 一排灰牌。
+- 根因：那些 `🚀/✅ 批量 · 账号 NN（N/M） …` 行是**调度器自己 `log()` 打的汇总行**，
+  不进 `forward()`、也不进 `captureLines` → 流式收集一条也收不到（`accounts=0`）。
+  这和「400 行缓冲淘汰」是两个不同的坑；养号/采集能正常，是因为它们把全部号跑在**同一个子进程**里。
+- 现在：`createAccountCollector()` 有 **`set(env, level, text)`**，批量分支每号跑完（含"未登录跳过"）
+  自己登记结论。**以后凡是要"每号一条"的轮次，只要那行不是子进程输出，就必须显式 set。**
+- 显示层同步修正：`mergePlannedAccounts()` 返回 `{ rows, missing, empty }`，
+  **一条结论都没有时 `rows=[]`**（界面说「N 个号 · 没记逐号结论」），只有"部分缺"才铺灰牌 ——
+  否则 11 个灰牌 + 结果「全部成功」看着自相矛盾。单号生成轮（mode 非 warmup/batch/collect）仍显示「仅生成」。
+
 ## 账号页（批量登录的界面入口）
 - `src/renderer/views/Accounts.vue`（路由 `/accounts`）读三个来源：
   FoxProfile `GET /profiles`（环境/代理）、`GET /profiles/{env}/cookies?format=json`（登录态）、
@@ -296,6 +381,15 @@
   "`allResults.length === 0` 就抛错"的守卫 → 覆盖 `collect-meta.json` 时间戳 → 界面显示
   "今天已采集"而 `analytics.db` 当天 0 行。**判有效数据的口径：至少一个 `Number.isFinite` 的数字**
   （0 是有效值：0 播放是真话）。
+- **`page.evaluate()` 返回 undefined ≠ 页面结构变了**（2026-11-03 v1.9.13）：
+  `foxpw.evaluate()` 是 `return d?.result` —— FoxProfile 的 `/page/evaluate` 响应里只要没有
+  `result`（页面正在跳转 / 控制通道刚就绪 / 脚本内部抛错被吞）拿到的就是 `undefined`，
+  于是 `readDashboard()` 下一行 `raw.url` 直接炸成
+  `Cannot read properties of undefined (reading 'url')`，日志里完全看不出这是"读页面失败"。
+  现在 `src/collector/scrapers/login.js` 先判空 → 1.5 秒后**重试一次** → 仍空才抛
+  「页面读取为空：evaluate 没返回结果…」（带原始原因，503 / ECONNREFUSED 都看得见）。
+  TikTok / Instagram 共用这一个函数；单测 `tests/unit/login-read-dashboard.test.js` 里
+  「正常页面只调一次 evaluate」那条守着"别给每个号凭空加 1.5 秒"。
 - **三种"没数据"必须分开报**（处置完全不同，别混成一句"页面结构可能已变化"）：
   1. `数据不足`：TikTok Studio 分析页五个 KPI 全是 `--` 占位（`looksInsufficient()`，账号还没数据）
      → 退出码 **2**，调度器 `runWithRetry` 见到 2 就记
@@ -358,6 +452,30 @@
   北京时间 00:00–08:00 会把当天日志写进前一天的文件，和调度器的命名对不上。
 - 一天能写 6000+ 行：全部行视图默认只渲染最近 2000 行 + 「显示更早 2000 行」按钮，
   别一次性全塞进 DOM（分组视图只渲染 11 行标题，不受影响）。
+
+### 日志页要说人话（2026-11-29 用户口径「作为小白普通人来讲，我看不懂」）
+
+原来一轮显示 `2026-11-29 07:05:37 批量 · 账号 INS10（3/3）✅成功 ⏱2分36秒 👤INS10 💰¥0.0324 ⚠️3 229行`
+—— 七个字段全是机器口径，老板看不懂也不该看懂。现在展示层单拆一层
+（`src/renderer/lib/log-runs.js` 的 `humanDuration / friendlyTitle / costText / summarizeRuns`），
+**`formatDuration` 保持秒级精度不动**（排障和单测还在用），日志原文一个字不改：
+
+| 原来 | 现在 | 口径 |
+|---|---|---|
+| 共 1172 行 | 跑了 4 轮任务 · ✅ 4 轮成功 · 另有 1 条启动杂项 | **行数是开发指标**，普通人只关心成没成 |
+| 2026-11-29 07:05:37 | 07:05 | 日期由顶部日期选择器负责，不是今天的才带「月-日」 |
+| ⏱ 2 分 36 秒 | 用了 3 分钟 | 精确到秒只会让人自己换算 |
+| 💰 ¥0.0324 | ¥0.03（<1 分钱说「不到 1 分钱」） | 四位小数没人读得下去 |
+| ⚠️ 3 | ⚠️ 3 条提醒 | 裸数字不知道是啥 |
+| 229 行 | 展开后才显示「229 行原始日志」 | 折叠时是纯噪音 |
+| 启动 / 配置（不属于任何一轮任务）· 杂项 | 应用启动 · 开机配置 | 括号里的解释是写给程序员的；这组也不显示耗时/账号/花费 |
+| 筛选「成功/错误/警告」 | 「❌ 只看失败 / ⚠️ 只看提醒 / ✅ 只看成功」 | 说清是**筛**不是状态，且用「失败」不用「错误」 |
+| 来源「应用 / 调度」常驻 | 只在「📜 原始日志」视图出现 | 分组视图用不上，占地方 |
+| 「按任务分组 / 全部行」 | 「🧩 每轮一行 / 📜 原始日志」 | 前者说清楚是"每轮压成一行" |
+
+标题里已经写了账号名（`批量生成 · INS10`）时，**不再补一条「👤 账号 INS10」**
+（`showAccounts()`）—— 同一行同一个名字出现两次，读的人会以为在说两个东西。
+单测 `tests/unit/log-runs.test.js` 新增 4 条钉住这些口径（耗时/标题/花费/总结）。
 
 ### 日志占不占资源（2026-10-19 用户提问）
 - **内存不占**：`logBuffer` 硬上限 500 行（写到文件后不再驻留），分组视图只渲染 11~12 行标题。
@@ -448,6 +566,49 @@
   避免出现空白的 "New Tab" 窗口。标签页记录在 `<camoufox_data>/<环境>/tabs.json`。
   单实例保护在 `src/main.py`：API 已在跑时只唤起已有窗口，不再叠一个界面。
 
+### 指纹分散度：16 个环境不能长得像同一台机器（2026-11-28）
+
+用户问「这个项目的指纹浏览器有 AdsPower 强大吗，弱在哪里，如何优化提升」。结论是
+**指纹"深度"赢（42 个顶层维度：`allFonts` 160–353 个真实字体、`defaultCS` 1509 个 CSS 键、
+`mimeTypes` 131，全是 C++ 层真值），"分散度"输** —— 16 个环境在平台眼里是同一台机器上的 16 个窗口。
+体检工具：`node scripts/fp-audit.mjs`（只读文件，秒级；`--proxy` 额外查出口 IP 重复）。
+
+**三个"报告值 ≠ 可测量值"的矫正**（都在 `camoufox/fingerprints.py`，不懂会得出错误结论）：
+
+1. **`raise_screen_to_modern_floor`**：指纹里 `screen` 低于 `MODERN_SCREEN_FLOOR=(1366,768)`
+   会被抬上去。16 个环境抽到的都是 1292×1024 → **全部落成 1366×1024**，这才是"屏幕全同"的真因。
+   想让分辨率不同，值必须 **≥1366×768**（实测 1536×864 启动后仍是 1536×864，不被抬）。
+2. **`fix_hardware_concurrency`**：默认**丢弃**指纹里的核数、改报宿主核数（避免"报 8 核但页面
+   能测出 12 核"）。`pin_cpu_cores=True` 时反过来：保留指纹值 + 启动前把浏览器进程的 CPU
+   affinity 真绑到那么多核上，报告值与可测量值一致。**已开启**（`runner.py` 的 `launch_config`，
+   实测 12 → 8）。核数必须在 `PLAUSIBLE_CORE_COUNTS=(4,6,8,10,12,14,16,…)` 里且 ≤ 宿主核数
+   （12），否则被 `min(drawn, host)` 削顶 —— 所以别分配 14/16。
+3. **UA 不受指纹控制**：由已装浏览器版本重写（装的 `156.0.1-beta.36` → UA 恒为 `Firefox/156.0`，
+   指纹里存的 `rv:146.0` 无效）。分散只能装多个 camoufox 版本（`camoufox.multiversion`，
+   每个 722 MB）+ 给 `Profile` 加 version 字段，成本高，暂未做。
+
+**做了什么**（备份 `.snapshot/20261128-0227-fpenhance/`）：
+
+| 改动 | 位置 | 验证 |
+|---|---|---|
+| `pin_cpu_cores: True` | `E:\software\FoxProfile\src\services\browser\runner.py` 的 `launch_config`（**本地补丁，git pull 会覆盖**） | 真实链路 TK02=6 / TK03=10（原先都是 12） |
+| 16 个环境核数铺开成 6/8/10/12 各 4 个 | `camoufox_data/<env>/fingerprint.json` 的 `navigator.hardwareConcurrency`（`scripts/_fp-spread-cores.mjs`） | `fp-audit` 显示 4 种取值 |
+| TK07 / TK09 时区改 `America/New_York` | `profiles.json`（`scripts/_fp-fix-tz.py`） | 出口实测 Virginia / New York，原先错配洛杉矶 |
+
+**没动**：分辨率/窗口（用户明确要求保持现状，嫌经常调；改 `fingerprint.json` 其实是一次性写入、
+之后永久复用，不存在"经常调"）。语言全 `en-US`、`os_type` 全 `windows` 对美国号是自洽的，不动。
+
+**已澄清的误报**（`fingerprint.json` 里是 `null`，但真实值由 config 侧生成，不是没伪造）：
+`mediaDevices` 实测有 2 个设备（audioinput/videoinput，label 空是未授权时的正常表现）、
+`voiceLocale` 实测有 5 个 en-US 语音且与指纹 `voices: 5` 精确匹配、`webauthnCapabilities`
+实测 `PublicKeyCredential` 存在。
+⚠️ `speechSynthesis.getVoices()` **首次调用可能返回 0**（懒加载），要等 `voiceschanged`
+或重试 —— 用刚 launch 完的页面测会得出"语音列表为空"的假结论。
+
+**发现的遗留问题（要动代理订阅，未擅自改）**：
+- `INS08` 与 `YT01` 出口 **同一个 IP `157.238.145.123`** —— 跨平台同 IP，比指纹重复更严重。
+- `INS01` 的 `:1103` 代理**连接被重置**，不通。
+
 ## 发布完必须关掉浏览器窗口
 - 用户明确要求：**发完自动关闭指纹浏览器窗口**。原来的发布器从头到尾没有任何关环境的调用，
   每跑一轮就留下一个 camoufox 窗口（越跑越多，还占着 cookie 库，下次读登录态会失败）。
@@ -468,6 +629,104 @@
 - **标签必须去掉空格**：`#secure browsing` 在 TikTok 里只把 `#secure` 当标签，后面变成正文。
   `src/index.js` 写文案时统一 `replace(/\s+/g,'')` 并按小写去重；发布器解析时再兜一次。
 - 发布器的标签配比：英/中交替取，最多 6 个 —— 纯中文标签海外刷不到，纯英文丢掉中文流量。
+
+## 业务线：内容池怎么加，品牌只许是 XNOW（2026-11-04 用户口径）
+
+用户给了上游（`G:\Users\Administrator\Desktop\临时文件\261104` 那 6 张招商图）的
+「短视频投放 & 互动数据服务」业务，要求在视频推广内容里也能用，但**不要出现上游品牌，
+用我的品牌 XNOW**。落成了三层：
+
+- **业务知识在提示词里**：`config/prompts/content_video.txt` 与 `content_post.txt` **两份同改**
+  （各有一节业务参考，只改一份 = 视频有、图文没有，用户会看到"两个业务"）。
+  ⚠️ 上游清单里的报价、结算方式、单价表**一个字都不许进 prompt**：① `PRICE_RE` 会把整句当价格
+  摘掉，等于白写一镜 ② 公开投放里报同行价，自己没利润。只写能力（速度/稳定/是否带互动/是否包中位数）。
+- **策略池挂一条**：`src/engine/strategy.js` 的 `STRATEGIES.ad_delivery`（label「投放服务」，
+  weight 15，总权重 130 → 约 11.5%）。加新业务就在这里加，别在 prompt 里直接写条件分支。
+- **品牌归一（硬保证，不是"提示词请求"）**：`src/engine/brand.js`
+  - 替换表顺序即优先级：长词必须在前（`亦凡千川工作室` → `XNOW`，否则会被切成 `XNOW千川工作室`）；
+  - 平台内部术语单独换：`千川播放→付费流量播放`、`千川点赞→互动点赞`、`千川→付费流量`，
+    因为 TikTok 观众不认识"千川"，留着就是把上游口径带出去；
+  - 幂等，挂三点：`setScreenshotContext()`（截图 OCR 里的招牌最容易漏）、`setUserTopic()`、
+    出稿后**在一切校验之前**；`src/index.js#writeContentFiles()` 写盘前再兜一次（发布器读的就是那两个 txt）；
+  - `findUpstreamBrand()` 是哨兵：出稿后仍命中就只打警告 + 指名去补替换表，**不重写**
+    （重写治不了未覆盖的写法，只会白烧一次 DeepSeek）。
+  - 改了替换表必须跑 `tests/unit/brand.test.js`（13 条），里面还钉着"两个 prompt 模板里
+    不许出现上游品牌""投放策略必须在抽签池里"。
+- **定向出稿**：`node src\index.js --text-only --strategy ad_delivery --topic "…"`
+  （`text.js#setStrategy()`）。不传就是原来的加权抽签，**定时任务/界面按钮行为不变**；
+  传错 key 会列出全部可选并退出码 1。验收一条新业务线，先 `--text-only` 出一稿看文案，
+  别直接跑整条视频（错了要白烧生图 + 配音 + 十几分钟）。
+- **画面侧：一个字都不许有，第三方水印必须去掉**（2026-11-04 用户补一句「不能有上游信息，自己生图」）
+  - 硅基流动 Kolors 的底图**右下角自带「AI 生成」水印**。封面卡拿的就是这张底图 →
+    成片第一秒右下角挂着三个字（真机抽帧才发现，代码里搜不到，因为不是我们画的）。
+    `src/engine/image.js#trimAiWatermark()` 裁掉底部 6% 再等比放大填满原尺寸；
+    单测 `tests/unit/image-trim.test.js`。**以后换生图供应商，先抽一张底图看右下角有没有水印。**
+  - `enhancePrompt()` 对**每一张**底图统一追加 `no text, no letters, no words, no signage,
+    no logo, no brand name, no watermark`（以前只有封面有，分镜没有）。想让人读到的字**只能**
+    由 Canvas 叠加（封面卡 + 字幕），别再往生图 prompt 里塞文案。
+  - `generateImage()` 曾经把**中文标题**拼进生图 prompt → 中文必然被画成乱码；
+    现在只拼英文 `subtitle`，且先过 `brand.js#stripBrandForImage()` 把 `XNOW` / 网址剔掉。
+  - 图文卡里硬写的 `XNOW service dashboard…` 也删了 —— 品牌名进生图 prompt 只会变成乱码字母。
+  - 验收方式：`--video-only` 跑一条，`ffmpeg -ss 0.9 -i video.mp4 -frames:v 1 f.png` 抽封面帧直接看。
+
+### 一条视频只做一个市场：海外 ≠ 国内（2026-11-04 用户口径「不要弄混了」）
+
+用户原话：「注意海外的业务和国内的业务要放在不同的视频里，不要弄混了 还有 VPN 业务」。
+口头确认的归属：**涨粉 / 代理 / VPN = 海外**，**投放 & 互动数据 = 国内**（国内只有这一条）。
+
+为什么必须用代码管，而不是在提示词里写一句"别混"：模板原来把三块业务并排，还写着
+「与 XNOW / VPN **任选其一或结合宣传**」—— 那是明确授权模型混讲，真实出稿就出现过
+一条视频里既喊涨粉又喊投放。混讲的代价不是观感：国内同行看到"解锁 Netflix"直接判定串台，
+海外观众看到"千川/扫码授权/微信支付宝"划走，两套报价体系还完全冲突。
+
+- **真相源在 `src/engine/market.js`**：`MARKETS.overseas / .domestic` 各有
+  `label / audience / business / payment / forbidden(正则) / forbiddenWords(提示词用)`。
+  加业务先想清楚它属于哪个市场，再往对应的 `business` 里加 —— **不要**往另一个市场的字段里塞。
+- 策略带市场：`strategy.js` 每条策略必须有 `market`；`pickStrategy(marketKey)` 只在指定市场里抽。
+- **一轮生成里市场锁死**：`text.js#generateWithDedup()` 里 `lockedMarket` 在循环**外**确定
+  （`--strategy` > 主题推断 `marketFromTopic()` > 第一条抽到谁锁谁），重试只换策略不换市场。
+  否则"重写修串台"会抽到另一个市场，越修越乱。
+- **模板只给一组业务**：`{MARKET_RULE}` 注入的是"本条只做 X 市场 + 另一个市场的禁用词清单"。
+  ⚠️ `marketRuleText()` 要用**本市场**的 `forbiddenWords`（本市场视频里不许出现的那些词），
+  不是 `other.forbiddenWords` —— 第一版写成后者，海外组的禁用清单里列着 "VPN、科学上网"，
+  把自己的主业务禁掉了（单测 market.test.js 第一条就抓到）。
+- **出稿后还有哨兵**：`marketLeak(content, market)` 递归扫标题/字幕/英文/tags/image_desc，
+  命中另一市场词就带着清单重写一次（`attempt < 1`）；仍命中只喊
+  `⚠️ 市场串台未清（…）—— 这条视频混了两个市场，发之前人工看一眼`，不报废整轮。
+- 界面「业务方向」用 `<optgroup>` 分组（海外市场 / 国内市场），留空 = 自动（每条仍只做一个市场）。
+- 单测：`tests/unit/market.test.js`（12 条：策略归属、按市场抽签 1000 次、串台正反例、
+  模板必须含 `{MARKET_RULE}` 且**不许再出现"结合宣传"**这种混讲授权）。改模板/策略先跑它。
+
+### 封面卡话术按市场分两套（2026-11-05 用户口径「可以」）
+
+封面底部三行原来写死在 `image.js`：`想知道具体价格？继续往下看` + `秒级交付 · 无需密码 ·
+全网最低价` + `立即注册`。这套是 C 端卖便宜的口气，海外涨粉/VPN 合适；放到国内「投放 & 互动数据」
+上就是给同行递刀（看到"全网最低价"只会来杀价）。
+
+- 话术挂在 `MARKETS[x].cover`（`soft / cta / ctaPlain / bottom`），`market.js#coverCopy(marketKey)`
+  取；未知/缺省回退海外（海外是主力内容）。国内换成「想先小量试单？接着往下看」+
+  「立即对接 · xnow.taikon.top」+「一手资源 · 24h 秒授权 · 稳定不掉」。
+- 市场怎么传到渲染层：`text.js` 模块级 `activeMarket`（`generateWithDedup` 锁定市场时写），
+  导出 `getActiveMarket()`，`src/index.js` 调 `generateImageToFile({ market: getActiveMarket() })`，
+  `overlayText → drawPortrait/drawLandscape` 收 `copy`。
+- **别把文案再写回渲染代码**：`tests/unit/cover-copy.test.js` 钉着"两市场四行齐全""国内不许出现
+  最低价/价格""海外保留价格钩子""未知市场回退海外"。
+- 封面 prompt 补了 `no signage, no storefront, no street signs, no billboards`：只写 `no text`
+  挡不住 Kolors 往街景里塞霓虹招牌（实拍抽帧里标题正上方一块绿灯牌带字母轮廓）。**禁整类物体比禁笔画有效。**
+
+### 封面标题折行的三条规矩（2026-11-05）
+
+`wrapText()`（`image.js`）现在做四件事，顺序不能换：
+
+1. **按标点/空格切语块再装箱** —— 断点优先落在标点后。纯按宽度硬切会劈开词
+   （实测「同行都在铺量，你的曝 / 光被摊薄了」）。
+2. **长句硬切**（没有标点的句子整块超宽 → 才按字切）。
+3. **末行失衡重折**：末行 < 上一行一半时，把最后两行合并对半折。
+4. **避头点**：行首不许是标点或「的了地得」，把上一行末字挪下来。
+   ⚠️ 必须在第 3 步**之后**：重折会重新产生行首禁排字（第一版放前面，重折又把"的"推回行首，白挪）。
+
+单测 `tests/unit/image-wrap.test.js`（7 条）用**封面卡真实参数**（1080×1920、字号 `h*0.042`、
+`maxW = w*0.82`）—— 用别的宽度测会得到"一行放得下"，等于假绿（第一版就写错过）。
 
 ## 点弹窗：DOM `click()` 不够，要用**真实鼠标坐标**
 - 2026-10-18 22:28 实测：日志写「✅ 点了 cancel」，监控却看到「Turn on automatic content checks?」
@@ -671,6 +930,18 @@
   期间发现进程没在 running 里就补 launch（≤3 次）；真失败（`Launch failed: …`）立刻返回不等待。
 - `foxStopOthers` 关完别的环境后**再等它真的从 running 消失**（≤15 秒）—— 上一个 Camoufox
   还在收尾时 launch 会被挤掉，这就是上面那条 202 的来源。
+- **超时那一刻必须留下证据**（2026-11-03 v1.9.13）：`src/collector/launch-diagnostics.js` 抓
+  `GET /info`、`GET /browser`、`GET /browser/{env}/page/tabs` 的**原始 status + 响应体**、
+  该环境残留的 camoufox 进程、profile 目录（`parent.lock` / `cookies.sqlite` / `tabs.json`）、
+  FoxProfile 日志尾部 120 行 —— **并且带日志最后写入时间**（`foxprofile_2026MMdd.log` 从 11-02
+  起就没再新建，只有 `logs/console.log` 在写；不带 mtime 会把陈旧日志当成现场）。
+  落盘 `output/<日期>/launch-fail-<HHMM>-<ENV>.json`（15 天保留只清白名单里的调试件，不动它），
+  日志里打路径 + 一行摘要。模块**永不抛错**（诊断失败只降级成 `{error}`），
+  `launchAndWait()` 返回值多一个 `evidence`。手动抓一份现场：
+  ```powershell
+  $env:XNOWPOST_DATA_DIR = "$env:APPDATA\xnowpost"; node scripts\_probe-launch-diag.mjs TK02
+  ```
+  （验完记得删掉那份 `phase: manual-probe` 的假证据）单测 `tests/unit/launch-diagnostics.test.js`。
 - 单测 `tests/unit/foxprofile-launch.test.js` 用假 FoxProfile（node:http）钉住四种情形。
   ⚠️ 测试里必须静音 `console.log`：被测模块的异步日志和 node:test 的 stdout 序列化消息交错会报
   `Unable to deserialize cloned data due to invalid or unsupported version`（Node 24）。
