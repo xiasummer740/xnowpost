@@ -10,7 +10,7 @@ import { appendLedger, dataDirOfSession } from '../publish-history.js';
 import { handleDialogs, findFatalDialog } from './dialogs.js';
 import { releaseMessage, releaseNote } from './check-wording.js';
 // 「确认公开」必须认到**这一条**作品，不能靠整页出现过「所有人」
-import { titleKey, pickOwnBlock, verdictOf, collectBlocksFn } from './publish-verify.js';
+import { titleKey, pickOwnBlock, verdictOf, collectBlocksFn, freshDateRe, matchesOwnTitle } from './publish-verify.js';
 import {
   createDeadline, assertBudget, budgetedWait, envBudgetMs,
   BudgetExceededError, MIN_RETRY_BUDGET_MS,
@@ -19,11 +19,23 @@ import {
 /**
  * 判断错误是否为可重试类型（网络/环境/超时等临时故障）
  */
-function isRetryableError(err) {
+export function isRetryableError(err) {
   // 预算耗尽 → 绝不能重试：再跑一轮只会又被宿主超时杀掉
   if (err instanceof BudgetExceededError || err?.name === 'BudgetExceededError') return false;
   // 已经点过发布按钮 → 绝不能重试：重试 = 重新上传，可能重复发布
   if (err?.posted === true) return false;
+  /**
+   * TikTok 明确拒绝（err.rejected=true）→ **同轮不重试**（2026-11-21 收紧，原为 return true）。
+   *
+   * 拒绝的判据来自 Toast 文案，而文案可能误判：pm_1226/pm_1253 两轮里，12 分钟预算中
+   * 「被拒」重试 3 次，每次都已经真发出去了 —— 内容页 4 条重复作品就是这么来的。
+   * 成功词优先（classifyPostToast）堵住了主要误判，但只要 reject 判错一次，
+   * 同轮重试就等于立刻重复发一条（重试要重开环境 + 重新上传，3~5 分钟）。
+   * 而 markPublishRejected() 现在写的是 FAILED(published:true) + .published(note=post-clicked-unconfirmed)，
+   * scanUnpublished 下一轮会判 skip —— **不再自动重发**（2026-11-21 实测：被拒时视频往往已发出，
+   * 自动重发就是一条变四条；宁可少发一条等人工核对）。
+   */
+  if (err?.rejected === true) return false;
   const msg = (err?.message || '').toLowerCase();
   // 明确不可重试的
   if (msg.includes('没有视频可发布')) return false;
@@ -46,6 +58,42 @@ function isRetryableError(err) {
   if (msg.includes('target closed')) return true;  // 浏览器意外关闭
   if (msg.includes('protocol error')) return true;  // CDP 协议错误
   return false;  // 其他未知错误不重试
+}
+
+/**
+ * 点完 Post 后页面上可能出现的两类提示。
+ *
+ * 成功词必须**优先于**失败词判：TikTok 的 Toast 容器会同时留着本轮和历史的条目，
+ * 2026-11-21 pm_1226（TK05）12:28:51 弹出「Video published」，12:28:56 同容器里
+ * 还能读到「Upload failed」—— 只认失败词就会把发成功的判成拒绝，撤销 .published
+ * 并重试，最终同一份内容重复发布 4 条。
+ */
+export const TIKTOK_SUCCESS_TEXTS = [
+  'Video published', 'Post published', 'Your video is being uploaded',
+  '发布成功', '已发布', 'published successfully',
+];
+
+export const TIKTOK_REJECT_TEXTS = [
+  'Something went wrong', 'Try again', 'different video', "Couldn't publish",
+  'Could not publish', 'Unable to upload', 'Failed to publish', 'Upload failed',
+  'This video cannot', "This post couldn't", '视频无法发布', '无法分享', '分享失败',
+  '上传失败', '发布失败', '出错了', '请重试',
+];
+
+/**
+ * 把一段页面文本归类成「已发布 / 被拒 / 没线索」。
+ * @param {string} text Toast 队列或 Toast 容器里的文本
+ * @returns {{ kind: 'ok'|'reject'|'', reason: string }}
+ */
+export function classifyPostToast(text) {
+  const low = String(text || '').toLowerCase();
+  for (const w of TIKTOK_SUCCESS_TEXTS) {
+    if (low.includes(w.toLowerCase())) return { kind: 'ok', reason: w };
+  }
+  for (const w of TIKTOK_REJECT_TEXTS) {
+    if (low.includes(w.toLowerCase())) return { kind: 'reject', reason: w };
+  }
+  return { kind: '', reason: '' };
 }
 
 /**
@@ -226,7 +274,18 @@ async function publishToTikTokCore(options) {
   console.log(`  🌐 打开指纹环境 ${envId}...`);
   let result;
   try {
-    result = await openFoxPage(envId, process.env.FOXPROFILE_API || '');
+    /**
+     * ⚠️ 发布必须 **minimize，不能 park 到屏幕外**（2026-11-15 实测）。
+     *
+     * 07:00 那轮 11 个号全失败，日志是 `Locator.click: Timeout 8000ms exceeded` +
+     * `btn.boundingBox is not a function`。前者的根因就是窗口在屏幕外：
+     * 元素虽然存在于 DOM，但不可交互 → Playwright 形状的 click 一律超时。
+     * （这和 TikTok 养号 5M 那轮踩到的是同一类问题：park 会让媒体/交互降级。）
+     *
+     * minimize 到任务栏不影响操作，但窗口仍是"可见"状态，点击/上传都正常。
+     * **别再改回默认 park。**
+     */
+    result = await openFoxPage(envId, process.env.FOXPROFILE_API || '', { visible: true });
   } catch (e) {
     throw new Error(`无法打开指纹浏览器环境 ${envId}: ${e.message}`);
   }
@@ -239,6 +298,7 @@ async function publishToTikTokCore(options) {
   let screenshotDir = sessionPath;  // 仅 error 截图保留
   let postedYet = false;  // 是否已点发布按钮 — 移到 try 外面，catch 也能访问
   let publishSuccess = false;  // 发布后页面是否跳离 /upload，决定是否关窗口
+  let unconfirmedReason = '';  // 未确认的具体原因（区分「已发出·审查中」vs「被拒」vs「跳转失败」）
   let page = null;   // 提到 try 外面：否则 catch 里引用会 ReferenceError 被静默吞掉
   let trace = null;
   let sense = null;  // 页面观察器（page-sense）
@@ -277,6 +337,44 @@ async function publishToTikTokCore(options) {
         title: (title || '').slice(0, 120),
       }, 2);
     } catch (_) { /* ignore */ }
+  };
+
+  /**
+   * TikTok 报「拒绝」时的处置 —— **2026-11-21 修正，旧实现会造重复作品**
+   *
+   * 旧实现在这里无条件删掉 `.published` 再写 `FAILED(published:false)`，前提假设是
+   * 「被拒 = 视频没发出」。真机数据证明这个假设不成立：
+   *
+   *   账本 `pm_1226`（TK05）04:28:50 / 04:30:07 / 04:31:33 / 04:33:20 各写一行 `/upload`
+   *   账本 `pm_1253`（TK09）04:56:07 / 04:57:22 / 04:58:48 / 05:00:32 同样四行
+   *   → 每次点 Post 都真发出去了，TK05 内容页也确实有那 4 条一模一样作品
+   *   → 而 FAILED 里写的是「Upload failed（视频未发出）」/「Something went wrong（视频未发出）」
+   *
+   * 于是下一轮 `scanUnpublished` 按 `retry-publish` 又发一次，**一条内容变成四条**。
+   * 教训：Toast 文案（`Upload failed` / `Something went wrong`）不能作为「没发出」的判据 ——
+   * 上传失败可能只是缩略图/元数据那一步挂了，视频本体已经进了平台。
+   *
+   * 现在的处置：**保留 `.published` 并标成 `post-clicked-unconfirmed`**，
+   * 同时 FAILED 里写 `published:true` + `note:post-clicked-unconfirmed`。
+   * `classifySession` 两条路都判 `skip`（reason=unconfirmed / failed-published）——
+   * **宁可少发一条等人工核对，也绝不重复发四条。**
+   */
+  const markPublishRejected = (rejectText) => {
+    try {
+      markUnconfirmed(`TikTok 报拒绝「${rejectText}」，但已点过 Post，无法排除视频已发出，按未确认处理`);
+      writeJsonAtomicSync(path.join(sessionPath, 'FAILED'), {
+        stage: '发布被拒',
+        reason: `TikTok 拒绝发布：${rejectText}`,
+        at: new Date().toISOString(),
+        published: true,
+        note: 'post-clicked-unconfirmed',
+        env: envId,
+        session: path.basename(sessionPath),
+      }, 2);
+      console.log('  ⏸️ 已标「点过 Post 但未确认」→ 下一轮**不会**自动重发（防一条变四条），请人工核对内容页');
+    } catch (e) {
+      console.warn(`  ⚠️ 失败标记写入失败: ${e.message}`);
+    }
   };
 
   try {
@@ -498,17 +596,44 @@ async function publishToTikTokCore(options) {
           const selectBtnGone = !document.querySelector('[data-e2e="select_video_button"]');
           // 4) 有 "Discard" 按钮（上传后才出现）
           const discardVisible = Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === 'Discard' || b.textContent.trim() === '放弃');
-          // 5) 进度/加载元素不存在
-          const noSpinner = !document.querySelector('[class*="loading"], [class*="spinner"], [class*="progress"]');
-          return { hasVideo, hasEditor, selectBtnGone, discardVisible, noSpinner };
+          // 5) 上传按钮仍在 loading（上传中，未到 100%）—— 这是「上传真正完成」的唯一可靠信号
+          //    TikTok 在 99% 时就放开了 Post 按钮（data-disabled=false），但 upload-stage-btn 仍带 loading-true，
+          //    此时点 Post 会被拒（"Something went wrong... You can try again or replace it with a different video."）
+          //    注意：不能用 [class*="loading"] 判「无 loading」，因为 Post/Discard 按钮常驻 loading-false 会恒假。
+          const uploadBtn = document.querySelector('button.upload-stage-btn, button[class*="upload-stage"]');
+          const stillUploading = !!uploadBtn && /loading-true/.test(uploadBtn.className);
+          // 记住「曾经见过上传中」：页面导航/首轮太早时 upload-stage-btn 还不存在，
+          // 只靠单帧 stillUploading 会被 +5s 的 hasEditor 直接骗过（2026-11-20 pm_1423 实测：
+          // 首轮判定在 +5s，上传 +10.7s 才开始，于是「99% 点 Post」的防护根本没生效）。
+          if (stillUploading) window.__xnowpostSawUploading = true;
+          // 6) 上传完成的铁证：视频卡片出现「Uploaded（11.53MB） Replace」
+          //    实测出现在 +19.8s（TK01/TK09 时间线一致），比 hasEditor 晚得多但真实可靠
+          const bodyText = document.body.innerText || '';
+          const uploadedEvidence = /Uploaded|Replace/i.test(bodyText);
+          return {
+            hasVideo, hasEditor, selectBtnGone, discardVisible, stillUploading,
+            uploadedEvidence, sawUploading: !!window.__xnowpostSawUploading,
+          };
         });
 
-        if (signals.hasVideo || signals.hasEditor || (signals.selectBtnGone && signals.discardVisible)) {
+        // 就绪判定（从严到宽）：
+        //   a) 页面出现 Uploaded/Replace → 上传真的完成
+        //   b) 见过 uploading=true 之后编辑器/视频才出现 → 上传确实走过一轮
+        //   c) 2 分钟仍拿不到任何上传迹象、但编辑器在 → 兜底放行（防止上传极快时死等）
+        // 任何情况下 stillUploading=true 都绝不放行。
+        const waitedMs = (i + 1) * 5000;
+        const finished =
+          !signals.stillUploading &&
+          (signals.uploadedEvidence ||
+            (signals.sawUploading && (signals.hasEditor || signals.hasVideo)) ||
+            (waitedMs >= 120000 && signals.hasEditor));
+
+        if (finished) {
           videoReady = true;
-          console.log(`  ✅ 处理完成 (约${(i+1)*5}秒)`);
-          if (signals.hasVideo) console.log('     ↑ detected by: video element');
-          else if (signals.hasEditor) console.log('     ↑ detected by: editor appeared');
-          else console.log('     ↑ detected by: UI signals');
+          console.log(`  ✅ 处理完成 (约${(i + 1) * 5}秒)`);
+          if (signals.uploadedEvidence) console.log('     ↑ detected by: Uploaded/Replace 文本');
+          else if (signals.sawUploading) console.log('     ↑ detected by: 上传中→结束');
+          else console.log('     ↑ detected by: 2分钟兜底放行（从未见上传中）');
           break;
         }
       } catch (_) {}
@@ -518,6 +643,12 @@ async function publishToTikTokCore(options) {
       // 再试一次：可能视频其实好了但检测漏了
       await budgetedWait(page, 3000, deadline, '上传就绪延迟复检');
       const recheck = await page.evaluate(() => {
+        // 与主循环一致：上传按钮仍在 loading（未到 100%）→ 绝不判就绪，防止 99% 点 Post 被拒
+        const uploadBtn = document.querySelector('button.upload-stage-btn, button[class*="upload-stage"]');
+        if (uploadBtn && /loading-true/.test(uploadBtn.className)) return false;
+        const bodyText = document.body.innerText || '';
+        if (/Uploaded|Replace/i.test(bodyText)) return true;
+        if (window.__xnowpostSawUploading) return true;
         const vids = document.querySelectorAll('video');
         return vids.length > 0 || !!document.querySelector('[contenteditable="true"]');
       }).catch(() => false);
@@ -942,6 +1073,20 @@ async function publishToTikTokCore(options) {
       throw new Error('演练模式：未点击发布（演练结束）');
     }
 
+    /**
+     * 🧪 演练：必须在**函数主干**上停。
+     *
+     * 2026-11-21 修的真 bug：这个检查原来写在下面 `trace.step('点击发布按钮', ...)`
+     * 的回调里 —— 回调里的 `return ''` 只退出回调，主流程照样往下走：
+     * 真点 Post、写 `.published`（note=post-clicked-unconfirmed）、再等 2.5 分钟判「未确认」。
+     * 实测 `--account 05 --dry-run` 把 pm_1253 标成了已点击。
+     * `trace.step` 还会吞掉回调抛的异常，所以 throw 也不是安全出口 —— 只有主干 return 算数。
+     */
+    if (options && options.dryRun) {
+      console.log('  🧪 --dry-run：已走到「点发布」之前，按约定停下（不点、不写 .published）');
+      return '';
+    }
+
     let posted = false;
     const postStep = await trace.step('点击发布按钮', async () => {
       // 优先用精确的 data-e2e（从 DOM 分析确认）
@@ -959,6 +1104,44 @@ async function publishToTikTokCore(options) {
         throw new Error(`发布按钮被禁用 (data-disabled=${dataDisabled}, aria-disabled=${ariaDisabled})`);
       }
 
+      /**
+       * 🧪 演练在这里就停下（2026-11-15 修的真 bug）。
+       *
+       * `--dry-run` 号称「走到点发布之前停下，什么都不发」，但 `index.js` 的 dry-run 检查
+       * 写在**发布动作之后**，而 `publishToTikTokCore` 一路执行到点 Post —— 于是真的发出去了。
+       * 实锤：12:13 我跑 `--dry-run --env TK01 --max 1`，`am_0826` 却写入了
+       * `.published`（confirmed:true, publishedAt 04:13:31Z），内容被真的公开。
+       *
+       * 现在在**点 Post 之前**就返回空串（不写 .published、不点按钮），
+       * 调用方按"没发"处理，内容下次还能正常发。
+       */
+      // 🧪 演练已在上面主干处 return，这里不再重复判断（回调里的 return/throw 都出不去）。
+
+      // 🔴 点 Post 之前先装 Toast 捕获器（2026-11-20 实测的第二个 bug）：
+      //   TikTok 的 Toast「Something went wrong…」在点 Post 后 ~3 秒就弹，存活 2-3 秒即被移除，
+      //   而 readRejectToast 是 5 秒轮询 → 第一次读在 +5s，Toast 已经在 +44.7s 消失（点击在 +41.6s）
+      //   ⇒ 100% 错过 ⇒ 「被平台拒绝」被误判成「结果未确认」⇒ 标 published:true 永久跳过（静默丢内容）。
+      //   改成 MutationObserver 累积：Toast 一出现就进队列，之后随时读得到，不再依赖轮询时机。
+      await page.evaluate(() => {
+        // 每次点 Post 前**清空队列**：只认本次点击之后出现的 Toast。
+        // 不清空的话，同一页面内重试时上一次的「Upload failed」还在队列里 → 成功被判失败（2026-11-21 TK05）。
+        // observer 只装一次（重复 new MutationObserver 会叠加回调）。
+        window.__xnowpostToastHits = [];
+        if (window.__xnowpostToastObserver) return;
+        window.__xnowpostToastObserver = true;
+        const grab = () => {
+          const sel = '[class*="Toast__itemContainer"], [class*="Toast__toastContainer"], [class*="Toast__toastText"], [role="alert"], [role="status"]';
+          for (const el of document.querySelectorAll(sel)) {
+            const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            if (t && !window.__xnowpostToastHits.includes(t)) window.__xnowpostToastHits.push(t);
+          }
+        };
+        try {
+          new MutationObserver(grab).observe(document.body, { childList: true, subtree: true, characterData: true });
+        } catch (_) { /* 装不上就退回轮询 */ }
+        grab();
+      }).catch(() => {});
+
       console.log('  ✅ 发布按钮已找到，准备点击...');
       // 点之前先拍一张：万一发布失败，这张就是"最后一帧"画面
       if (sense) await sense.shot('before-post');
@@ -970,9 +1153,27 @@ async function publishToTikTokCore(options) {
       // 2026-10-18 22:5x 用户反馈「屏幕一直在晃/跳动」：locator.click 会先把元素
       // scrollIntoView（页面整体跳一下）。按钮本来就在视口内时没必要滚 —— 直接按坐标点。
       try {
-        // ⚠️ FoxProfile 的 FoxPage 代理**没有 boundingBox()** 方法（只有 Playwright 有），
-        //    直接调会抛 `btn.boundingBox is not a function` → 白走一遍"点击被拦"的兜底
-        //    （2026-10-18 23:17 TK02 实测）。坐标一律用 evaluate 现算。
+        /**
+         * 先**自己把按钮滚进视口**，再按坐标点（2026-11-15 定位到的根因）。
+         *
+         * 实拍 `eye-*-before-post.png` 显示：新版 TikTok Studio 的 Post 按钮**根本不在视口内**
+         * （截图里只有上传区 / Details / Cover / Location，右下是预览手机）。
+         * 于是 `inView=false` → 走 `btn.click()` → Playwright 自己 `scrollIntoView`，
+         * 滚完元素位置变了，它判定「元素不稳定」→ `Locator.click: Timeout 8000ms exceeded`。
+         * 07:00 那轮 11 个号、96 分钟全挂在这上面。
+         *
+         * 现在：JS 滚到视口中央 → 等 600ms 让布局稳定 → 重算坐标 → **坐标点击**
+         * （`page.mouse.click` 不检查可见性/稳定性，之前在 park 下测过照样能点中）。
+         *
+         * ⚠️ FoxProfile 的 FoxPage 代理**没有 boundingBox()**（只有 Playwright 有），
+         *    坐标一律用 evaluate 现算（直接调会抛同步 TypeError，见下面兜底那段）。
+         */
+        await page.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        }, '[data-e2e="post_video_button"]').catch(() => {});
+        await page.waitForTimeout(600);
+
         const box = await page.evaluate((sel) => {
           const el = document.querySelector(sel);
           if (!el) return null;
@@ -986,7 +1187,11 @@ async function publishToTikTokCore(options) {
           if (sense) await sense.shot('post-click');
           await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
         } else {
-          await btn.click({ timeout: 8000 });
+          console.log(`  🖱️ 滚动后 Post 仍不在视口内（box=${box ? `${Math.round(box.x)},${Math.round(box.y)}` : 'null'}）→ 尝试 JS 点击`);
+          await page.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+          }, '[data-e2e="post_video_button"]').catch(() => {});
         }
       } catch (clickErr) {
         console.log(`  ⚠️ 点击被拦（${(clickErr.message || '').split('\n')[0]}），先清弹窗再重点...`);
@@ -995,7 +1200,24 @@ async function publishToTikTokCore(options) {
           await btn.click({ timeout: 8000 });
         } catch (clickErr2) {
           console.log(`  ⚠️ 重点仍失败，改用 JS 事件 + 坐标点击: ${(clickErr2.message || '').split('\n')[0]}`);
-          const box = await btn.boundingBox().catch(() => null);
+          /**
+           * ⚠️ 必须用 page.evaluate 现算坐标，**不能调 btn.boundingBox()**（2026-11-15 修的真 bug）。
+           *
+           * `btn` 是 FoxProfile 的 FoxPage 代理（`src/collector/foxpw.js`），只有 Playwright 形状的
+           * `click/fill/locator` 等方法，**没有 boundingBox()**。所以
+           *   `await btn.boundingBox().catch(() => null)`
+           * 抛的是**同步 TypeError**（不是 rejected Promise），`.catch()` 根本拦不住 →
+           * 整个 catch 块炸掉 → 日志只留一句 `btn.boundingBox is not a function` → 发布判失败。
+           *
+           * 07:00 那轮 11 个号全挂在这行（每个号重试 3 次、96 分钟白跑）。
+           * 上面第 973 行那段注释早就写了这个坑，但只改了主路径、漏了这条兜底。
+           */
+          const box = await page.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          }, BTN_SELECTOR).catch(() => null);
           await page.evaluate((sel) => {
             const el = document.querySelector(sel);
             if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
@@ -1008,10 +1230,14 @@ async function publishToTikTokCore(options) {
 
       // 再加 JS dispatchEvent 兜底：Playwright click 可能被透明浮层拦截
       // dispatchEvent 直接发到目标元素，绕过层叠遮挡
+      // ⚠️ 必须 `.catch`（2026-11-29 修）：上面 Playwright 的 click 已经发出去了，
+      // 这里只是"再补一枪"。evaluate 在页面跳转/控制通道断开时会抛（`page.evaluate` 没有响应），
+      // 一抛就跳过下面的 `postedYet = true` → 外层的 `if (!posted)` 认为"没点成" →
+      // **fallback 再点一次 Post** → 同一条内容发两条。宁可兜底失败，也不能重复发。
       await page.evaluate((sel) => {
         const el = document.querySelector(sel);
         if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      }, BTN_SELECTOR);
+      }, BTN_SELECTOR).catch(() => {});
       await page.waitForTimeout(500);
 
       postedYet = true;
@@ -1096,6 +1322,62 @@ async function publishToTikTokCore(options) {
       // 等待页面跳转到 /content（内容管理页）
       // 如果一直没跳转（发布没触发），15s 后视为失败，保留窗口
       let navigatedToContent = false;
+      // TikTok 拒绝文案见模块级 TIKTOK_REJECT_TEXTS（与成功词一起交给 classifyPostToast 判）。
+      // 历史：点 Post 后可能弹「Something went wrong / try again」，视频根本没发出。
+      // Ins 侧有 FAIL_TEXTS 立刻判失败，TikTok 侧原来缺这条 —— 后果是「被拒」被当成
+      // 「未确认」：.published 已写 + FAILED published:true，下一轮 scanUnpublished
+      // 永久跳过 = 静默丢内容（2026-11-20 09 号踩到）。
+      /**
+       * 读 Toast，按「成功 > 拒绝」判定（分类逻辑见模块级 classifyPostToast，有单测）。
+       * 返回 { kind: 'ok' | 'reject' | '', reason }
+       * ⚠️ 顺序不能反：同一个队列里成功词和失败词可能同时存在（历史条目），
+       *    成功是终点状态，必须优先。
+       */
+      const readPostToast = async () => {
+        const scan = (text) => {
+          const r = classifyPostToast(text);
+          return r.kind ? r : null;
+        };
+        // ① 先读 MutationObserver 累积的 Toast 队列 —— Toast 只活 2-3 秒，
+        //    5 秒轮询必然错过（2026-11-20 pm_1435exp 实测：点击 +41.6s，Toast +44.7s 已移除）
+        try {
+          const hits = await page.evaluate(() => (window.__xnowpostToastHits || []).slice());
+          if (hits.length) {
+            const r = scan(hits.join(' '));
+            if (r) {
+              console.log(`  🔎 Toast 队列命中 ${r.kind === 'ok' ? '成功' : '拒绝'}: ${hits.slice(-3).join(' | ').slice(0, 200)}`);
+              return r;
+            }
+          }
+        } catch (_) { /* 队列读不到就退回 DOM */ }
+        // ② 兜底：**只读 Toast / alert 容器**，绝不读 document.body.innerText
+        //    2026-11-21 TK05 实测（pm_1226）：第 3 次重试其实成功了，页面跳转到 /content，
+        //    而内容页里"历史失败上传条目"带着「Upload failed」→ 扫全页文本命中 → 成功被判失败 →
+        //    .published 被撤销 → 下一轮会重发同一条（重复发布风险）。
+        //    正确判据：跳转到 /content（成功）、Toast 成功词（成功）、Toast 拒绝词（失败）。
+        try {
+          const text = await page.evaluate(() => {
+            const sel = '[class*="Toast__itemContainer"], [class*="Toast__toastContainer"], [class*="Toast__toastText"], [role="alert"], [role="status"]';
+            return [...document.querySelectorAll(sel)]
+              .map((e) => e.innerText || '')
+              .join(' ')
+              .replace(/\s+/g, ' ');
+          });
+          const r = scan(text);
+          if (r) return r;
+        } catch (_) { /* 读不到就当没看到 */ }
+        return { kind: '', reason: '' };
+      };
+      let rejectReason = '';
+      // ⚠️ 2026-11-21 实测：`Upload failed` / `Something went wrong` 这类 Toast 出现时
+      //    视频**往往已经提交**（后端收了），只是页面还没跳 /content —— 12:10 那轮
+      //    8 次「被拒」里 4 条作品真发出去了（TK05 内容页 4 条重复就是这么来的）。
+      //    所以拒绝 Toast 不当场判死：给 20 秒确认窗口，窗口内跳到 /content 就按成功走。
+      let rejectSettleRounds = 0;         // 连续命中拒绝 Toast 的次数
+      // 窗口必须 ≥ 正常情况下跳到 /content 的耗时：CLAUDE.md 记的实测是 21~36 秒，
+      // 取 40 秒（8 × 5s）才盖得住；窗口太窄会把真发表成功（只是跳得慢）判成拒绝。
+      const REJECT_SETTLE_ROUNDS = 8;
+      let sawSuccessToast = false;   // 看到过「已发布」提示（成功，可能还没跳转）
       // ⚠️⚠️ 点完 Post 之后**绝不能再点任何按钮**（2026-10-18 21:22 血的教训）：
       //   TikTok 点完 Post 会显示 "Posting… Cancel post" 提示条，
       //   老代码在这里做「清理未知弹窗」，把安全词 'cancel' 匹配到了
@@ -1113,11 +1395,39 @@ async function publishToTikTokCore(options) {
       } catch (_) {}
       for (let i = 0; i < 30; i++) {  // 最多等 2.5 分钟（5s × 30）
         await budgetedWait(page, 5000, deadline, '等待跳转到内容管理页', { posted: true });
+        // ⚠️ 顺序很重要：**先认 URL 跳转（成功），再认拒绝 Toast（失败）**
+        //    反过来会踩 2026-11-21 TK05 的坑：发布成功、页面已跳 /content，内容页的历史失败条目
+        //    带着「Upload failed」，于是成功被判失败。跳转是平台的最终动作，优先级最高。
         const url = page.url();
         if (url.includes('/content')) {
           navigatedToContent = true;
+          rejectReason = '';   // 跳转了 = 平台的最终动作是成功，之前读到的拒绝 Toast 作废
           console.log(`  ✅ 已跳转到内容管理页 (约${(i+1)*5}秒)`);
           break;
+        }
+        // 拒绝 Toast 只在**还没跳转**时才有意义。
+        // ⚠️ 2026-11-21：成功词优先 —— 队列里「Video published」和历史的「Upload failed」
+        //    可能同时存在，旧实现只认失败词 → 把发成功的判成拒绝 → 撤销标记 → 重试 → 重复发布。
+        const toast = await readPostToast();
+        if (toast.kind === 'ok') {
+          if (!sawSuccessToast) {
+            console.log(`  ✅ 页面提示已发布（${toast.reason}），不再判拒绝，继续等页面跳转`);
+          }
+          sawSuccessToast = true;
+          rejectReason = '';
+          rejectSettleRounds = 0;
+          continue;
+        }
+        if (toast.kind === 'reject') {
+          if (!rejectReason) {
+            rejectReason = toast.reason;
+            console.log(`  ⚠️ 页面提示「${rejectReason}」—— 先不判死，给 ${REJECT_SETTLE_ROUNDS * 5} 秒看是否跳到内容页`);
+          }
+          if (++rejectSettleRounds >= REJECT_SETTLE_ROUNDS) {
+            console.log(`  ⚠️ 连续 ${rejectSettleRounds * 5} 秒仍是「${rejectReason}」且未跳转 → 判为拒绝`);
+            break;
+          }
+          continue;
         }
         // 如果弹出二次确认（Post 后弹出 Confirm dialog），自动接受
         // ⚠️ 必须排除「Cancel post / Discard」这类按钮：`button:has-text("Post")`
@@ -1136,6 +1446,20 @@ async function publishToTikTokCore(options) {
         } catch (_) {}
       }
 
+      if (rejectReason) {
+        // 视频被 TikTok 报拒绝 → 标「点过 Post 但未确认」
+        // （2026-11-21 改：不再删 .published、也不再允许下一轮自动重发 ——
+        //   账本证明「被拒」时视频往往已经发出去了，自动重发就是一条变四条）
+        markPublishRejected(rejectReason);
+        const rejErr = new Error(`TikTok 拒绝发布：${rejectReason}（已点过 Post，标为未确认，不自动重发）`);
+        rejErr.rejected = true;
+        // 双保险：isRetryableError 里有两条「点过 Post 就不许重试」的红线，一条认 rejected、一条认 posted。
+        // 原来只设 rejected，posted 那条永远不触发（注释里写着的红线在代码里是死的）。
+        // 重试代价：再开一次环境 + 重新上传 + 再点一次 Post（实测一轮 ~68 秒），发出去就是一条重复作品。
+        rejErr.posted = true;
+        throw rejErr;
+      }
+
       if (navigatedToContent) {
         // 已跳转到内容管理页 → 等待视频状态变为公开
         // 刚发布的视频显示 "内容审查中" + 仅自己
@@ -1151,11 +1475,40 @@ async function publishToTikTokCore(options) {
         const keys = [...new Set([titleKey(title || ''), titleKey(titleEn || '')].filter(Boolean))];
         let usedFallback = false;
         let matchedKey = '';
+        let warnedTitleMismatch = false;
+        /**
+         * ⚠️ 这里**不传 freshRe** —— 真机探针（`scripts/_probe-own-block.mjs`，TK01 内容页，
+         * 2026-11-21 15:41）证明：`collectBlocksFn` 爬到的块里**没有发布日期**。
+         * 页面上日期在表格「Created on」列、可见性在「Privacy」列，两者不在同一个
+         * innerText 容器里；块内容形如
+         *   `00:24 标题… 英文标题… 字幕… 描述… #tags URL`
+         * 拿 `Nov 20,` 去比对 5 块全部不命中。
+         * 如果硬传 freshRe，闸 1 永不命中、闸 2 又因为页面上所有作品都是 Everyone（state=public）
+         * 而全部落空 → 每一条发布都会 not-found 到 10 分钟超时，18:00 那轮会全军覆没。
+         * 所以只用 newestOnly：**只认内容页最靠前那块**（＝本轮刚发的那条），
+         * 它 state 还没渲染出来就判 unknown 继续等 —— 宁可等超时报"未确认"，也不拿老作品凑成功。
+         * freshDateRe 的实现留在 publish-verify.js 里给单测和将来备用（TikTok 哪天把日期并进块就能直接接上）。
+         */
         const readOwn = async () => {
           for (const k of keys) {
             const blocks = await page.evaluate(collectBlocksFn, k).catch(() => []);
-            const pick = pickOwnBlock(blocks, k);
+            const pick = pickOwnBlock(blocks, k, { newestOnly: true });
             if (pick.found) {
+              /**
+               * 最后一道：命中的块必须是**本次这条**，不能只是 titleKey 前 6 个字撞车。
+               * `titleKey('运营海外账号A，网络卡到想砸电脑？')` 和
+               * `titleKey('运营海外账号B，粉丝刷不出主页')` 都是 `运营海外账号` ——
+               * 这时 pickOwnBlock 可能命中另一条作品，它的可见性文案与本次毫无关系。
+               * 完整标题对不上就继续等（等不到就超时报"未确认"，不拿别的作品凑成功）。
+               */
+              const titleOk = matchesOwnTitle(pick.text, title) || matchesOwnTitle(pick.text, titleEn);
+              if (!titleOk) {
+                if (!warnedTitleMismatch) {
+                  warnedTitleMismatch = true;
+                  console.log(`  ⏳ 内容页有同 key「${k}」的作品，但完整标题对不上本条 → 继续等（不拿它凑成功）`);
+                }
+                continue;
+              }
               if (matchedKey !== k) { matchedKey = k; console.log(`  🎯 用「${k}」定位到本条作品`); }
               return pick;
             }
@@ -1165,6 +1518,10 @@ async function publishToTikTokCore(options) {
         if (!keys.length) {
           console.log(`  ⚠️ 标题太短/只有标签（${JSON.stringify(String(title || '').slice(0, 20))}），无法按本条作品定位`);
         }
+        // 2026-11-21 定案：keys 为空时**不许**用整页「所有人」兜底。
+        // 内容页里每一条历史作品都是「所有人」，整页兜底 = 无条件判成功，
+        // 账本会写 confirmed:true 而平台上根本没有这条视频（真机踩到过）。
+        let noKeyAbort = false;
 
         console.log('  ⏳ 等待视频出现在内容页...');
         let videoSeen = false;
@@ -1200,25 +1557,13 @@ async function publishToTikTokCore(options) {
               break;
             }
             if (!keys.length) {
-              // 没有可定位的标题：只能退回整页判断，且**明确标注**这次确认不牢靠
-              const text = await page.evaluate(() => document.body.innerText).catch(() => '');
-              const reviewing = /内容审查中|Under review|Checking/i.test(text);
-              const onlyMe = /仅自己|Only me/i.test(text);
-              const everyone = /所有人|Everyone/i.test(text);
-              if (!reviewing && everyone) {
-                publishSuccess = true;
-                usedFallback = true;
-                markConfirmed();
-                console.log(`  ✅ 审查完成，视频已公开（约为 ${i * 3} 秒；标题无法定位，按整页判断）`);
-                break;
-              }
-              if (!reviewing && !onlyMe) {
-                publishSuccess = true;
-                usedFallback = true;
-                markConfirmed();
-                console.log(`  ✅ 审查完成，仅自己已消失（约为 ${i * 3} 秒；标题无法定位，按整页判断）`);
-                break;
-              }
+              // 标题太短/只有标签 → 没法按本条定位。
+              // 整页「所有人」不能当判据（历史作品每条都是「所有人」→ 等于无条件成功）；
+              // 「仅自己已消失」同理。这里一律按「未确认」收尾，交给人工核对内容页。
+              noKeyAbort = true;
+              unconfirmedReason = '已点击 Post 且页面跳转到内容页，但标题太短无法定位本条作品，未自动确认公开';
+              console.log('  ⚠️ 标题无法定位本条 → 不做整页兜底，按「未确认」收尾（请人工核对内容页）');
+              break;
             } else if (pick.found && pick.state === 'private') {
               if (i % 20 === 0) console.log(`  ⏳ 本条作品仍是「仅自己」，继续等（${i * 3} 秒）`);
             }
@@ -1228,18 +1573,28 @@ async function publishToTikTokCore(options) {
             } catch (_) { break; }
           }
           if (!publishSuccess) {
-            console.log(keys.length
-              ? '  ⚠️ 等待审查超时（10分钟），本条作品仍未公开 → 结果未确认（窗口由 finally 统一关闭）'
-              : '  ⚠️ 等待审查超时（10分钟），结果未确认（窗口由 finally 统一关闭）');
+            if (!noKeyAbort) {
+              console.log(keys.length
+                ? '  ⚠️ 等待审查超时（10分钟），本条作品仍未公开 → 结果未确认（窗口由 finally 统一关闭）'
+                : '  ⚠️ 等待审查超时（10分钟），结果未确认（窗口由 finally 统一关闭）');
+              unconfirmedReason = '视频已发出（已跳转内容页），但审查 10 分钟仍未公开，当前可能仍在审核中';
+            }
           }
         } else {
           console.log('  ⚠️ 内容页未检测到视频，结果未确认');
+          unconfirmedReason = '已跳转内容页但未定位到本条作品，视频可能仍在处理中';
         }
-        if (usedFallback) {
-          console.log('  ℹ️ 本次确认用的是整页信息（没有可定位的标题），请在账号页核对「最后发布」');
+        if (usedFallback && !publishSuccess) {
+          console.log('  ℹ️ 标题无法定位本条作品 → 本次未自动确认公开，请到账号页核对「最后发布」');
         }
+      } else if (sawSuccessToast) {
+        // 2026-11-21：页面明确提示「Video published」但没跳转 —— 视频已发出，
+        // 只是没法核对公开状态。这种情况**绝不能**判拒绝（撤销标记 + 重试 = 重复发布）。
+        console.log('  ⚠️ 页面提示已发布，但未跳转到内容管理页（结果未确认，不重试）');
+        unconfirmedReason = '页面提示「已发布」，但未跳转内容管理页，无法核对公开状态（视频应已发出）';
       } else {
         console.log('  ⚠️ 未跳转到内容管理页，发布可能未成功（结果未确认）');
+        unconfirmedReason = '点 Post 后 2.5 分钟未跳转内容页，且未检测到失败/成功提示，发布结果未知';
       }
     }
 
@@ -1252,7 +1607,7 @@ async function publishToTikTokCore(options) {
     // 已点击发布但没能确认"公开发布"：给出明确的"未确认"结论，
     // 不假装成功（.published 已在点击时写入，所以不会重复上传）
     if (!publishSuccess) {
-      const reason = '已点击发布按钮，但在预算内无法确认发布结果（未确认）';
+      const reason = unconfirmedReason || '已点击发布按钮，但在预算内无法确认发布结果（未确认）';
       console.log(`  ⚠️ ${reason}`);
       // 把"未确认"写进标记，便于主进程/GUI 区分"点了按钮"和"确认公开"
       markUnconfirmed(reason);
@@ -1261,6 +1616,12 @@ async function publishToTikTokCore(options) {
       }
     }
   } catch (err) {
+    // TikTok 明确拒绝（err.rejected）：视频没发出，标记已撤销 + 已写 FAILED 可重试。
+    // 不能走 postedYet 分支（那会把 .published 写回来 + 设 posted=true 禁止重试）。
+    if (err && err.rejected === true) {
+      try { await trace.save(); } catch (_) {}
+      throw err;
+    }
     // 🔴 关键修复：如果已经点击 Post（postedYet=true），
     //    后续清理失败（trace.save / page.close 等）不致命，但要如实往外抛，
     //    让调用方知道"结果未确认"（旧实现只打日志然后正常返回 = 假成功）

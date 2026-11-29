@@ -64,22 +64,136 @@ export function visibilityOf(text) {
 }
 
 /**
+ * 生成「今天」的日期指纹正则，用来把**历史同标题作品**从候选块里剔掉。
+ *
+ * 为什么需要（2026-11-21 真机定案）：内容页里每一块都带发布时间
+ * （实测格式 `Nov 20, 8:12 PM`）。而 `titleKey()` 只取开头连续汉字串
+ * （如 `同样是100粉`），生成器把标题写重复时（11-21 那条和 11-20 一字不差），
+ * 光靠标题分不出新旧 —— 新作品块一旦还没渲染出来，扫描就会命中 11-20 那条
+ * 「所有人」判成 public。加一层日期过滤 = 老作品直接出局。
+ *
+ * 覆盖的写法：`Nov 21,` / `2026-11-21` / `刚刚` / `5 分钟前` / `2 hours ago` / `just now`。
+ * 认不出日期格式时**不猜**，宁可让调用方等到超时报"未确认"。
+ */
+export function freshDateRe(now = new Date()) {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1;
+  const d = now.getDate();
+  const pad = (n) => String(n).padStart(2, '0');
+  const parts = [
+    `\\b${MON[m - 1]}\\s+${d},`,                 // Nov 21,
+    `\\b${y}-${pad(m)}-${pad(d)}\\b`,            // 2026-11-21
+    `\\b(?:${pad(m)}/${pad(d)}|${pad(d)}/${pad(m)})/${String(y).slice(2)}\\b`,   // 11/21/26 或 21/11/26
+    '刚刚',
+    'just now',
+    '\\b\\d{1,2}\\s*(?:分钟|小时|minute|hour)s?\\s*(?:前|ago)',
+  ];
+  return new RegExp(parts.join('|'), 'i');
+}
+
+/**
  * 从"候选块"里挑出属于本条作品的那一块文本。
- * @param {string[]} blocks 页面上候选容器的 innerText（已按出现顺序）
+ * @param {string[]} blocks 页面上候选容器的 innerText（已按出现顺序，即"新→旧"）
  * @param {string} key titleKey() 的结果
+ * @param {{newestOnly?:boolean, freshRe?:RegExp|null}} [opts]
+ *   `newestOnly: true` = **只认最靠前的那一块**，绝不往后翻找。
+ *   `freshRe` = 今天日期指纹（`freshDateRe()`）；给了就**只收带这个日期的块**，
+ *     不带的老作品一律跳过。
+ *
+ *   为什么必须有（2026-11-21 真机定案）：
+ *   内容页按发布时间倒序，第一块就是本轮刚发的那条；但"按标题找块"根本无法区分新旧 ——
+ *   `titleKey()` 取的是开头的连续汉字串（如 `同样是100粉`），而生成器把标题写重复了：
+ *   11-21 那条标题和 11-20 那条**一字不差**。于是判定时：
+ *     新作品块还没渲染出来（标题不在 DOM 里）→ 继续往后扫
+ *     → 扫到 11-20 那条同标题老作品，它是「所有人」→ verdict='public' → markConfirmed()
+ *     → 账本写 confirmed:true，平台内容页 Nov 21 却是 0 条。
+ *   平台侧核对（11 个号，2026-11-21）：Nov 20=38 条 / Nov 19=31 / Nov 18=47 …**Nov 21=0**。
+ *   也就是说 11-21 的 7 个"已确认"全是拿老作品认出来的假成功。
+ *
  * @returns {{found:boolean, text:string, index:number, state:string|null}}
  */
-export function pickOwnBlock(blocks, key) {
+export function pickOwnBlock(blocks, key, { newestOnly = false, freshRe = null } = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
   if (!key) return { found: false, text: '', index: -1, state: null };
-  let best = { found: false, text: '', index: -1, state: null };
+
+  // 先按 key 把所有候选捞出来（保持 DOM 顺序 = 新→旧）
+  const hits = [];
   for (let i = 0; i < list.length; i++) {
     const text = String(list[i] || '');
     if (!text.includes(key)) continue;
-    const state = visibilityOf(text);
-    // 命中 title key 就算找到了；如果这一块还带可见性文案，直接就是它
-    if (!best.found) best = { found: true, text, index: i, state };
-    if (state) return { found: true, text, index: i, state };
+    hits.push({ i, text, state: visibilityOf(text), fresh: freshRe ? freshRe.test(text) : true });
+  }
+  if (!hits.length) return { found: false, text: '', index: -1, state: null };
+
+  if (freshRe) {
+    /**
+     * 有日期指纹时的三道闸（2026-11-21 事故的正面修法）：
+     *   1. 带今天日期的块 → 就是本条，直接用它（哪怕 state 还是 null/reviewing）
+     *   2. 一块都不带今天日期 → 只接受「状态不是 public」的块
+     *      （新作品在审时日期可能还没渲染出来，但它绝不会显示「所有人」）
+     *   3. 全被滤掉 → not-found，让调用方继续等到超时报"未确认"
+     *
+     * 为什么第 2 条不能省：11-21 那种假成功的本质是**拿 public 的老作品认新作品**。
+     * 只要「日期对不上 + 状态是 public」同时成立就一定是老作品，必须扔掉；
+     * 而「日期对不上 + 状态是 reviewing/仅自己」只可能是新作品（老作品不会在审）。
+     * 这样既堵死假成功，又不会因为日期格式没认出来就把所有正常发布拖成超时。
+     */
+    const freshHit = hits.find((h) => h.fresh);
+    if (freshHit) {
+      return { found: true, text: freshHit.text, index: freshHit.i, state: freshHit.state };
+    }
+    const notPublic = hits.find((h) => h.state !== 'public');
+    if (notPublic) {
+      return { found: true, text: notPublic.text, index: notPublic.i, state: notPublic.state };
+    }
+    return { found: false, text: '', index: -1, state: null };
+  }
+
+  if (newestOnly) {
+    /**
+     * ⚠️ 这里必须是「**最小的那块**」，不是「第一块」。
+     *
+     * 2026-11-21 真页面实测（TK01，collectBlocksFn 返回 5 块）：
+     *   [0] 2518 字符 ← 含 "Posts 43 Drafts 0" 列表头 + 第一个作品 + 第二个作品开头
+     *   [1] 2500 字符 ← 列表表头 + 第一个作品
+     *   [2] 2471 字符 ← 表头 + 第一个作品（日期开始出现）
+     *   [3] 2415 字符 ← 第一个作品完整 + 第二个作品开头
+     *   [4]  281 字符 ← **只有第一个作品自己**（时长/标题/字幕/描述/tags/日期/可见性/0 0 0）
+     *
+     * 块顺序不是「新→旧」，而是「外层大容器 → 内层小容器」：collectBlocksFn 的 hits
+     * 按 querySelectorAll 文档顺序收（祖先在前、后代在后），每个命中元素再向上爬最多 6 层
+     * 找含可见性文案的祖先。于是最外层那块会把列表头、甚至第二第三个作品一起吃进去，
+     * 它的可见性判定等同于「整个列表里只要有任何一个 public 就算 public」—— 拿它当真就是
+     * 假的成功：作品还在审查中，却被认成已公开。
+     *
+     * 正确的粒度只有**单个作品卡片**（281 字符那种）：它只包含这一条作品的
+     * 日期和可见性，state 才有意义。
+     *
+     * 怎么认出「单作品卡片」：数块里出现了几个发布日期。超级容器会把两三条
+     * 作品的日期一起吃进来（≥2 个），单作品卡片恒为 1 个。这比按长度猜可靠，
+     * 也不会因为某条作品的描述特别短就把别的块选成"最小"。
+     *
+     * 在一堆单作品块里挑 **index 最小的**：hits 保持 DOM 文档顺序，而内容页按
+     * 发布时间倒序，所以 DOM 最前面的就是本轮刚发的那条。
+     * （不能挑"全局最短"——老作品的描述可能更短，那会挑到老作品上。）
+     */
+    const DATE_RE = /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},/g;
+    const singles = hits.filter((x) => (x.text.match(DATE_RE) || []).length === 1);
+    if (singles.length) {
+      const h = singles[0];   // filter 保序，singles[0] 就是 DOM 最靠前的单作品块
+      return { found: true, text: h.text, index: h.i, state: h.state };
+    }
+    // 一块都没渲染出日期（页面刚跳过来、列表还没铺完）→ 退回最短块：
+    // state 多半是 null，调用方会判 unknown 继续等，不会假成功。
+    const h = hits.reduce((a, b) => (b.text.length < a.text.length ? b : a));
+    return { found: true, text: h.text, index: h.i, state: h.state };
+  }
+
+  let best = { found: false, text: '', index: -1, state: null };
+  for (const h of hits) {
+    if (!best.found) best = { found: true, text: h.text, index: h.i, state: h.state };
+    if (h.state) return { found: true, text: h.text, index: h.i, state: h.state };
   }
   return best;
 }
@@ -88,6 +202,28 @@ export function pickOwnBlock(blocks, key) {
  * 一次轮询的判定：调用方把 pickOwnBlock 的结果交进来。
  * @returns {'public'|'private'|'reviewing'|'not-found'|'unknown'}
  */
+/**
+ * 块文本里是否真的含有「本次这条」的标题（不是只含前 6 个字的 titleKey）。
+ *
+ * 为什么还要这一道：`titleKey()` 只取标题开头的连续汉字（`运营海外账号`），
+ * 同一题材的两条不同标题会得到同一个 key —— 例如
+ *   「运营海外账号A，网络卡到想砸电脑？」 和 「运营海外账号B，粉丝刷不出主页」
+ * 都切出 `运营海外账号`。此时 `pickOwnBlock` 命中的块可能是**另一条**作品，
+ * 它的可见性文案与本次无关，判定等于白做。
+ *
+ * 所以最终确认要看**完整标题的前 20 个字**（平台可能截断标题，不能要求整串）。
+ * 宁可认不出来（→ 继续等 → 超时报"未确认"），也不拿别的作品凑成功。
+ *
+ * @param {string} text  候选块 innerText
+ * @param {string} title 本次发布的标题原文
+ * @returns {boolean} 没给标题时一律放行（无从比对，交回上层按 key 判）
+ */
+export function matchesOwnTitle(text, title) {
+  const full = String(title || '').trim();
+  if (!full) return true;
+  const probe = full.slice(0, 20);
+  return String(text || '').includes(probe);
+}
 export function verdictOf(pick, { requireOwn = true } = {}) {
   if (!pick || !pick.found) return requireOwn ? 'not-found' : 'unknown';
   return pick.state || 'unknown';

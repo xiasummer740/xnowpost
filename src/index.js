@@ -1,5 +1,7 @@
 import 'dotenv/config';
-import { generateVideoContent, generatePostContent, setScreenshotContext } from './engine/text.js';
+import { generateVideoContent, generatePostContent, setScreenshotContext, setStrategy, getActiveMarket } from './engine/text.js';
+import { getStrategy, strategyKeys } from './engine/strategy.js';
+import { sanitizeBrand, sanitizeBrandDeep } from './engine/brand.js';
 import { describeScreenshots } from './engine/vision.js';
 import { maskPromoCodes } from './engine/mask.js';
 import { generateImageToFile, generatePlaceholderToFile, imageQuality } from './engine/image.js';
@@ -17,6 +19,9 @@ import { validateApiKeys } from './engine/apikey.js';
 import { getDeepSeekConfig, getSceneCount, getVideoStyleConfig, getContentPolicy } from './engine/config.js';
 import { resolveDataDir } from './paths.js';
 import { writeFileAtomic, writeJsonAtomic } from './fs-atomic.js';
+// 自动发布的平台分派只有一份实现（2026-11-29 审计 P0-2）：界面和 CLI 都走这里，
+// 以前 index.js 自己写 `if instagram / else TikTok`，与 publish-one.js 漂移了两次。
+import { publishOneItem } from './publisher/publish-one.js';
 import path from 'path';
 import fs from 'fs-extra';
 
@@ -80,10 +85,17 @@ function readUserImages() {
  * @returns {{tagLine:string, bilingual:string}}
  */
 async function writeContentFiles(sessionDir, c) {
+  // 品牌兜底（2026-11-04 用户口径：不要出现上游品牌，用我的品牌 XNOW）。
+  // 引擎侧 text.js 已经归一过一次，这里再跑一遍是因为**发布器读的是这两个 txt**：
+  // 标题/描述只要漏一个上游招牌名，发出去就撤不回来（幂等，不会改写正常的 XNOW）。
+  const rebranded = sanitizeBrandDeep(c);
+  if (rebranded.length) {
+    console.log(`🏷️ 写盘前品牌归一：${rebranded.slice(0, 6).join(', ')}${rebranded.length > 6 ? ` 等 ${rebranded.length} 处` : ''}`);
+  }
   // 标签规范化：英文标签原文常带空格（"#secure browsing"），TikTok 只把空格前那段当标签，
   // 后面变成普通文字 → 白写。统一去掉空格（#SecureBrowsing / #securebrowsing 都能被索引），
   // 并按小写去重，避免 #VPN 和 #vpn 重复占位。
-  const normTag = (t) => String(t || '').replace(/^#/, '').replace(/\s+/g, '').trim();
+  const normTag = (t) => sanitizeBrand(String(t || '')).replace(/^#/, '').replace(/\s+/g, '').trim();
   const seenTag = new Set();
   const tagLine = [...(c.tags_zh || []), ...(c.tags_en || [])]
     .map(normTag)
@@ -101,9 +113,23 @@ async function writeContentFiles(sessionDir, c) {
 
   // 发布用 Description（中英双语）：国内用户看中文、海外用户看英文。
   // 在**生成阶段**就定稿，发布器直接原样粘贴，不再临时拼装 —— 这样文案是"一处生成、多处一致"。
-  // 只取前两屏字幕，避免描述过长影响完读率（TikTok 上限 2200 字）。
+  /**
+   * 取前两屏 + **最后一屏**（2026-11-14 用户口径「主要以网站涨粉 播放 点赞 为主」）：
+   * 原来只取前两屏 —— 而 CTA（"0.03元起，官网下单自动交付"）通常写在**最后一句**，
+   * 发布器贴的是 `描述.txt`，那份里没有 CTA，观众看完根本不知道去哪买，等于白投。
+   * 现在补最后一屏：痛点（前两屏）+ 卖点/CTA（末屏）都在描述里。
+   */
+  const scenes = c.scenes || [];
+  const pickIdx = new Set();
+  if (scenes.length) {
+    pickIdx.add(0);
+    if (scenes.length > 1) pickIdx.add(1);
+    pickIdx.add(scenes.length - 1);   // CTA 一般在末屏
+  }
   const pairLines = [];
-  for (const s of (c.scenes || []).slice(0, 2)) {
+  for (const idx of [...pickIdx].sort((a, b) => a - b)) {
+    const s = scenes[idx];
+    if (!s) continue;
     if (s.scene_text_zh) pairLines.push(s.scene_text_zh);
     if (s.scene_text_en) pairLines.push(s.scene_text_en);
   }
@@ -122,7 +148,14 @@ async function writeContentFiles(sessionDir, c) {
   }
   const postTagLine = picked.join(' ');
 
-  const bilingual = [c.title_zh || '', c.title_en || '', pairLines.join('\n'), postTagLine]
+  /**
+   * 品牌官网必须写进 `描述.txt`（2026-11-13 抓到的真 bug）：
+   * 上面那行 `文案.txt` 一直带 `${brandLine()}`，但**视频走的是 `描述.txt`**
+   * （TikTok/Ins 发布器读的是它）—— 于是真机发出去的文案里没有官网，
+   * 只有 `文案.txt` 那份带（没人看那份）。用户口径是「推 xnow.taikon.top」，
+   * 官网丢了等于这条广告白投。两份都加，别再漏。
+   */
+  const bilingual = [c.title_zh || '', c.title_en || '', pairLines.join('\n'), `${postTagLine}${brandLine()}`]
     .filter((s) => String(s || '').trim())
     .join('\n\n');
   await writeFileAtomic(path.join(sessionDir, '描述.txt'), bilingual, 'utf-8');
@@ -232,6 +265,7 @@ async function runVideoPipeline(sessionDir, index, topic) {
           filepath: slidePath,
           width: 1080, height: 1920, index: idx + 1,
           title: scenes[idx].scene_text_zh, subtitle: scenes[idx].scene_text_en,
+          market: getActiveMarket(),
           shotType: scenes[idx].shot_type, cameraMove: scenes[idx].camera_move, mood: scenes[idx].mood,
         });
         generatedImages.add(idx);
@@ -278,6 +312,7 @@ async function runVideoPipeline(sessionDir, index, topic) {
           filepath: slidePathOf(slidesDir, idx),
           width: 1080, height: 1920, index: idx + 1,
           title: s.scene_text_zh, subtitle: s.scene_text_en,
+          market: getActiveMarket(),
           shotType: s.shot_type, cameraMove: s.camera_move, mood: s.mood,
         }).catch(err => {
           failedIdx.add(idx);
@@ -310,10 +345,15 @@ async function runVideoPipeline(sessionDir, index, topic) {
         // 生出来的乱码英文海报字（"TINKI DIVIDED SWIND ED 7"），底下再叠我们的标题就很乱。
         // 海报感靠光影/构图给，字只能由 Canvas 叠加（那才是可控的中文标题 + 网址）。
         prompt: `${c.title_en}, cinematic dark backdrop, neon rim light, shallow depth of field, ` +
-          `clean product-tech mood, no text, no letters, no words, no watermark, no logo`,
+          // no signage / no storefront 是 2026-11-05 补的：光写 "no text" 挡不住 Kolors 往街景里
+          // 塞霓虹招牌（实拍抽帧里标题正上方一块绿色灯牌带着字母轮廓，模糊但很抢眼）。
+          // 禁掉整类物体比禁笔画有效。
+          `clean product-tech mood, abstract background, no signage, no storefront, no street signs, ` +
+          `no billboards, no text, no letters, no words, no watermark, no logo`,
         filepath: path.join(sessionDir, '封面.png'),
         width: 1080, height: 1920, index: 0,
         title: c.title_zh, subtitle: c.title_en,
+        market: getActiveMarket(),
         tags: [...(c.tags_zh||[]), ...(c.tags_en||[])],
       });
     } catch (err) {
@@ -402,9 +442,11 @@ async function runPostPipeline(sessionDir, index, topic, textName = '文案.txt'
 
   const cards = [
     { idx:1, title:c.title_zh, sub:c.title_en, points:[zhs[0],zhs[1]].filter(Boolean), prompt:c.image_desc },
-    { idx:2, title:zhs[0]||c.title_zh, sub:ens[0]||'', points:[zhs[2],zhs[1]].filter(Boolean), prompt:`XNOW service dashboard showing ${c.title_en}, clean modern UI` },
-    { idx:3, title:zhs[1]||zhs[0]||'', sub:ens[1]||'', points:[zhs[2],ens[0]].filter(Boolean), prompt:`social media marketing results, ${ens[0]||c.title_en}, success visualization` },
-    { idx:4, title:zhs[2]||'立即体验', sub:'xnow.taikon.top', points:[zhs[0],'秒级交付 无需密码'].filter(Boolean), prompt:`XNOW ${c.title_en}, CTA, register now, energetic orange gold` },
+    // 卡 2/4 以前在 prompt 里硬写了 XNOW —— 生图模型只会把字母画成乱码（实测），
+    // 品牌由 Canvas 叠字负责，prompt 里不再出现任何品牌/网址（2026-11-04）。
+    { idx:2, title:zhs[0]||c.title_zh, sub:ens[0]||'', points:[zhs[2],zhs[1]].filter(Boolean), prompt:`clean service dashboard UI mockup showing ${c.title_en}, modern minimal interface, no text` },
+    { idx:3, title:zhs[1]||zhs[0]||'', sub:ens[1]||'', points:[zhs[2],ens[0]].filter(Boolean), prompt:`social media marketing results, ${ens[0]||c.title_en}, success visualization, no text` },
+    { idx:4, title:zhs[2]||'立即体验', sub:'xnow.taikon.top', points:[zhs[0],'秒级交付 无需密码'].filter(Boolean), prompt:`${c.title_en}, call-to-action composition, energetic orange gold, no text` },
   ];
 
   for (const card of cards) {
@@ -414,6 +456,7 @@ async function runPostPipeline(sessionDir, index, topic, textName = '文案.txt'
       width: 1080, height: 1920, index: card.idx,
       title: card.title, subtitle: card.sub,
       points: card.points,
+      market: getActiveMarket(),
       tags: [...(c.tags_zh||[]), ...(c.tags_en||[])],
     });
   }
@@ -460,6 +503,21 @@ async function main() {
   const autoPublish = args.includes('--auto-publish');
   const accountIdx = args.indexOf('--account');
   const accountName = accountIdx !== -1 && accountIdx + 1 < args.length ? args[accountIdx + 1] : '';
+
+  // 定向业务线（可选）：--strategy ad_delivery 只出投放业务的内容，
+  // 不传就按权重抽签（定时任务/界面按钮都不传，行为不变）。
+  const stratIdx = args.indexOf('--strategy');
+  const strategyKey = stratIdx !== -1 && stratIdx + 1 < args.length ? args[stratIdx + 1].trim() : '';
+  if (strategyKey) {
+    const picked = getStrategy(strategyKey);
+    if (!picked) {
+      console.error(`\n❌ 未知业务线 --strategy ${strategyKey}`);
+      console.error(`   可选: ${strategyKeys().map(k => `${k}(${getStrategy(k).label})`).join('  ')}\n`);
+      return 1;
+    }
+    setStrategy(strategyKey);
+    console.log(`🎯 本次定向业务线: ${picked.label}（${strategyKey}）`);
+  }
 
   // === 预检 0：图文 + 自动发布的组合不可能成功（P2-2）===
   // TikTok 发布器只支持视频（需要 mp4），旧实现会在**烧完 DeepSeek + 4 张生图费用之后**
@@ -628,29 +686,36 @@ async function main() {
     }
 
     try {
-      const { publishToTikTok } = await import('./publisher/tiktok.js');
-      const url = await publishToTikTok({
-        sessionPath: sessionDir,
-        videoFile: path.join(sessionDir, videoFile),
-        titleFile: path.join(sessionDir, txtFile),
+      /**
+       * 按**这个账号的平台**选发布器（2026-11-13 用户口径「每个不同的平台是要分开的」）。
+       *
+       * 2026-11-29 审计（P0-2）：这里原来是 `if instagram / else 走 TikTok`，
+       * 于是 platform=youtube 的号（配置里真实存在 YT01）被丢进 TikTok Studio 上传。
+       * 真实证据：scheduler-2026-11-28.log 13:45 那轮 #36「📤 自动发布 → TikTok（YT01）」
+       * +「📹 打开 TikTok Studio...」连试 3 次全失败 → 轮次记录 failed，
+       * DeepSeek/生图/配音和时间每轮白烧，内容一次都没发到 YouTube；
+       * 若该环境恰好还有 TikTok 会话，就是"把 YouTube 的内容发到 TikTok"（点了 Post 收不回）。
+       *
+       * 现在统一走 publish-one.js#publishOneItem —— 界面对 `publishOne()` 也是这一份分派：
+       * 适配器优先（youtube）→ 老实现（tiktok/instagram）→ 都不匹配就明确失败，不再兜底成 tiktok。
+       */
+      const acctPlatform = String(account.platform || 'tiktok').toLowerCase();
+      const r = await publishOneItem({
+        item: {
+          path: sessionDir,
+          title: '',
+          txtFile: txtFile ? path.join(sessionDir, txtFile) : undefined,
+        },
         envId: account.bitEnvId,
         apiKey: config.bitApiKey || '',
-        // 预算必须小于宿主 15 分钟超时，超时会提前结束并明确报"未确认"
         budgetMs: AUTO_PUBLISH_BUDGET_MS,
-        // 发布器「点了 Post 但没确认结果」时不会抛错，只会回调这里 ——
-        // 以前不接这个回调，于是把"未确认"直接当成了 ✅ 成功（P0-2）
-        onUnconfirmed: ({ reason } = {}) => {
-          publishUnconfirmed = true;
-          console.log(`  ⚠️ 发布结果未确认：${reason || '预算内无法确认已公开'}`);
-        },
+        platform: acctPlatform,
+        log: (_level, msg) => console.log(`  ${String(msg || '').trim()}`),
       });
-      // 标记里也可能是未确认（发布器写入 confirmed:false）
-      try {
-        const marker = JSON.parse(fs.readFileSync(path.join(sessionDir, '.published'), 'utf-8'));
-        if (marker && (marker.confirmed === false || marker.note === 'post-clicked-unconfirmed')) {
-          publishUnconfirmed = true;
-        }
-      } catch (_) { /* 没有标记就按未确认处理 */ publishUnconfirmed = true; }
+      const url = r.url || '';
+      // 「点了 Post 但没证明公开」既不算成功、也不许重发（语义不变，来源从标记文件改成返回值）
+      if (r.unconfirmed) publishUnconfirmed = true;
+      else if (!r.ok) throw new Error(r.message || `发布失败（${acctPlatform}）`);
       if (publishUnconfirmed) {
         // 视频确实点过 Post → published:true，让下一轮**不会**重发；但本轮如实报"未确认"
         await markFailed(sessionDir, '发布未确认', new Error('已点击发布按钮，但预算内无法确认已公开'), { published: true });

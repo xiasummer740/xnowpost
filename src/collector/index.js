@@ -30,12 +30,24 @@ const SCRAPERS = {
   x: scrapeX,
 };
 
+const PROFILE_URL_BUILDERS = {
+  tiktok: (u) => `https://www.tiktok.com/${u}`,
+  instagram: (u) => `https://www.instagram.com/${encodeURIComponent(u)}/`,
+  youtube: (u) => `https://www.youtube.com/@${encodeURIComponent(u)}`,
+  x: (u) => `https://x.com/${encodeURIComponent(u)}`,
+  facebook: (u) => `https://www.facebook.com/${encodeURIComponent(u)}`,
+  xiaohongshu: (u) => `https://www.xiaohongshu.com/user/profile/${encodeURIComponent(u)}`,
+};
+
 /** 保存/更新账号元数据（用户名、主页链接等） */
 function saveAccountMeta(account, platform, username) {
   try {
     let meta = {};
     if (fs.existsSync(ACCOUNT_META_PATH)) meta = fs.readJsonSync(ACCOUNT_META_PATH);
-    const profileUrl = platform === 'tiktok' ? `https://www.tiktok.com/${username}` : '';
+    // 主页链接按平台拼（2026-11-12 加 Ins：以前只有 tiktok 分支，其它平台点「主页」没反应）
+    const clean = String(username || '').replace(/^@/, '').trim();
+    const build = PROFILE_URL_BUILDERS[platform];
+    const profileUrl = clean && build ? build(clean) : '';
     meta[account] = { platform, username, profileUrl, updatedAt: new Date().toISOString() };
     writeJsonAtomicSync(ACCOUNT_META_PATH, meta, 2);   // 原子写，避免半截 JSON
   } catch (e) {
@@ -81,7 +93,8 @@ async function saveStats(db, account, platform, date, stats) {
 }
 
 
-export async function collectAll(filterAccounts = null) {
+export async function collectAll(filterAccounts = null, opts = {}) {
+  const filterPlatform = String(opts.platform || '').trim().toLowerCase();
   // 本地日期（原来用 toISOString() 是 UTC，北京时间 00:00–08:00 会记成"昨天"，与日报查询错位）
   const date = todayStr();
   await ensureDB(DB_PATH);
@@ -111,13 +124,49 @@ export async function collectAll(filterAccounts = null) {
 
   let accounts = loadAccounts();
   // 过滤指定账号
+  // ⚠️ 要记下"这是不是只采了一部分号"（2026-11-07）：
+  // 日报页顶部的「采集完成 10/11 个账号」读的是当天**最后一轮**证据，
+  // 而单号重采也会写一份证据。如果那份不区分，重采完 02 号，页头就会变成
+  // 「采集完成 1/1 个账号」—— 看起来像当天只采了一个号，属于新的误导。
+  // 所以部分采集的证据单独命名（collect-HHMM-single.json），readCollectEvidence 不认它。
+  /**
+   * `totalEnabled` 是"全量"的基数 —— **必须按本次采集的平台算**（2026-11-14 修）。
+   *
+   * 踩的坑：配置里有 19 个号（11 TikTok + 8 Ins），定时任务 06:00 只采 11 个 TikTok 号，
+   * 于是 `11 < 19` 被判成"部分采集"（scoped=true）→ **永远不写 collect-meta.json**
+   * → 日报页永远停在最后一次"非 scoped"的日期（实测卡在 11/12，而库里今天有 56 条）。
+   *
+   * 对那个平台来说 11 个就是全部，就该写戳。所以平台过滤后要重算基数。
+   */
+  let totalEnabled = accounts.length;
+  let scoped = false;
+  // 平台过滤（2026-11-13）：一个采集任务只管一个平台
+  if (filterPlatform) {
+    const before = accounts.length;
+    accounts = accounts.filter(a => String(a.platform || 'tiktok').toLowerCase() === filterPlatform);
+    console.log(`📋 只采 ${filterPlatform} 平台：${before} → ${accounts.length} 个账号`);
+    if (!accounts.length) {
+      // 不能 `return`：一律 return 会让退出码是 0，调度器/手动采集都记「✅ 完成」，
+      // 而实际上一个号都没采（2026-11-29 修）。配置指错了平台是要人改的事，
+      // 重试没有任何意义 —— 单独用退出码 5 表示「没有可采的账号」，调度器不重试。
+      const err = new Error(`配置里没有 ${filterPlatform} 平台的账号（这个任务指向了一个没有账号的平台，请先加号或改任务的平台）`);
+      err.noAccounts = true;
+      throw err;
+    }
+    // 该平台的号全采 → 算全量（写 collect-meta），不再一律 scoped
+    totalEnabled = accounts.length;
+    scoped = false;
+  }
   if (filterAccounts && filterAccounts.length > 0) {
     accounts = accounts.filter(a => filterAccounts.includes(a.name));
     if (accounts.length === 0) {
-      console.log('⚠️ 没有匹配的账号，检查账号名称是否正确');
-      return;
+      // 同上：静默 return 会被记成成功，而实际什么都没采
+      const err = new Error(`没有匹配的账号（指定了 ${filterAccounts.join(',')}，配置里找不到），检查账号名称是否正确`);
+      err.noAccounts = true;
+      throw err;
     }
-    console.log(`📋 将采集 ${accounts.length} 个账号: ${accounts.map(a => a.name).join(', ')}`);
+    scoped = accounts.length < totalEnabled;
+    console.log(`📋 将采集 ${accounts.length}/${totalEnabled} 个账号: ${accounts.map(a => a.name).join(', ')}${scoped ? '（部分采集）' : ''}`);
   }
 
   if (accounts.length === 0) {
@@ -149,7 +198,7 @@ export async function collectAll(filterAccounts = null) {
       const envId = String(acc.browserEnv || acc.bitEnvId || '').trim();
       if (!envId) {
         console.log(`  ⚠️ 跳过账号 ${acc.name}（未配置浏览器环境）`);
-        failures.push({ account: acc.name, reason: '未配置浏览器环境' });
+        failures.push({ account: acc.name, platform: acc.platform, reason: '未配置浏览器环境' });
         continue;
       }
 
@@ -160,12 +209,12 @@ export async function collectAll(filterAccounts = null) {
           : await openBitProfile(envId, bitApiKey);
       } catch (e) {
         console.log(`  ⚠️ 跳过账号 ${acc.name}（${e.message}）`);
-        failures.push({ account: acc.name, reason: e.message });
+        failures.push({ account: acc.name, platform: acc.platform, reason: e.message });
         continue;
       }
       if (!opened) {
         console.log(`  ⚠️ 跳过账号 ${acc.name}（浏览器环境打开失败）`);
-        failures.push({ account: acc.name, reason: '浏览器环境打开失败' });
+        failures.push({ account: acc.name, platform: acc.platform, reason: '浏览器环境打开失败' });
         continue;
       }
 
@@ -181,9 +230,17 @@ export async function collectAll(filterAccounts = null) {
       try {
         const page = await context.newPage();
         console.log(`  📡 ${acc.platform}: 开始采集...`);
-        // 把账号信息传下去：Instagram 需要 username 才能定位自己的主页
-        const result = await fn(page, { account: acc.name, username: acc.username || '' });
-        const { stats, username, insufficient, partial } = normalizeResult(result);
+        // ⚠️ 进采集器**之前**就要把已知用户名带上（2026-11-07）。
+        // TikTok 的 Studio 分析页不显示 @handle，`pickAtUsername` 常常抓空；
+        // 而分析页跑完还要顺路读主页资料卡（粉丝/关注/获赞）—— 主页地址就是靠这个 handle 拼的。
+        // 以前只传 acc.username（配置里没填就是空串），于是：
+        //   handle 空 → scrapers/tiktok.js 里 `username ? scrapeProfileCounts(...) : null` → 主页整段跳过
+        //   → 这个号只入库分析页 5 项，粉丝/关注/获赞 全是「—」。
+        // 现场证据：output/2026-11-07/collect-1106.json 的 11 号正是这一种。
+        // 现在把 env-accounts.json / 配置里的用户名提前解析出来一起传下去。
+        const knownUser = resolveUsername('', envAccounts, accounts, envId, acc.name);
+        const result = await fn(page, { account: acc.name, username: knownUser || acc.username || '' });
+        const { stats, username, insufficient, partial, missing } = normalizeResult(result);
         // 页面抓不到用户名就用本地已有的（env-accounts.json > 配置 accounts[].username）
         const finalUsername = resolveUsername(username, envAccounts, accounts, envId, acc.name);
 
@@ -196,24 +253,25 @@ export async function collectAll(filterAccounts = null) {
         if (stats) {
           await saveStats(db, acc.name, acc.platform, date, stats);
           db.persist();   // 原子写：进程被杀也不会把整个历史库截断
-          allResults.push({ account: acc.name, platform: acc.platform, stats, username: finalUsername });
+          allResults.push({ account: acc.name, platform: acc.platform, stats, username: finalUsername, missing });
           console.log(`  ✅ ${acc.name}: ${JSON.stringify(stats)}${finalUsername ? ' (@' + finalUsername + ')' : ''}`);
           if (partial) {
             partialCount++;
-            console.log(`  ℹ️ ${acc.name}: 只拿到主页的粉丝/关注/获赞，播放/点赞/评论 TikTok 仍是「--」`);
+            // 别只说"只拿到主页数字"：现在能精确说出缺哪几项（2026-11-07）
+            console.log(`  ⚠️ ${acc.name}: 这一轮没采全，缺 ${missing.length} 项：${missing.join(', ') || '未知'}`);
           }
         } else if (insufficient) {
           insufficientCount++;
           console.log(`  ℹ️ ${acc.name}: 数据不足（TikTok 只给「--」占位，不是页面结构问题）`);
-          failures.push({ account: acc.name, reason: '数据不足（页面显示 --）', insufficient: true });
+          failures.push({ account: acc.name, platform: acc.platform, reason: '数据不足（页面显示 --）', insufficient: true });
         } else {
           console.log(`  ⚠️ ${acc.name}: 无数据（未登录或页面结构变化，详见上方日志）`);
-          failures.push({ account: acc.name, reason: '未解析到指标' });
+          failures.push({ account: acc.name, platform: acc.platform, reason: '未解析到指标' });
         }
         await page.close();
       } catch (err) {
         console.error(`  ❌ ${acc.name}: ${err.message}`);
-        failures.push({ account: acc.name, reason: err.message });
+        failures.push({ account: acc.name, platform: acc.platform, reason: err.message });
       } finally {
         // 无论成功失败都要关闭浏览器窗口，防止堆积
         if (useFox) await closeFoxProfile(envId, foxApi);
@@ -231,21 +289,45 @@ export async function collectAll(filterAccounts = null) {
         atLocal: new Date().toLocaleString('zh-CN', { hour12: false }),
         ok: allResults.length > 0,
         total: accounts.length,
+        // scoped=true 表示这一轮只采了部分账号（单号重采 / 手动勾了几个），
+        // 别让它在日报页头部冒充"当天全量那轮"
+        scoped,
+        totalEnabled,
         collected: allResults.length,
-        insufficient: insufficientCount + partialCount,
+        /**
+         * insufficient 只算「真的数据不足」（分析页全是 --、一个数字都没拿到）。
+         * 2026-11-29 修：旧写法写成 `insufficientCount + partialCount`，把
+         * "拿到主页粉丝/关注/获赞、只缺播放点赞评论" 的号也算成数据不足 →
+         * 日报页会用「TikTok 只返回 -- 占位」去解释一个其实已经拿到数据的号。
+         * 两者含义不同，界面文案也不同，所以分开存。
+         */
+        insufficient: insufficientCount,
+        notFull: insufficientCount + partialCount,
         partial: partialCount,
-        accounts: allResults.map((r) => ({ account: r.account, platform: r.platform, metrics: Object.keys(r.stats).length })),
+        accounts: allResults.map((r) => ({
+          account: r.account,
+          platform: r.platform,
+          metrics: Object.keys(r.stats).length,
+          // 缺哪几项写进证据：界面和复盘都要靠它，不能只有个 metrics 计数
+          missing: Array.isArray(r.missing) ? r.missing : [],
+        })),
         failures,
       };
       const stamp = new Date().toTimeString().slice(0, 5).replace(':', '');
-      writeJsonAtomicSync(dataPath('output', date, `collect-${stamp}.json`), evidence, 2);
+      // 部分采集单独命名：readCollectEvidence 只认 collect-HHMM.json（全量轮次）
+      writeJsonAtomicSync(dataPath('output', date, `collect-${stamp}${scoped ? '-single' : ''}.json`), evidence, 2);
     } catch (e) {
       console.warn(`  ⚠️ 保存采集证据失败: ${e.message}`);
     }
 
     // 保存采集时间戳 —— **只有真的采到数据才写**
     // 否则界面会拿今天的时间戳去配一页空白/旧数据，等于骗人（2026-10-19 事故）
-    if (allResults.length > 0) {
+    //
+    // ⚠️ 部分采集（单号重采）不写这个戳（2026-11-07）：
+    // 它记的是"今天这一轮全量采集采到了几个号"，被 1 个号的重采覆盖成 `accounts: 1`，
+    // 日报页头和 Dashboard 的采集概览就会说"今天只采了 1 个账号"。
+    // 单号的结果已经落在 collect-HHMM-single.json，界面按号读得到，不需要动这个全局戳。
+    if (allResults.length > 0 && !scoped) {
       try {
         writeJsonAtomicSync(COLLECT_META_PATH, {
           date,
@@ -256,6 +338,9 @@ export async function collectAll(filterAccounts = null) {
       } catch (e) {
         console.warn(`  ⚠️ 保存采集时间戳失败: ${e.message}`);
       }
+    } else if (allResults.length > 0) {
+      // 部分采集：数据已入库，只是不动"今天全量那轮"的戳。别让日志说成"没数据"
+      console.log(`  ℹ️ 部分采集（${allResults.length} 个号）已入库，不覆盖「今天已采集」的时间戳`);
     } else {
       console.log('  ⚠️ 本轮没有任何数据入库，不更新「已采集」时间戳');
     }
@@ -276,8 +361,14 @@ export async function collectAll(filterAccounts = null) {
     }
   }
   if (partialCount > 0) {
-    console.log(`\nℹ️ ${partialCount} 个号只有主页数字（粉丝/关注/获赞）入库：`);
-    console.log('   Studio 分析页的播放/点赞/评论仍是「--」，等那些号有播放数据后会自动补上。');
+    // 逐号列出缺了哪几项：只说"N 个号只拿到主页数字"会让人以为缺的永远是播放/点赞/评论，
+    // 实际 2026-11-07 那轮里有号是反过来（分析页拿到了、主页三项全丢）。
+    console.log(`\n⚠️ ${partialCount}/${allResults.length} 个号这一轮没采全（数据已入库，缺的项空着）：`);
+    for (const r of allResults) {
+      if (!Array.isArray(r.missing) || r.missing.length === 0) continue;
+      console.log(`   ${r.account}: 缺 ${r.missing.length} 项 → ${r.missing.join(', ')}`);
+    }
+    console.log('   缺项会留空（界面上显示「—」），下次采集自动补；要立刻补就单独重采这个号。');
   }
   // 全军覆没时必须非零退出，否则调度器会把"什么都没采到"记成 ✅ 完成
   if (allResults.length === 0 && failures.length > 0) {
@@ -356,9 +447,20 @@ if (isMain && !process.argv[1].includes('src/index.js')) {
     ? process.argv[accIdx + 1].split(',').map(s => s.trim()).filter(Boolean)
     : null;
 
-  if (filterAccounts) console.log(`📋 过滤账号: ${filterAccounts.join(', ')}`);
+  /**
+   * --platform：只采这个平台的号（2026-11-13 平台隔离）。
+   * 不传 = 老行为（采全部）。采集器内部本来就按每个账号自己的 platform 选 scraper，
+   * 这个参数只是让"一个定时任务只管一个平台"这件事能落到实处。
+   */
+  const platIdx = process.argv.indexOf('--platform');
+  const filterPlatform = platIdx > -1 && platIdx + 1 < process.argv.length
+    ? String(process.argv[platIdx + 1]).trim().toLowerCase()
+    : '';
 
-  collectAll(filterAccounts).then(async () => {
+  if (filterAccounts) console.log(`📋 过滤账号: ${filterAccounts.join(', ')}`);
+  if (filterPlatform) console.log(`📋 过滤平台: ${filterPlatform}`);
+
+  collectAll(filterAccounts, { platform: filterPlatform }).then(async () => {
     // ⚠️ 别在 collectAll 一 resolve 就 process.exit()：2026-10-20 10:00 那轮采完 10 个号、
     // 证据已写成 ok/10/10，退出时却撞上 libuv
     // `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING)`（退出码 0xC0000409），
@@ -370,7 +472,8 @@ if (isMain && !process.argv[1].includes('src/index.js')) {
   }).catch(err => {
     console.error('\n❌ 采集失败:', err.message || err);
     // 退出码 2 = 只是"数据不足"（页面全是 -- 占位）：调度器据此不重试、不当成偶发故障
-    process.exitCode = err && err.insufficient ? 2 : 1;
+    // 退出码 5 = "没有可采的账号"（平台没配号 / 指定的号不存在）：重试也没用，等配置改
+    process.exitCode = err && err.insufficient ? 2 : err && err.noAccounts ? 5 : 1;
     setTimeout(() => process.exit(process.exitCode), 800);
   });
 }

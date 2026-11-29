@@ -170,3 +170,38 @@ test('summarizeSkips 聚合成一句话', () => {
   assert.ok(s.includes('旧日期会话 1'));
   assert.equal(summarizeSkips([]), '');
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-21：被拒时视频可能已发出，必须判 skip（防一条变四条）
+// ─────────────────────────────────────────────────────────────────────────────
+test('FAILED 带 published:true（被拒但点过 Post）→ skip，不重发', () => {
+  const r = classifySession({
+    files: ['video.mp4', '文案.txt', '.published-partial'],
+    published: null,
+    failed: { stage: '发布被拒', reason: 'TikTok 拒绝发布：Upload failed', published: true, note: 'post-clicked-unconfirmed' },
+  });
+  assert.equal(r.action, 'skip');
+  assert.equal(r.reason, 'failed-published');
+});
+
+test('FAILED(published:false) 且是发布阶段失败 → retry（代理不通这种真没发出的要重发）', () => {
+  const r = classifySession({
+    files: ['video.mp4', '文案.txt'],
+    published: null,
+    failed: { stage: '自动发布', reason: '无法打开指纹浏览器环境 TK03: ProxyUnreachable', published: false },
+  });
+  assert.equal(r.action, 'retry');
+  assert.equal(r.reason, 'retry-publish');
+});
+
+test('.published(note=post-clicked-unconfirmed) 优先于 FAILED → skip unconfirmed', () => {
+  // 真机 pm_1226 / pm_1253 的形态：FAILED 写着"未发出"，但账本记了 4 次点击、内容页有作品。
+  // .published 一旦存在就沿这条路走，不看 FAILED。
+  const r = classifySession({
+    files: ['video.mp4', '文案.txt'],
+    published: { confirmed: false, note: 'post-clicked-unconfirmed', unconfirmedReason: 'TikTok 报拒绝' },
+    failed: { stage: '发布被拒', published: true },
+  });
+  assert.equal(r.action, 'skip');
+  assert.equal(r.reason, 'unconfirmed');
+});

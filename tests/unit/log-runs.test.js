@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupLogRuns, filterRuns, formatDuration } from '../../src/renderer/lib/log-runs.js';
+import {
+  humanDuration, friendlyTitle, costText, summarizeRuns,
+} from '../../src/renderer/lib/log-runs.js';
 
 const L = (time, type, message, source = 'scheduler') => ({ time, key: time, type, message, source });
 
@@ -106,4 +109,61 @@ test('formatDuration：秒/分/时 三档', () => {
   assert.equal(formatDuration(157 * 1000), '2 分 37 秒');
   assert.equal(formatDuration(3.5 * 3600 * 1000), '3 小时 30 分');
   assert.equal(formatDuration(NaN), '');
+});
+
+// ── 人话展示层（2026-11-29 用户口径「作为小白普通人来讲，我看不懂」）──
+
+test('humanDuration：把秒级精度抹成人话', () => {
+  assert.equal(humanDuration(3 * 1000), '几秒');
+  assert.equal(humanDuration(45 * 1000), '45 秒');
+  // 2 分 36 秒 / 2 分 26 秒 → 都是「3 分钟 / 2 分钟」，不再让人自己换算
+  assert.equal(humanDuration(156 * 1000), '3 分钟');
+  assert.equal(humanDuration(146 * 1000), '2 分钟');
+  assert.equal(humanDuration(11 * 60 * 1000), '11 分钟');
+  assert.equal(humanDuration(3.35 * 3600 * 1000), '3 小时 21 分');
+  assert.equal(humanDuration(2 * 3600 * 1000), '2 小时');
+  assert.equal(humanDuration(NaN), '');
+  assert.equal(humanDuration(-1), '');
+});
+
+test('friendlyTitle：调度器的机器味标题翻成人话', () => {
+  assert.equal(
+    friendlyTitle('批量 · 账号 INS10（3/3）'),
+    '批量生成 · INS10（3 个号的第 3 个）',
+  );
+  assert.equal(friendlyTitle('批量 · 账号 INS09(2/3)'), '批量生成 · INS09（3 个号的第 2 个）');
+  assert.equal(friendlyTitle('批量 · 账号 INS01'), '批量生成 · INS01');
+  assert.equal(friendlyTitle('启动 / 配置（不属于任何一轮任务）'), '应用启动 · 开机配置');
+  // 认不出来的原样输出，不许吞掉调度器以后新加的任务名
+  assert.equal(friendlyTitle('数据采集 + 日报'), '数据采集 + 日报');
+  assert.equal(friendlyTitle('养号'), '养号');
+  assert.equal(friendlyTitle(''), '');
+});
+
+test('costText：四位小数没人读得下去', () => {
+  assert.equal(costText(0.0324), '¥0.03');
+  assert.equal(costText(0.346), '¥0.35');
+  assert.equal(costText(1.2), '¥1.20');
+  assert.equal(costText(0.004), '不到 1 分钱');
+  assert.equal(costText(0), '');
+  assert.equal(costText(), '');
+});
+
+test('summarizeRuns：顶部那句「今天跑了几轮、几成几败」', () => {
+  const runs = [
+    { pre: true, result: 'muted' },     // 启动杂项，不算任务
+    { result: 'success' },
+    { result: 'success' },
+    { result: 'error' },
+    { result: 'unknown' },
+  ];
+  assert.deepEqual(summarizeRuns(runs), {
+    total: 4, success: 2, error: 1, unknown: 1, misc: 1,
+  });
+  assert.deepEqual(summarizeRuns([]), {
+    total: 0, success: 0, error: 0, unknown: 0, misc: 0,
+  });
+  assert.deepEqual(summarizeRuns(null), {
+    total: 0, success: 0, error: 0, unknown: 0, misc: 0,
+  });
 });

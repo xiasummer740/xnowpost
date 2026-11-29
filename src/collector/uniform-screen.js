@@ -102,14 +102,25 @@ export function applyUniformScreen(env, opts = {}) {
   return { ...out, ok: true };
 }
 
-/** 批量：把 camoufox_data 下所有 TKxx 环境统一（脚本用）。 */
+/**
+ * 批量：把 camoufox_data 下**所有平台**的环境统一（脚本用）。
+ *
+ * ⚠️ 2026-11-13 修：这里原来只匹配 `/^TK\d\d$/` —— 加了 Ins 以后，
+ * 批量统一对 INS01/INS03 完全不生效（实测它们停在 avail 1920×1032 / 1536×912，
+ * 而 TK 号都是 1292×994）。用户看到的就是「窗口大小老是变、有的号大一圈」。
+ * 现在按**环境名通用规则**匹配：2~12 位字母数字（TK01 / INS01 / IG02 …），
+ * 并跳过以 `_` 开头的内部目录（`_screen-backup-*` 这类备份）。
+ */
 export function applyUniformScreenToAll(opts = {}) {
   const root = opts.root || resolveDataRoot();
   if (!root) return { root: '', results: [] };
   const envs = fs
     .readdirSync(root)
-    .filter((n) => /^TK\d\d$/.test(n))
+    .filter((n) => /^[A-Za-z]{2,6}\d{1,3}$/.test(n))
+    .filter((n) => {
+      try { return fs.statSync(path.join(root, n)).isDirectory(); } catch (_) { return false; }
+    })
     .sort()
-    .filter((n) => !opts.only || opts.only === n);
+    .filter((n) => !opts.only || opts.only === n.toUpperCase());
   return { root, results: envs.map((env) => applyUniformScreen(env, { ...opts, root })) };
 }

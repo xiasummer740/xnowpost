@@ -87,6 +87,26 @@
           <span v-if="collectSchedActive" class="x-tag brand">每天 {{ collectTime }} 执行</span>
           <span v-else class="x-hint">改了这里也要点右上角「保存全部」</span>
         </div>
+
+        <!--
+          按平台分开的采集闹钟（2026-11-15）：YouTube 06:10 / Instagram 06:20 是**独立任务**，
+          以前这里不显示、保存时又被 filter 掉 → 点一次「保存全部」就消失。
+          现在列出来，开关就地可改；保存时原样带回（src/renderer/lib/schedule-save.js）。
+        -->
+        <div v-if="otherCollectJobs.length" class="crow top-line oc-row">
+          <span class="lbl">按平台的采集</span>
+          <label
+            v-for="j in otherCollectJobs"
+            :key="j.id"
+            class="oc-item"
+            :title="`${j.label || ''}｜账号：${j.collectAccounts || '全部'}`"
+          >
+            <input type="checkbox" v-model="j.enabled" />
+            <b>{{ j.time }}</b>
+            <span class="plat" :class="'p-' + (j.platform || 'tiktok')">{{ platformLabel(j.platform) }}</span>
+            <span class="oc-n">{{ (j.collectAccounts || '').split(',').filter(Boolean).length }} 个号</span>
+          </label>
+        </div>
       </div>
     </div>
 
@@ -138,22 +158,46 @@
           <div v-if="job.mode === 'warmup' || job.mode === 'batch'" class="warm-picker">
             <button
               class="x-input warm-acc"
-              :class="{ empty: !warmCount(job) }"
+              :class="{ empty: !warmCount(job), mixed: !!mixWarn(job) }"
               :title="warmTitle(job)"
               @click.stop="toggleWarmDrop(globalIndex(group, jIdx), $event.currentTarget)"
             >
               {{ warmCount(job) ? `已选 ${warmCount(job)} 个号` : (job.mode === 'batch' ? '选择要处理的账号' : '选择要养的账号') }}
               <span class="warm-caret">▾</span>
             </button>
+            <!-- 跨平台就直接挂在行上：用户不一定展开下拉，但一定要看见这个闹钟到点会被跳过 -->
+            <span
+              v-if="mixWarn(job)"
+              class="mix-flag"
+              :title="mixWarn(job)"
+            >⚠️ 跨平台</span>
+            <!--
+              平台切换（2026-11-15 祥哥：「这个切换平台的方式不好用」）。
+              以前是一个小药丸「Instagram ⇄」，点一下**轮换**到下一个平台 ——
+              看不出有几个平台、也看不出下一个是谁，点错了还得再点两次转回来。
+              现在改成一行分段按钮：每个平台的号都列出来（带数量），点哪个就是哪个。
+            -->
+            <div class="platseg" role="group" aria-label="平台">
+              <button
+                v-for="p in platformChoices(job)"
+                :key="p.key"
+                class="platseg-btn"
+                :class="[{ on: effectivePlatform(job) === p.key }, 'p-' + p.key]"
+                :title="p.count ? `${p.label}：${p.count} 个号可选` : `${p.label}：还没有配置账号`"
+                @click.stop="setJobPlatform(globalIndex(group, jIdx), p.key)"
+              >
+                {{ p.label }}<em v-if="p.count">{{ p.count }}</em>
+              </button>
+            </div>
             <Teleport to="body">
               <div v-if="warmOpen === globalIndex(group, jIdx)" class="acc-drop warm-drop" :style="warmStyle">
                 <div class="warm-head">
                   <button class="warm-link" @click.stop="warmAll(globalIndex(group, jIdx), true)">全选</button>
                   <button class="warm-link" @click.stop="warmAll(globalIndex(group, jIdx), false)">清空</button>
-                  <span class="warm-tip">{{ warmCount(job) }} / {{ accounts.length }}</span>
+                  <span class="warm-tip">{{ warmCount(job) }} / {{ accountsForJob(job).length }}</span>
                 </div>
                 <label
-                  v-for="acc in accounts"
+                  v-for="acc in accountsForJob(job)"
                   :key="acc.name"
                   class="warm-item"
                   :class="{ on: isWarmSel(job, acc.name) }"
@@ -162,8 +206,10 @@
                   <span class="warm-box">{{ isWarmSel(job, acc.name) ? '✓' : '' }}</span>
                   <span class="an">{{ acc.name }}</span>
                   <span class="env" :class="{ bad: !acc.bitEnvId }">{{ acc.bitEnvId || '未配置环境' }}</span>
+                  <span class="plat" :class="'p-' + (acc.platform || 'tiktok')">{{ platformLabel(acc.platform) }}</span>
                 </label>
-                <div v-if="!accounts.length" class="warm-item empty">还没有配置账号</div>
+                <div v-if="!accountsForJob(job).length" class="warm-item empty">还没有配置账号</div>
+                <div v-if="mixWarn(job)" class="warm-mix">⚠️ {{ mixWarn(job) }}</div>
               </div>
             </Teleport>
           </div>
@@ -178,8 +224,21 @@
               @keydown.down.prevent="onAccArrow(globalIndex(group, jIdx), 1)"
               @keydown.up.prevent="onAccArrow(globalIndex(group, jIdx), -1)"
               @keydown.enter.prevent="onAccEnter(globalIndex(group, jIdx))"
-              placeholder="留空 = 仅生成不发布"
+              placeholder="留空 = 仅生成不发布 / 发布类的闹钟选一个号"
             />
+            <!-- 单账号模式（只发布 / 仅视频）也要能选平台：下拉只列该平台的号 -->
+            <div class="platseg" role="group" aria-label="平台">
+              <button
+                v-for="p in platformChoices(job)"
+                :key="p.key"
+                class="platseg-btn"
+                :class="[{ on: effectivePlatform(job) === p.key }, 'p-' + p.key]"
+                :title="p.count ? `${p.label}：${p.count} 个号可选` : `${p.label}：还没有配置账号`"
+                @click.stop="setJobPlatform(globalIndex(group, jIdx), p.key)"
+              >
+                {{ p.label }}<em v-if="p.count">{{ p.count }}</em>
+              </button>
+            </div>
             <!-- 下拉挂到 body 上（卡片 overflow 会把它裁掉），fixed 定位跟着输入框 -->
             <Teleport to="body">
               <div v-if="job._showDropdown" class="acc-drop" :style="job._dropStyle || {}">
@@ -192,6 +251,7 @@
                 >
                   <span class="an">{{ acc.name }}</span>
                   <span class="env" :class="{ bad: !acc.bitEnvId }">{{ acc.bitEnvId || '未配置环境' }}</span>
+                  <span class="plat" :class="'p-' + (acc.platform || 'tiktok')">{{ platformLabel(acc.platform) }}</span>
                 </div>
                 <div v-if="filteredAccs(globalIndex(group, jIdx)).length === 0" class="acc-opt empty">无匹配账号</div>
               </div>
@@ -255,8 +315,11 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 
 import TimePicker from '../components/TimePicker.vue'
-import { MODE_OPTIONS as modeOptions, MODE_LABEL_MAP as modeLabelMap } from '../constants.js'
+import { MODE_OPTIONS as modeOptions, MODE_LABEL_MAP as modeLabelMap, LEGACY_MODE_LABELS } from '../constants.js'
+import { preserveUnmanagedCollectJobs, preserveUnknownModeJobs, dedupeById } from '../lib/schedule-save.js'
 import { reconcileJobIds, nextJobId as nextJobIdFrom } from '../../job-ids.js'
+// 平台名/清单的唯一来源（2026-11-15：以前这里写死 tiktok ↔ instagram 两个平台来回切）
+import { platformOf } from '../platforms.js'
 
 const jobs = ref([])
 const accounts = ref([])
@@ -295,6 +358,14 @@ const collectSchedActive = computed(() => {
   const j = jobs.value.find((x) => x.mode === 'collect')
   return !!j && j.enabled !== false
 })
+// 采集面板只管"第一条 collect"；其余按平台分开的 collect 任务单独列出来（2026-11-15）
+const managedCollectId = computed(() => {
+  const j = jobs.value.find((x) => x.mode === 'collect')
+  return j ? j.id : null
+})
+const otherCollectJobs = computed(() =>
+  jobs.value.filter((j) => j.mode === 'collect' && j.id !== managedCollectId.value),
+)
 
 // 去重后的账号列表（按名称去重，保留第一个）
 const uniqueAccounts = computed(() => {
@@ -307,9 +378,23 @@ const uniqueAccounts = computed(() => {
 })
 
 function platformLabel(val) {
-  const map = { tiktok:'TikTok', xiaohongshu:'小红书', facebook:'Facebook', instagram:'Instagram', youtube:'YouTube', x:'X (Twitter)' }
-  return map[val] || val
+  return platformOf(val).name
 }
+
+/**
+ * 卡片上「平台」标签点一下切到**下一个真有账号的平台**。
+ * 2026-11-15：以前写死 `tiktok ? instagram : tiktok`，
+ * 有了 YouTube 之后点它永远切不到 YT，用户只能手动去配置页改 platform 字段。
+ */
+const platformCycle = computed(() => {
+  const order = []
+  for (const a of uniqueAccounts.value) {
+    const p = String(a.platform || 'tiktok').toLowerCase()
+    if (!order.includes(p)) order.push(p)
+  }
+  return order.length ? order : ['tiktok']
+})
+
 function selectAllCollect() {
   collectSelection.value = uniqueAccounts.value.map(a => a.name)
 }
@@ -528,6 +613,121 @@ function warmList(job) {
 }
 function warmCount(job) { return warmList(job).length }
 function isWarmSel(job, name) { return warmList(job).includes(name) }
+
+/* ── 平台（2026-11-13 用户口径「每个不同的平台是要分开的，不要混在一起」）──
+   定时页必须让人一眼看出"这个闹钟跑的是哪个平台的号"，
+   并且在勾了跨平台账号时**当场拦住** —— 调度器那边也会拒绝，但等到点保存/到点跑才知道就太晚了。 */
+function platformOfAccount(name) {
+  const a = sortedAccounts.value.find((x) => String(x.name) === String(name))
+  return a ? String(a.platform || 'tiktok').toLowerCase() : ''
+}
+/** 这个闹钟涉及的平台（去重） */
+function jobPlatforms(job) {
+  const list = (job.mode === 'warmup' || job.mode === 'batch') ? warmList(job) : (job.account ? [String(job.account)] : [])
+  const set = new Set()
+  for (const n of list) {
+    const p = platformOfAccount(n)
+    if (p) set.add(p)
+  }
+  return [...set]
+}
+/** 混合平台时返回那句话，用它做警告；单平台返回空串 */
+function mixWarn(job) {
+  const ps = jobPlatforms(job)
+  if (ps.length <= 1) return ''
+  const names = ps.map((p) => platformLabel(p)).join('、')
+  return `这批账号跨了 ${ps.length} 个平台（${names}）—— 养号/批量不能混平台，请按平台分开建闹钟`
+}
+
+/**
+ * 这个闹钟应该看到哪些账号（2026-11-14 用户口径「这个地方也要按平台分开」）。
+ *
+ * 以前养号/批量的账号列表**把 21 个号全列出来**（TikTok 11 个 + Ins 10 个混在一起），
+ * 任务明明是 Instagram 的，下拉里全是 TK01–TK11 —— 挑账号要靠记环境名。
+ * 现在：
+ *   · 已经选了账号 → 按已选账号的平台过滤（保证同一批不混平台）；
+ *   · 还没选（新闹钟）→ 按 `job.platform`（用户在卡片上选的平台）过滤；
+ *   · 两个都没有 → 才显示全部（老数据没 platform 字段时不能把号藏起来）。
+ */
+/**
+ * 这个闹钟当前"算哪个平台"（2026-11-14）：
+ *   · 卡片上显式选过 → 就是它；
+ *   · 没选但已勾的号都是同一个平台 → 那个平台（老数据兼容）；
+ *   · 都没有 → tiktok（新闹钟默认）。
+ */
+function effectivePlatform(job) {
+  const explicit = String((job && job.platform) || '').toLowerCase()
+  if (explicit) return explicit
+  const ps = jobPlatforms(job)
+  if (ps.length === 1) return ps[0]
+  return 'tiktok'
+}
+
+/**
+ * 卡片上要显示那几个平台按钮（2026-11-15 祥哥「这个切换平台的方式不好用」）。
+ *
+ * 以前是一个药丸「Instagram ⇄」循环切换：看不出有几个平台、下一个是谁。
+ * 现在把**配置里真实有账号的平台**都列出来，带账号数；当前平台永远在（哪怕是 0 个号，
+ * 否则「切到 YouTube 之后按钮消失」会让人以为坏了）。
+ */
+function platformChoices(job) {
+  const counts = new Map()
+  for (const a of accounts.value || []) {
+    const p = String(a.platform || 'tiktok').toLowerCase()
+    counts.set(p, (counts.get(p) || 0) + 1)
+  }
+  const cur = effectivePlatform(job)
+  if (!counts.has(cur)) counts.set(cur, 0)
+  return [...counts.entries()]
+    .map(([key, count]) => ({ key, count, label: platformLabel(key) }))
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+}
+
+/**
+ * 点平台按钮切平台（2026-11-15）。
+ *
+ * 比"轮换"多做一件事：**每个平台各记各的选择**（`_selByPlat`，`_` 开头不写盘）。
+ * 从 TikTok 切到 Instagram 再切回来，11 个 TK 号还在 —— 以前是直接清空，
+ * 用户切一下就得重选 11 个号。
+ */
+function setJobPlatform(i, key) {
+  const job = jobs.value[i]
+  if (!job) return
+  const next = String(key || '').toLowerCase()
+  const cur = effectivePlatform(job)
+  if (!next || next === cur) return
+  const isList = job.mode === 'warmup' || job.mode === 'batch'
+  job._selByPlat = job._selByPlat || {}
+  job._selByPlat[cur] = isList ? warmList(job) : (job.account ? [job.account] : [])
+  const back = Array.isArray(job._selByPlat[next]) ? job._selByPlat[next].slice() : []
+  job.platform = next
+  if (isList) setWarmList(i, back)
+  else job.account = back[0] || ''
+  saveError.value = `已切到 ${platformLabel(next)}：${back.length ? `这个平台上次选了 ${back.length} 个号` : '还没选号，点账号框挑'}`
+  setTimeout(() => { saveError.value = '' }, 6000)
+}
+
+/** 点平台标签切换（**旧实现**，保留给脚本/测试引用；界面已改用上面的分段按钮） */
+function toggleJobPlatform(i) {
+  const job = jobs.value[i]
+  if (!job) return
+  const cycle = platformCycle.value
+  const cur = effectivePlatform(job)
+  const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length]
+  setJobPlatform(i, next)
+}
+
+function accountsForJob(job) {
+  const all = sortedAccounts.value || []
+  // 平台优先：卡片上显式选的平台 > 已选账号反推的平台 > 不过滤
+  const target = String((job && job.platform) || '').toLowerCase()
+    || (jobPlatforms(job).length === 1 ? jobPlatforms(job)[0] : '')
+  if (!target) return all
+  const filtered = all.filter((a) => String(a.platform || 'tiktok').toLowerCase() === target)
+  // 过滤后一个都不剩就别硬撑（配置可能还没填对），回退成全量避免"下拉空的选不了"
+  return filtered.length ? filtered : all
+}
+
 function warmTitle(job) {
   const l = warmList(job)
   return l.length ? `按这个顺序养：${l.join(' → ')}` : '点一下勾选要养的账号（可多选，会按勾选顺序一个号一个号养）'
@@ -544,7 +744,8 @@ function toggleWarmAcc(i, name) {
   setWarmList(i, next.sort())
 }
 function warmAll(i, on) {
-  setWarmList(i, on ? accounts.value.map((a) => a.name) : [])
+  // 只全选**当前平台可见的**那些（下拉已经按平台过滤，全选不能再把别的平台带进来）
+  setWarmList(i, on ? accountsForJob(jobs.value[i]).map((a) => a.name) : [])
 }
 function warmMin(job) {
   const v = Number(job && job.warmupMinutesMin)
@@ -602,6 +803,7 @@ function placeWarmDrop(el) {
   if (!el || typeof el.getBoundingClientRect !== 'function') return
   const r = el.getBoundingClientRect()
   const width = 232
+  // 高度按全量算（过滤后的条数只会更少，算大一点只是底部多留白，不会截断）
   const height = Math.min(300, Math.max(60, accounts.value.length * 28 + 46))
   const below = window.innerHeight - r.bottom
   const flipUp = below < height + 14 && r.top > height + 14
@@ -636,11 +838,12 @@ async function load() {
   if (!jobs.value.length) resetDefaults()
   // 与磁盘数据对账：修复历史遗留的重复 id，并把发号器对齐到当前最大 id
   idSeq = reconcileJobIds(jobs.value)
-  // 同步旧标签：确保标签与模式一致（"早间内容"→"视频+图文"等）
+  // 只把**历史默认标签**对齐到当前模式名（"早间内容"→"视频+图文"）。
+  // 不能无条件覆盖："发布（YouTube）" 这种带平台的标签每次打开页面都会被改成 "只发布"，
+  // 平台信息就丢了（2026-11-15）。
   for (const job of jobs.value) {
-    if (modeLabelMap[job.mode] && job.label !== modeLabelMap[job.mode]) {
-      job.label = modeLabelMap[job.mode]
-    }
+    if (!modeLabelMap[job.mode]) continue
+    if (!job.label || LEGACY_MODE_LABELS.includes(job.label)) job.label = modeLabelMap[job.mode]
   }
   // 加载账号列表（用于闹钟的账号选择器）
   try {
@@ -665,6 +868,7 @@ function addJob() {
     label: '仅视频',
     enabled: true,
     account: '',
+    platform: 'tiktok',   // 新闹钟默认 TikTok；卡片上点平台标签可切（2026-11-14）
   })
 }
 
@@ -797,6 +1001,17 @@ async function save() {
               if (k.startsWith('_')) continue
               plain[k] = v
             }
+            /**
+             * 平台随闹钟一起存下来（2026-11-13 用户口径「每个不同的平台是要分开的」）。
+             * 为什么要在界面算：调度器只能按"账号名反查配置"猜平台，
+             * 而账号可能被改名/删掉；存下来就是**当时的意图**，不会因为后来改配置而跑错平台。
+             * 混平台时**不写** platform（留空 = 让调度器按账号再判一次并拒绝执行）。
+             */
+            const ps = jobPlatforms(j)
+            // 卡片上显式选的平台优先（2026-11-14）；没选才按已勾账号反推，混平台留空让调度器拒绝
+            // ⚠️ 这里的循环变量叫 `j`（不是 job）—— 写成 job 会报 "job is not defined"（已踩）
+            const explicitPlat = String(j.platform || '').toLowerCase()
+            plain.platform = explicitPlat || (ps.length === 1 ? ps[0] : '')
             return plain
           }),
       ),
@@ -810,6 +1025,14 @@ async function save() {
      */
     if (collectTime.value) {
       const existing = jobs.value.find((j) => j.mode === 'collect')
+      /**
+       * 采集也要记平台（2026-11-13）：没勾具体账号时，调度器靠 `job.platform` 决定
+       * `--platform` 参数（否则会把两个平台混在一轮里采）。
+       * 勾了账号就按账号算 —— 混平台时留空，让调度器拒绝执行。
+       */
+      const selPlats = [...new Set(
+        (collectSelection.value || []).map((n) => platformOfAccount(n)).filter(Boolean),
+      )]
       raw.push({
         id: (existing && Number(existing.id)) || nextJobId(),
         time: collectTime.value,
@@ -817,15 +1040,41 @@ async function save() {
         label: '数据采集 + 日报',
         enabled: collectAuto.value !== false,
         collectAccounts: collectSelection.value.join(','),
+        platform: selPlats.length === 1 ? selPlats[0] : '',
       })
+
+      /**
+       * 2026-11-15 真机事故：这条 `filter(mode !== 'collect')` 把**按平台分开的采集任务**
+       * （06:10 YouTube / 06:20 Instagram）一起过滤掉了，而保存时只重新生成一条 ——
+       * 祥哥点了一次「保存全部」，那两条当场消失。现在把面板不管的 collect 原样带回。
+       */
+      raw.push(...preserveUnmanagedCollectJobs(jobs.value, existing && existing.id))
     }
 
-    const result = await window.xnowpost.saveSchedules(raw)
+    // 界面完全不认识的模式（老数据的 auto/post、以后可能新增的）也原样带回，不静默删
+    // ⚠️ 'collect' 必须算「认识」的：漏了它，采集任务会被上面和这里各保留一次
+    //    （2026-11-15 自测踩到：点一次保存 → 13 条，11/31/32 外面多出 36/37/38）
+    raw.push(...preserveUnknownModeJobs(
+      jobs.value,
+      ['batch', 'video', 'publish', 'warmup', 'collect', ...modeOptions.map((o) => o.value)],
+    ))
+
+    // 最后一道闸：同一个 id 只留一条（重复 = 同一个闹钟每天跑两次）
+    const finalJobs = dedupeById(raw)
+    const result = await window.xnowpost.saveSchedules(finalJobs)
     if (!result || !result.ok) {
       saveError.value = result?.message || '保存失败'
+      saved.value = false
     } else {
-      saved.value = true
-      saveError.value = ''
+      // 混平台的闹钟：调度器那边会拒绝执行，但不能等到点跑了才知道 —— 存完就直说。
+      // 用 warn 样式（不是红错误）：保存本身是成功的，只是这个闹钟到点会跳过。
+      const mixed = raw.filter((j) => (j.mode === 'warmup' || j.mode === 'batch' || j.mode === 'collect')
+        && !j.platform
+        && (j.mode === 'collect' ? String(j.collectAccounts || '').split(',').filter(Boolean).length : warmList(j).length) > 1)
+      saveError.value = mixed.length
+        ? `已保存。但有 ${mixed.length} 个闹钟混了多个平台的账号（${mixed.map((j) => j.time).join('、')}）—— 到点会被跳过，请按平台分开建闹钟`
+        : ''
+      saved.value = mixed.length === 0
       // 保存成功后把内存里的 collect 条目对齐磁盘，避免下次保存重复发号
       const collectJob = raw.find((j) => j.mode === 'collect')
       const idx = jobs.value.findIndex((j) => j.mode === 'collect')
@@ -835,7 +1084,7 @@ async function save() {
       } else if (idx >= 0) {
         jobs.value.splice(idx, 1)
       }
-      setTimeout(() => (saved.value = false), 3000)
+      setTimeout(() => { saved.value = false; saveError.value = ''; }, mixed.length ? 8000 : 3000)
     }
   } catch (err) {
     saveError.value = err.message || '保存异常'
@@ -1279,6 +1528,116 @@ async function save() {
 }
 .warm-item .env.bad {
   color: var(--warn);
+}
+/* 平台标签：让「这个号是哪个平台的」一眼可见（2026-11-13 平台隔离） */
+.plat {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  color: var(--text-2);
+  background: var(--bg2);
+  white-space: nowrap;
+  flex: none;
+}
+.plat.p-instagram { color: #e88aa8; border-color: rgba(225, 48, 108, .45); background: rgba(225, 48, 108, .1); }
+.plat.p-tiktok { color: #ff7d99; border-color: rgba(255, 46, 91, .4); background: rgba(255, 46, 91, .09); }
+.plat.p-youtube { color: #f28b8b; border-color: rgba(255, 0, 0, .38); background: rgba(255, 0, 0, .08); }
+/**
+ * 平台切换 = 一行分段按钮（2026-11-15 祥哥「这个切换平台的方式不好用」）。
+ * 以前是一个「Instagram ⇄」药丸循环切换，看不出有几个平台；现在每个平台一颗按钮、带账号数，
+ * 选中的那颗填充品牌色，一眼能看出"这个闹钟在哪个平台"。
+ */
+.platseg {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg2);
+  border: 1px solid var(--stroke);
+}
+.platseg-btn {
+  appearance: none;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.6;
+  padding: 1px 7px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.platseg-btn em {
+  font-style: normal;
+  font-size: 9.5px;
+  opacity: .75;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .08);
+}
+.platseg-btn:hover { color: var(--text); background: var(--bg3); }
+.platseg-btn.on {
+  color: #fff;
+  background: var(--brand);
+  border-color: var(--brand);
+}
+.platseg-btn.on em { background: rgba(0, 0, 0, .22); opacity: .95; }
+.platseg-btn.p-youtube.on { background: #d33; border-color: #d33; }
+/* 采集面板里"按平台的采集"那几行 */
+.oc-row { flex-wrap: wrap; row-gap: 6px; }
+.oc-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  padding: 2px 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  background: var(--bg2);
+  cursor: pointer;
+}
+.oc-item b { color: var(--text); font-weight: 600; }
+.oc-item .oc-n { opacity: .7; }
+.acc-opt .plat { margin-left: 6px; }
+.warm-item .plat { margin-left: 6px; }
+/* 混平台警告：只在勾了跨平台账号时出现，红边但不拦保存（调度器那边会跳过这个闹钟） */
+.warm-acc.mixed {
+  border-color: rgba(245, 165, 36, .6);
+  color: var(--warn);
+}
+.plat-btn {
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: var(--bg3);
+  transition: border-color .15s, filter .15s;
+}
+.plat-btn:hover { filter: brightness(1.25); border-color: currentColor; }
+.plat-btn::after { content: ' ⇄'; opacity: .65; font-size: 9px; }
+.mix-flag {  flex: none;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--warn);
+  border: 1px solid rgba(245, 165, 36, .5);
+  background: var(--warn-soft);
+  white-space: nowrap;
+  cursor: help;
+}
+.warm-mix {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--warn);
+  border: 1px solid rgba(245, 165, 36, .35);
+  background: var(--warn-soft);
 }
 .warm-dur {
   display: flex;

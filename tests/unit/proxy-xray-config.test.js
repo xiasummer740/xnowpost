@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildXrayConfig, DEFAULT_PORTS, PRIVATE_CIDRS } from '../../src/proxy/xray-config.js';
+import { buildXrayConfig, buildMultiXrayConfig, findOrphanEnvs, DEFAULT_PORTS, PRIVATE_CIDRS } from '../../src/proxy/xray-config.js';
 
 const outbound = {
   protocol: 'vless',
@@ -64,4 +64,132 @@ test('原始 outbound 不被就地改写（tag 由 config 决定）', () => {
   const c = buildXrayConfig({ outbound: src });
   assert.equal(c.outbounds[0].tag, 'proxy');
   assert.equal(src.tag, 'whatever');
+});
+
+// ── 多节点版（SK5 一条环境一条出口） ──
+const sk5 = (i) => ({
+  protocol: 'socks',
+  settings: { servers: [{ address: `10.0.0.${i}`, port: 1080, users: [{ user: `u${i}`, pass: `p${i}` }] }] },
+  streamSettings: { network: 'tcp' },
+});
+
+test('多节点：N 条 SK5 各自一个出站，tag 依次 proxy-0..N-1', () => {
+  const c = buildMultiXrayConfig({ outbounds: [sk5(1), sk5(2), sk5(3)], ports: [1080, 1081, 1082] });
+  const tags = c.outbounds.map((o) => o.tag);
+  assert.deepEqual(tags, ['proxy-0', 'proxy-1', 'proxy-2', 'direct', 'block']);
+  assert.equal(c.outbounds[0].protocol, 'socks');
+  assert.equal(c.inbounds.length, 3);
+  assert.equal(c.inbounds[0].settings.auth, 'noauth');
+});
+
+test('多节点：每个端口一条 rule，端口 → 指定节点', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2), sk5(3)],
+    ports: [1080, 1081, 1082],
+    slots: [
+      { port: 1080, nodeIndex: 0 },
+      { port: 1081, nodeIndex: 1 },
+      { port: 1082, nodeIndex: 2 },
+    ],
+  });
+  const rules = c.routing.rules;
+  assert.deepEqual(rules[0].ip, PRIVATE_CIDRS);
+  assert.equal(rules[0].outboundTag, 'direct');
+  const map = {};
+  for (const r of rules.slice(1, 4)) map[r.inboundTag[0]] = r.outboundTag;
+  assert.deepEqual(map, { 'socks-1080': 'proxy-0', 'socks-1081': 'proxy-1', 'socks-1082': 'proxy-2' });
+  assert.equal(rules[rules.length - 1].outboundTag, 'proxy-0');
+});
+
+test('多节点：台账越界/非法端口退回 0 号节点，不让环境悄悄断网', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2)],
+    ports: [1080, 1081],
+    slots: [
+      { port: 1080, nodeIndex: 99 },
+      { port: 9999, nodeIndex: 1 },
+      { port: 1081, nodeIndex: -1 },
+    ],
+  });
+  const bound = {};
+  for (const r of c.routing.rules.slice(1, 3)) bound[r.inboundTag[0]] = r.outboundTag;
+  assert.deepEqual(bound, { 'socks-1080': 'proxy-0', 'socks-1081': 'proxy-0' });
+});
+
+test('多节点：没有节点清单 / 没有端口都明确报错', () => {
+  assert.throws(() => buildMultiXrayConfig({ outbounds: [], ports: [1080] }), /清单为空/);
+  assert.throws(() => buildMultiXrayConfig({ outbounds: [sk5(1)], ports: [] }), /端口/);
+});
+
+test('多节点：原始出站不被就地改 tag', () => {
+  const src = { ...sk5(1), tag: 'keep-me' };
+  const c = buildMultiXrayConfig({ outbounds: [src], ports: [1080] });
+  assert.equal(c.outbounds[0].tag, 'proxy-0');
+  assert.equal(src.tag, 'keep-me');
+  assert.ok(!JSON.stringify(c).includes('geoip:'));
+});
+
+test('多节点：没绑定节点的端口会进 unassigned（会兜底共用 0 号，必须报出来）', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2)],
+    ports: [1080, 1081, 1082],
+    slots: [{ port: 1080, nodeIndex: 1 }],
+  });
+  assert.deepEqual(c.unassigned, [1081, 1082]);
+  // 绑上的那个照旧用指定节点
+  const rule = c.routing.rules.find((r) => r.inboundTag && r.inboundTag[0] === 'socks-1080');
+  assert.equal(rule.outboundTag, 'proxy-1');
+  // 没绑的确实兜底到 0 号
+  const fallback = c.routing.rules.find((r) => r.inboundTag && r.inboundTag[0] === 'socks-1081');
+  assert.equal(fallback.outboundTag, 'proxy-0');
+});
+
+test('多节点：全部分配时 unassigned 为空数组', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2)],
+    ports: [1080, 1081],
+    slots: [
+      { port: 1080, nodeIndex: 0 },
+      { port: 1081, nodeIndex: 1 },
+    ],
+  });
+  assert.deepEqual(c.unassigned, []);
+});
+
+// 2026-11-28 真事：INS08 显式拿了 0 号节点，YT01 从来没进过台账、端口 :1104 没被绑定，
+// xray 把它兜底到 0 号 → 两号出口都是 157.238.145.123。用户看台账（15 条一对一）
+// 完全看不出「重复」，因为重复发生在台账之外。下面这条就是那个现场。
+test('findOrphanEnvs：台账外的环境会被点名（INS08/YT01 共用出口的现场）', () => {
+  const profiles = [
+    { name: 'TK01', proxy: 'socks5://127.0.0.1:1080' },
+    { name: 'INS08', proxy: 'socks5://127.0.0.1:1100' },
+    { name: 'YT01', proxy: 'socks5://127.0.0.1:1104' },
+  ];
+  const slots = [
+    { env: 'TK01', port: 1080, nodeIndex: 3 },
+    { env: 'INS08', port: 1100, nodeIndex: 0 },
+  ];
+  const r = findOrphanEnvs(profiles, slots);
+  assert.equal(r.total, 3);
+  assert.equal(r.covered, 2);
+  assert.deepEqual(r.orphans, [{ env: 'YT01', port: 1104 }]);
+});
+
+test('findOrphanEnvs：全部覆盖时 orphans 为空', () => {
+  const profiles = [{ name: 'TK01', proxy: 'socks5://127.0.0.1:1080' }];
+  const slots = [{ env: 'TK01', port: 1080, nodeIndex: 0 }];
+  const r = findOrphanEnvs(profiles, slots);
+  assert.deepEqual(r.orphans, []);
+  assert.equal(r.covered, 1);
+});
+
+test('findOrphanEnvs：没配代理的环境不算孤儿（不虚构缺号）', () => {
+  const profiles = [
+    { name: 'TK01', proxy: '' },
+    { name: 'TK02' },
+    { name: 'TK03', proxy: 'http://10.0.0.1:8080' }, // 不是本地 relay 端口
+  ];
+  const r = findOrphanEnvs(profiles, []);
+  assert.deepEqual(r.orphans, []);
+  assert.equal(r.total, 0);
 });

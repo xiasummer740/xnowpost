@@ -4,7 +4,7 @@
     <div class="x-head">
       <h1>账号</h1>
       <span class="x-sub">
-        {{ list.length }} 个环境 · 已登录 {{ loggedCount }} 个<template v-if="needLoginCount"> · 需登录 {{ needLoginCount }} 个</template>
+        {{ list.length }} 个环境 · 已登录 {{ loggedCount }} 个<template v-if="needLoginCount"> · 需登录 {{ needLoginCount }} 个</template><template v-if="badStateCount"> · <b class="bad-hint">账号异常 {{ badStateCount }} 个</b></template>
       </span>
       <span class="x-spacer"></span>
       <button class="x-btn" :disabled="!hasIpc" @click="pickFile">
@@ -37,13 +37,19 @@
 
     <!-- KPI -->
     <div class="kpis">
-      <div class="kpi ok">
-        <div class="k">已登录</div>
+      <div class="kpi" :class="{ ok: !needFixCount }">
+        <div class="k">可用账号</div>
         <div class="v">{{ loggedCount }}<small>/ {{ list.length }}</small></div>
+        <div v-if="badStateCount" class="kpi-sub">其中 {{ badStateCount }} 个要人工处理</div>
       </div>
       <div class="kpi">
-        <div class="k">需登录</div>
-        <div class="v" :class="{ warn: needLoginCount > 0 }">{{ needLoginCount }}<small>个</small></div>
+        <div class="k">需处理</div>
+        <div class="v" :class="{ warn: needFixCount > 0 }">{{ needFixCount }}<small>个</small></div>
+        <div v-if="needFixCount" class="kpi-sub">
+          <template v-if="needLoginCount">需登录 {{ needLoginCount }}</template>
+          <template v-if="needLoginCount && badStateCount"> · </template>
+          <template v-if="badStateCount">停用/要验证 {{ badStateCount }}</template>
+        </div>
       </div>
       <div class="kpi">
         <div class="k">正在运行</div>
@@ -64,6 +70,21 @@
           <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>
         </div>
         <h2>账号列表</h2>
+        <!-- 平台筛选：TikTok 和 Ins 的号混在一张表里，不分开根本没法看（2026-11-13） -->
+        <div class="plat-tabs">
+          <button
+            class="plat-tab"
+            :class="{ on: platformFilter === 'all' }"
+            @click="platformFilter = 'all'"
+          >全部 <i>{{ list.length }}</i></button>
+          <button
+            v-for="p in platformOptions"
+            :key="p"
+            class="plat-tab"
+            :class="{ on: platformFilter === p, ['p-' + p]: true }"
+            @click="platformFilter = p"
+          >{{ platformLabel(p) }} <i>{{ platformCounts[p] }}</i></button>
+        </div>
         <input v-model="keyword" class="x-input search" placeholder="搜索用户名 / 环境" />
         <span class="x-spacer"></span>
         <span class="live-hint" :title="`每 ${POLL_MS / 1000} 秒自动刷新`">
@@ -75,15 +96,33 @@
           <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20 4v4h-4" /></svg>
           刷新状态
         </button>
-        <button class="x-mini" :disabled="!hasIpc || busyAll" @click="syncProfiles()" title="逐个开环境抓头像/昵称/粉丝/关注/获赞，10 个号约 5~6 分钟">
+        <!-- 抓资料：勾了就只抓勾选的（2026-11-13 用户口径「不能只是指定的账号抓资料吗，必须要全部抓吗」） -->
+        <button
+          class="x-mini"
+          :class="{ hl: selected.length }"
+          :disabled="!hasIpc || busyAll"
+          :title="selected.length
+            ? `只抓勾选的 ${selected.length} 个号`
+            : `没勾选 = 抓全部（${list.length} 个号要 10 分钟以上）。建议先勾选，只抓你关心的那几个`"
+          @click="syncProfiles()"
+        >
           <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6.7L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-15 6.7L3 16" /><path d="M3 21v-5h5" /></svg>
-          抓全部资料
+          抓资料<template v-if="selected.length"> · {{ selected.length }}</template><template v-else>（全部）</template>
         </button>
         <button class="x-mini" :class="{ hl: selected.length }" :disabled="!hasIpc || busyAll || !selected.length" @click="openBatch()">
           <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z" /><path d="M14 6l4 4" /></svg>
           批量改资料<template v-if="selected.length"> · {{ selected.length }}</template>
         </button>
         <button class="x-mini" :disabled="!hasIpc || !list.length" @click="openInbox">收件箱</button>
+        <!--
+          账号健康自检（2026-11-14 用户口径「要我做个账号健康自检」）：
+          把"账号为什么会被要求验证"变成红黄绿灯 —— 语言/时区与出口 IP 矛盾、同 IP 几个号、
+          今天发了几条、账号是否已被停用。默认用缓存的 IP 结果，勾"重新测 IP"才逐个查。
+        -->
+        <button class="x-mini" :disabled="!hasIpc || !list.length || healthBusy" @click="openHealth()">
+          <svg viewBox="0 0 24 24"><path d="M3 12h4l2 6 4-14 2 8h6" /></svg>
+          {{ healthBusy ? '体检中…' : '健康体检' }}
+        </button>
         <!-- 三个备份放一个组里：按钮多了会换行，成组换行才不会孤零零掉一个到第二排 -->
         <div class="head-tools">
           <!-- 账号 txt 放在安装目录（<安装目录>\import\accounts），卸载/重装会跟着没；
@@ -107,7 +146,7 @@
               <input type="checkbox" class="chk" :checked="allChecked" :indeterminate.prop="someChecked && !allChecked" title="全选 / 取消全选" @change="toggleAllSelect" />
             </th>
             <th style="width: 88px">环境</th>
-            <th style="width: 234px">账号 / 邮箱</th>
+            <th style="width: 196px">账号 / 邮箱</th>
             <th style="width: 126px">
               密码
               <button class="eye all" :title="showAll ? '全部隐藏' : '全部显示'" @click="toggleAll">
@@ -117,9 +156,10 @@
             </th>
             
             <th style="width: 64px">状态</th>
-            <th style="width: 104px">出口 / 活动</th>
-            <th style="width: 120px">最后发布</th>
-            <th style="width: 238px; text-align: right">操作</th>
+            <th style="width: 92px">出口 / 活动</th>
+            <th style="width: 110px">最后发布</th>
+            <!-- 操作列 238 → 300：多了「删除」以后 5 个按钮在 238px 里会换行（2026-11-13 实测「启动」被挤到上一行） -->
+            <th style="width: 300px; text-align: right">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -129,6 +169,8 @@
             </td>
             <td>
               <span class="env">{{ row.env }}</span>
+              <!-- 平台标签：一眼分清这个号是 TikTok 还是 Ins（2026-11-13） -->
+              <span class="x-tag plat-tag" :class="'p-' + platformOf(row)">{{ platformLabel(platformOf(row)) }}</span>
               <span v-if="row.region" class="x-tag mute region-tag" :title="`账号地区 ${row.region.toUpperCase()}`">{{ row.region.toUpperCase() }}</span>
             </td>
             <td>
@@ -189,7 +231,22 @@
               </button>
             </td>
             <td>
-              <span v-if="row.loggedIn === true" class="status on"><i></i>{{ row.running ? '运行中' : '已登录' }}</span>
+              <!-- 账号异常优先显示：cookie 有效 ≠ 账号可用（被停用的号 cookie 还在） -->
+              <!-- 2026-11-18：处理办法必须是**可见文字**，不能只塞 title（截图/触屏看不到）。
+                   用 template 包住「状态 + 处理办法」，否则中间插一个 div 会打断 v-else-if 链 -->
+              <template v-if="row.accountState === 'suspended'">
+                <span class="status bad" :title="`Instagram 已停用这个号（${fmtPublishAt(row.accountStateAt)}）—— 发不了也养不了`">
+                  <i></i>已停用
+                </span>
+                <div class="state-fix">申诉或换号</div>
+              </template>
+              <template v-else-if="row.accountState === 'challenge'">
+                <span class="status warn" title="平台要求人工验证：先「启动」这个环境，在打开的窗口里过人机验证">
+                  <i></i>要验证
+                </span>
+                <div class="state-fix">去 Ins App 过人机验证</div>
+              </template>
+              <span v-else-if="row.loggedIn === true" class="status on"><i></i>{{ row.running ? '运行中' : '已登录' }}</span>
               <span v-else-if="row.loggedIn === false" class="status off"><i></i>需登录</span>
               <span v-else class="status unknown"><i></i>{{ row.note || '未知' }}</span>
             </td>
@@ -219,6 +276,17 @@
                 <button class="x-mini" :disabled="busy || busyAll" title="只拉这个号的资料（头像 / 粉丝 / 关注 / 获赞）" @click="syncProfiles(row.env)">抓资料</button>
                 <button class="x-mini" :disabled="busy || busyAll" title="改这个号的资料（头像 / 名字 / 用户名 / 简介）" @click="openEdit(row)">改资料</button>
                 <button class="x-mini hi" :disabled="busy || busyAll" @click="startLogin(row.env)">登录</button>
+                <!--
+                  删除账号（2026-11-13 用户口径：被平台限制的号要删掉换新号）。
+                  以前账号页没有任何删除入口，环境页的「删除环境」又不动配置 ——
+                  删完环境这条记录还在，用户以为没删掉。
+                -->
+                <button
+                  class="x-mini danger"
+                  :disabled="busy || busyAll || row.running"
+                  :title="row.running ? '环境在运行，先停止再删' : '删除这个账号（环境 / 配置 / 资料 / 头像一起清）'"
+                  @click="openRemove(row)"
+                >删除</button>
               </div>
             </td>
           </tr>
@@ -231,6 +299,126 @@
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- 删除账号：输入环境名确认（2026-11-13 加，删环境+配置+资料+头像+凭据） -->
+    <div v-if="removeTarget" class="mask" @click.self="closeRemove()">
+      <div class="panel">
+        <div class="ph">
+          <h3>删除账号 · {{ removeTarget.env }}</h3>
+          <button class="dbtn" @click="closeRemove()">×</button>
+        </div>
+        <div class="pbody">
+          <p class="fhint" style="margin-top: 0">
+            这会清掉四样东西：<b>浏览器环境（连带 cookie）</b>、<b>配置里的账号记录</b>、
+            <b>资料缓存</b>、<b>头像</b>。删完这个号就彻底没了，要重新登录才能再用。
+          </p>
+          <p class="fhint">
+            账号：<b>{{ removeTarget.username || '(没登记用户名)' }}</b>
+            · 平台：<b>{{ platformLabel(platformOf(removeTarget)) }}</b>
+            <template v-if="removeTarget.accountState === 'suspended'"> · <b style="color:var(--danger)">已被平台停用</b></template>
+          </p>
+          <label class="frow">
+            <!--
+              环境名点一下就「复制 + 填入」（用户 2026-11-14：「要输入的内容点击复制 可以吗」）。
+              删除确认要求手打环境名是为了防误删，但没必要让人一个个敲字母 ——
+              点一下：复制到剪贴板（别处也能用）+ 直接填进输入框（当场就能确认删除）。
+            -->
+            <span>
+              要删除就输入
+              <b
+                class="cp envname"
+                :title="`点击复制并填入：${removeTarget.env}`"
+                @click="copyAndFillRemove()"
+              >{{ removeTarget.env }}</b>
+            </span>
+            <input
+              v-model="removeConfirm"
+              class="x-input"
+              autocomplete="off"
+              spellcheck="false"
+              :placeholder="removeTarget.env"
+              @keyup.enter="doRemove()"
+            />
+          </label>
+          <p v-if="removeMsg" class="fhint" :style="{ color: 'var(--danger)' }">{{ removeMsg }}</p>
+          <p v-if="removeSteps.length" class="fhint" style="white-space: pre-line">{{ removeSteps.join('\n') }}</p>
+        </div>
+        <div class="pf">
+          <span class="x-tip">删除前会自动备份一份配置到 data\backups\</span>
+          <span class="x-spacer"></span>
+          <button class="x-mini" @click="closeRemove()">取消</button>
+          <button
+            class="x-btn danger"
+            :disabled="removing || removeConfirm.trim().toUpperCase() !== removeTarget.env.toUpperCase()"
+            @click="doRemove()"
+          >{{ removing ? '删除中…' : '确认删除' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 账号健康体检（2026-11-14）：红黄绿灯 + 逐条原因 -->
+    <div v-if="healthOpen" class="mask" @click.self="closeHealth()">
+      <div class="panel health-wide">
+        <div class="ph">
+          <h3>账号健康体检</h3>
+          <button class="dbtn" @click="closeHealth()">×</button>
+        </div>
+        <div class="pbody">
+          <p v-if="healthBusy" class="fhint">正在检查…（首次要逐个测出口 IP，18 个号约 20 秒）</p>
+          <p v-else-if="healthData && healthData.error" class="fhint" style="color: var(--danger)">
+            {{ healthData.error }}
+          </p>
+          <template v-else-if="healthData">
+            <p class="health-head">
+              <b>{{ healthData.headline }}</b>
+              <span v-if="healthData.ipCheckedAt" class="fhint" style="margin: 0 0 0 8px">
+                出口 IP 测于 {{ fmtPublishAt(healthData.ipCheckedAt) }}
+              </span>
+            </p>
+            <p v-for="(b, i) in healthData.batch" :key="'b' + i" class="health-batch">
+              ⚠️ {{ b.text }}
+            </p>
+            <table class="health-table">
+              <thead>
+                <tr><th>环境</th><th>账号</th><th>状态</th><th>出口 IP</th><th>地区/语言</th><th>同IP</th><th>今日</th><th>问题</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in healthData.rows" :key="r.env" :class="'hl-' + r.level">
+                  <td><span class="env">{{ r.env }}</span></td>
+                  <td class="mono">{{ r.username || '—' }}</td>
+                  <td>
+                    <span class="st" :class="r.level === 'ok' ? 'ok' : (r.level === 'bad' ? 'bad' : 'warn')">
+                      {{ HEALTH_LABEL[r.level] }} · {{ r.score }}
+                    </span>
+                  </td>
+                  <!-- 出口 IP 单列：光看"地区 US"看不出是不是同一个出口，得给具体 IP -->
+                  <td class="mono">
+                    <span v-if="isIp(rawOf(r.env).ipKey)">{{ rawOf(r.env).ipKey }}</span>
+                    <span v-else class="fhint" style="margin:0">测不到</span>
+                  </td>
+                  <td class="mono">{{ rawOf(r.env).ipCountry || '?' }} / {{ rawOf(r.env).locale || '?' }}</td>
+                  <td class="mono">{{ rawOf(r.env).sameIpCount || '?' }}</td>
+                  <td class="mono">{{ rawOf(r.env).todayPublish || 0 }}发 / {{ rawOf(r.env).todayWarmup || 0 }}养</td>
+                  <td class="health-issues">
+                    <div v-if="!r.issues.length" class="fhint" style="margin:0">没有发现问题</div>
+                    <div v-for="(it, k) in r.issues" :key="k" :class="'iss-' + it.level">· {{ it.text }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+        </div>
+        <div class="pf">
+          <label class="fhint" style="margin: 0; display: flex; align-items: center; gap: 6px">
+            <input v-model="healthForceIp" type="checkbox" class="chk" />
+            重新测出口 IP（慢，18 个号约 20 秒）
+          </label>
+          <span class="x-spacer"></span>
+          <button class="x-mini" :disabled="healthBusy" @click="openHealth(true)">重新体检</button>
+          <button class="x-btn" @click="closeHealth()">关闭</button>
+        </div>
+      </div>
     </div>
 
     <!-- 单个账号资料编辑：右侧滑出面板 -->
@@ -438,6 +626,106 @@ let toastTimer = null;
 const running = ref(false); // 登录/资料任务是否在跑（含自动同步）
 const editing = ref(false); // 资料修改任务是否在跑
 const syncing = ref(false);
+
+/* 删除账号（2026-11-13）：被平台限制的号要删掉换新号 */
+const removeTarget = ref(null);   // 要删的那一行
+const removeConfirm = ref('');    // 用户输入的环境名
+const removing = ref(false);
+const removeMsg = ref('');
+const removeSteps = ref([]);
+
+function openRemove(row) {
+  removeTarget.value = row;
+  removeConfirm.value = '';
+  removeMsg.value = '';
+  removeSteps.value = [];
+}
+function closeRemove() {
+  if (removing.value) return;
+  removeTarget.value = null;
+  removeConfirm.value = '';
+  removeMsg.value = '';
+  removeSteps.value = [];
+}
+/** 点环境名：复制到剪贴板 + 直接填进确认框（一步到位，2026-11-14 用户要求） */
+async function copyAndFillRemove() {
+  const env = removeTarget.value?.env;
+  if (!env) return;
+  removeConfirm.value = String(env);      // 先填，保证即使剪贴板失败也能确认
+  await copy(env, '环境名');               // 再复制（toast 会提示已复制）
+}
+
+/* ── 账号健康自检（2026-11-14）：把"为什么会被要求验证"变成红黄绿灯 ── */
+const healthBusy = ref(false);
+const healthOpen = ref(false);
+const healthData = ref(null);
+const healthForceIp = ref(false);
+
+/** 体检原始行（ipKey / ipCountry / sameIpCount 都在这里，逐行 find 太啰嗦） */
+function rawOf(env) {
+  return (healthData.value?.raw || []).find((x) => x.env === env) || {};
+}
+/** ipKey 正常是 IP；测不到时主进程会填环境名当分组键，别把它当 IP 显示 */
+function isIp(v) {
+  return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(String(v || ''));
+}
+
+const HEALTH_LABEL = { ok: '正常', warn: '注意', bad: '有风险' };
+
+async function openHealth(force = false) {
+  if (!hasIpc || healthBusy.value) return;
+  healthBusy.value = true;
+  healthOpen.value = true;
+  try {
+    const r = await window.xnowpost.accountsHealth({ force: force || healthForceIp.value });
+    if (!r || r.ok === false) {
+      healthData.value = { error: r?.message || '体检失败' };
+      return;
+    }
+    healthData.value = r;
+  } catch (e) {
+    healthData.value = { error: String(e.message || e) };
+  } finally {
+    healthBusy.value = false;
+  }
+}
+
+function closeHealth() {
+  healthOpen.value = false;
+}
+
+async function doRemove() {
+  const row = removeTarget.value;
+  if (!row || removing.value) return;
+  if (removeConfirm.value.trim().toUpperCase() !== String(row.env).toUpperCase()) {
+    removeMsg.value = '输入的环境名不一致，没有删除';
+    return;
+  }
+  removing.value = true;
+  removeMsg.value = '';
+  try {
+    const r = await window.xnowpost.removeAccount({ env: row.env, confirm: removeConfirm.value.trim() });
+    if (!r || r.ok === false) {
+      removeMsg.value = r?.message || '删除失败';
+      removeSteps.value = r?.steps || [];
+      return;
+    }
+    removeSteps.value = r.steps || [];
+    removeMsg.value = '';
+    toast.value = `已删除 ${row.env}`;
+    // 稍等一下让用户看到结果，再关面板刷新列表
+    setTimeout(async () => {
+      removing.value = false;
+      closeRemove();
+      await refresh(true);
+    }, 1200);
+    return;
+  } catch (e) {
+    removeMsg.value = String(e.message || e);
+  } finally {
+    removing.value = false;
+  }
+}
 const taskKind = ref('login');
 const lines = ref([]);
 const drawerOpen = ref(false);
@@ -451,15 +739,61 @@ const taskTitle = computed(() =>
   taskKind.value === 'login' ? '批量登录进行中' : taskKind.value === 'edit' ? '正在修改账号资料' : '正在拉取账号资料',
 );
 
-const loggedCount = computed(() => list.value.filter((r) => r.loggedIn === true).length);
+/**
+ * 账号异常（停用/要验证）：**cookie 有效不等于能用**。
+ *
+ * 2026-11-18 修的真 bug：`loggedCount` 原来只判 `loggedIn === true`，把 INS01（要验证）
+ * 一起算进"已登录 16/16"，而页头同时写着"账号异常 1 个" —— 两个数字自相矛盾，
+ * 用户看着 KPI 满格，实际有一个号发不了也养不了。这里先算异常，再把它从"已登录"里剔掉。
+ */
+const isBadState = (r) => r.accountState === 'suspended' || r.accountState === 'challenge';
+const badStateCount = computed(() => list.value.filter(isBadState).length);
+const loggedCount = computed(() => list.value.filter((r) => r.loggedIn === true && !isBadState(r)).length);
 const needLoginCount = computed(() => list.value.filter((r) => r.loggedIn === false).length);
+/** 需要人动手的总数：要登录 + 停用/要验证（KPI 第二格，比只报"需登录"诚实） */
+const needFixCount = computed(() => needLoginCount.value + badStateCount.value);
 const runningCount = computed(() => list.value.filter((r) => r.running).length);
 const profiledCount = computed(() => list.value.filter((r) => r.profileAt).length);
 
+/**
+ * 平台筛选（2026-11-13 用户口径「每个不同的平台是要分开的，不要混在一起」）。
+ * 账号页原来把 TK01 和 INS01 混在一张表里、没有任何平台标识 ——
+ * 加 Ins 之后这里必须先能分开看，否则改资料/看登录态全靠记环境名。
+ *
+ * ⚠️ 兜底顺序（2026-11-13 又修）：配置里没有这条（纯环境，比如刚建的 INS01）时，
+ * `r.platform` 是空串，以前一律落到 'tiktok' → 界面上 Ins 号被标成「TikTok」，
+ * 用户看到的就是"我明明建的是 Ins 号，怎么显示 TikTok"。现在按环境名前缀猜。
+ */
+const platformFilter = ref('all');
+const guessPlatformByName = (env) => (/^(INS|IG)/i.test(String(env || '')) ? 'instagram' : '');
+const platformOf = (r) => {
+  const fromCfg = String((r && r.platform) || '').toLowerCase();
+  if (fromCfg) return fromCfg;
+  return guessPlatformByName(r && r.env) || 'tiktok';
+};
+const platformOptions = computed(() => {
+  const set = new Set(list.value.map(platformOf));
+  return [...set].sort();
+});
+const platformCounts = computed(() => {
+  const m = {};
+  for (const r of list.value) {
+    const p = platformOf(r);
+    m[p] = (m[p] || 0) + 1;
+  }
+  return m;
+});
+function platformLabel(p) {
+  return ({ tiktok: 'TikTok', instagram: 'Instagram', xiaohongshu: '小红书', youtube: 'YouTube', facebook: 'Facebook', x: 'X' })[String(p || '').toLowerCase()] || p || '未知';
+}
+
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase();
-  if (!k) return list.value;
-  return list.value.filter(
+  const pf = platformFilter.value;
+  let rows = list.value;
+  if (pf !== 'all') rows = rows.filter((r) => platformOf(r) === pf);
+  if (!k) return rows;
+  return rows.filter(
     (r) =>
       r.env.toLowerCase().includes(k) ||
       (r.username || '').toLowerCase().includes(k) ||
@@ -519,7 +853,13 @@ async function copy(text, label = '内容') {
 function shortProxy(p) {
   if (!p) return '直连';
   // 表格里只留 host:port，协议放 title —— 否则整列都被 "socks5 " 吃掉
-  return String(p).replace(/^(socks5|socks4|http|https):\/\//i, '');
+  const raw = String(p).replace(/^(socks5|socks4|http|https):\/\//i, '');
+  // 127.0.0.1:1103 是 FoxProfile 自己起的本地代理端口，主机名零信息量，
+  // 而整串在表格里会被列宽截成「127.0.0.1:11…」—— 端口反而看不见（2026-11-18 截图发现）。
+  // 只留端口，完整地址继续放 title。
+  const m = /^(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)$/i.exec(raw);
+  if (m) return `本地 ${m[1]}`;
+  return raw;
 }
 function fmt(n, label) {
   const s = String(n == null ? '' : n).trim();
@@ -820,7 +1160,63 @@ function push(text) {
 
 async function startLogin(only) {
   if (!hasIpc || busyAll.value) return;
-  const onlyEnv = typeof only === 'string' && /^TK\d+$/i.test(only) ? only : undefined;
+  /**
+   * 单号登录：只对「有账号名/环境名」的号走 --only。
+   * 原来写死 `/^TK\d+$/i` —— Ins 的 INS01 根本匹配不上，点行尾「登录」会变成**全量登录**。
+   * 2026-11-13 加平台时改成：像环境名的都认。
+   * 2026-11-29 再补：传了号但解析不出环境名（老记录 env 为空）时**必须停下**，
+   * 不能退回 undefined —— 那等于点一个号把全部环境开一遍（10 个浏览器窗口）。
+   */
+  const rawOnly = typeof only === 'string' ? only.trim() : '';
+  const onlyEnv = /^[A-Za-z]{2,}\d+$/.test(rawOnly) ? rawOnly : undefined;
+  if (rawOnly && !onlyEnv) {
+    notify(`${rawOnly} 还没绑定指纹环境，不能单号登录（先到「环境」页给它分配一个环境）`);
+    return;
+  }
+  /**
+   * 平台：单号登录按这个号自己的平台；顶部「批量登录」按当前筛选的平台
+   * （筛选是"全部"时默认 tiktok —— 两个平台的账号文件格式不同，不能混在一轮里）。
+   */
+  let plat = 'tiktok';
+  if (onlyEnv) {
+    const row = list.value.find((r) => String(r.env).toUpperCase() === onlyEnv.toUpperCase());
+    plat = platformOf(row);
+  } else if (platformFilter.value !== 'all') {
+    plat = platformFilter.value;
+  }
+  if (plat !== 'tiktok' && typeof window.xnowpost.runAccountLogin === 'function') {
+    push(`  登录平台：${platformLabel(plat)}`);
+  }
+
+  /**
+   * YouTube / Facebook / X 这些**没有批量登录脚本**的平台，走「登录并抓资料」：
+   *   打开环境 → 导航到该平台 → 每 5 秒查登录态 → 登录成功 → 同一浏览器里抓资料
+   *   → **窗口保持开启**（祥哥：「再执行发布或者养号采集任务的时候你不能关呀」）
+   *
+   * 老的 `runAccountLogin` 会 spawn `tk-login-batch.mjs`（TikTok 专用），
+   * 对这些平台等于去开 TikTok 登录页 —— 那是 2026-11-15 祥哥踩到的"点了登录却开 TikTok"。
+   */
+  const NO_BATCH_LOGIN = ['youtube', 'facebook', 'x', 'xiaohongshu'];
+  if (onlyEnv && NO_BATCH_LOGIN.includes(plat) && typeof window.xnowpost.loginAndSync === 'function') {
+    taskKind.value = 'login';
+    running.value = true;
+    lines.value = [];
+    drawerOpen.value = true;
+    push(`  登录方式：打开浏览器等你在里面登录 ${platformLabel(plat)}，登录成功后自动抓资料（窗口不会关）`);
+    try {
+      const r = await window.xnowpost.loginAndSync({ env: onlyEnv, platform: plat });
+      if (r && r.code === 0) push('  ✅ 已登录并抓到资料 —— 窗口保持开启，可以直接跑发布/养号/采集');
+      else if (r && r.code === 2) push('  ⏱️ 超时没检测到登录（浏览器窗口留着，可以继续操作）');
+      else push(`  ⚠️ 登录任务结束（退出码 ${r?.code ?? '?'}）`);
+    } catch (e) {
+      push(`  ❌ ${e.message}`);
+    } finally {
+      running.value = false;
+      await refresh(true);
+    }
+    return;   // 不走下面的 tk-login-batch 流程
+  }
+
   taskKind.value = 'login';
   running.value = true;
   lines.value = [];
@@ -831,6 +1227,7 @@ async function startLogin(only) {
       file: pickedPath.value || undefined,
       only: onlyEnv,
       gap: 60,
+      platform: plat,
     });
     if (!r.ok && r.message) push(`  ❌ ${r.message}`);
     else push(`  进程结束（退出码 ${r.code}）`);
@@ -885,14 +1282,29 @@ async function startQrLogin() {
 
 async function syncProfiles(only) {
   if (!hasIpc || busyAll.value) return;
+  /**
+   * 单号 / 勾选多个 / 全部（2026-11-13 用户口径：
+   * 「不能只是指定的账号抓资料吗，必须要全部抓吗」）：
+   *   · 行尾「抓资料」传 row.env → 只抓那一个
+   *   · 顶部按钮有勾选         → 只抓勾选的（selected）
+   *   · 顶部按钮没勾选         → 才抓全部
+   * 以前顶部那个按钮不管勾选，一律全量跑 —— 21 个环境要十几分钟，
+   * 中间一堆没登录/没资料的号全报错，用户以为程序坏了。
+   */
+  const envs = typeof only === 'string'
+    ? [only]
+    : (selected.value.length ? [...selected.value] : []);
   taskKind.value = 'profile';
   syncing.value = true;
-      lines.value = [];
-      drawerOpen.value = true;
-  push('  正在拉取账号资料（头像/粉丝/关注/赞）…');
+  lines.value = [];
+  drawerOpen.value = true;
+  push(envs.length
+    ? `  正在拉取资料（指定 ${envs.length} 个号：${envs.join('、')}）…`
+    : `  正在拉取全部账号资料（${list.value.length} 个号，会比较久）…`);
   try {
     const r = await window.xnowpost.syncAccountProfiles({
       only: typeof only === 'string' ? only : undefined,
+      envs: envs.length ? envs : undefined,
       gap: 3,
     });
     if (!r.ok && r.message) push(`  ❌ ${r.message}`);
@@ -1133,6 +1545,7 @@ onUnmounted(() => {
 .kpi .v small { font-size: 12px; color: var(--text-3); font-weight: 500; margin-left: 4px; }
 .kpi.ok .v { color: var(--ok); }
 .kpi .v.warn { color: var(--warn); }
+.kpi-sub { font-size: 9.5px; color: var(--text-3); margin-top: 2px; line-height: 1.3; }
 
 .list-card { display: flex; flex-direction: column; }
 .list-card .x-card-head { gap: 8px; flex-wrap: wrap; row-gap: 6px; }
@@ -1166,6 +1579,20 @@ tbody tr:hover { background: rgba(44, 61, 80, 0.16); }
 }
 .region-tag { margin-left: 5px; font-size: 9.5px; padding: 0 4px; }
 
+/* ── 平台筛选 / 平台标签（2026-11-13 平台隔离）── */
+.plat-tabs { display: flex; gap: 4px; flex: none; }
+.plat-tab {
+  font-size: 11.5px; padding: 3px 10px; border-radius: 999px; cursor: pointer;
+  background: var(--bg1); border: 1px solid var(--stroke); color: var(--text-2);
+  transition: border-color .15s, color .15s;
+}
+.plat-tab i { font-style: normal; opacity: .62; margin-left: 3px; font-size: 10.5px; }
+.plat-tab:hover { border-color: var(--stroke-2); color: var(--text); }
+.plat-tab.on { border-color: var(--brand-line); color: var(--brand); background: var(--brand-soft); }
+.plat-tag { margin-left: 5px; font-size: 9.5px; padding: 0 5px; }
+.plat-tag.p-instagram { color: #e88aa8; border-color: rgba(225, 48, 108, .45); background: rgba(225, 48, 108, .1); }
+.plat-tag.p-tiktok { color: #ff7d99; border-color: rgba(255, 46, 91, .4); background: rgba(255, 46, 91, .09); }
+
 .acct { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ava {
   width: 26px; height: 26px; border-radius: 50%; flex: 0 0 26px; overflow: hidden;
@@ -1187,6 +1614,43 @@ tbody tr:hover { background: rgba(44, 61, 80, 0.16); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .cp { cursor: pointer; border-radius: 3px; }
+/* 可点复制的环境名（删除确认那行）：要一眼看出能点，不然还是像普通文字 */
+/* ── 账号健康体检面板（2026-11-14）── */
+/**
+ * 单独一个 class，不要复用 `.panel.wide` —— 文件后半段（资料编辑弹窗那片）
+ * 又写了一次 `.panel.wide { width: 560px }`，同特异性后者赢，
+ * 体检表 8 列根本展不开，「问题」列直接被裁到可视区外（2026-11-28 截图发现）。
+ */
+.panel.health-wide { width: min(1230px, 96vw); }
+/* 问题列给足宽度，否则长句被挤成「· 18 个号共用同…」（2026-11-14 真机截图看出来） */
+.health-table td.health-issues, .health-table th:last-child { min-width: 240px; }
+.health-table { table-layout: auto; }
+.health-head { margin: 0 0 8px; font-size: 13px; display: flex; align-items: baseline; }
+.health-batch {
+  margin: 0 0 8px; padding: 6px 10px; border-radius: 6px; font-size: 12px;
+  color: var(--warn); background: var(--warn-soft); border: 1px solid rgba(245,165,36,.35);
+}
+.health-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.health-table th {
+  text-align: left; font-weight: 600; color: var(--text-3); font-size: 11px;
+  padding: 6px 8px; border-bottom: 1px solid var(--stroke);
+}
+.health-table td { padding: 6px 8px; border-bottom: 1px solid var(--stroke); vertical-align: top; }
+.health-table tr.hl-bad { background: rgba(240,81,78,.06); }
+.health-table tr.hl-warn { background: rgba(245,165,36,.05); }
+.health-issues { max-width: 380px; white-space: normal; word-break: break-word; line-height: 1.5; }
+/* 表格其它列不换行，只有问题列换行（否则长句被截成「· 18 个号共用同一个出…」） */
+.health-table td, .health-table th { white-space: nowrap; }
+.health-table td.health-issues { white-space: normal; }
+.health-issues .iss-high { color: var(--danger); }
+.health-issues .iss-mid { color: var(--warn); }
+.envname {
+  color: var(--brand);
+  border-bottom: 1px dashed var(--brand);
+  padding: 0 2px;
+  user-select: none;
+}
+.envname:hover { background: var(--brand-soft); border-bottom-style: solid; }
 .cp:hover { color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 2px var(--brand-soft); }
 .none { font-size: 11px; color: var(--text-3); opacity: 0.7; }
 
@@ -1245,6 +1709,15 @@ tbody tr:hover { background: rgba(44, 61, 80, 0.16); }
 .status.off i { background: var(--warn); box-shadow: 0 0 0 3px rgba(245, 165, 36, 0.14); }
 .status.unknown { color: var(--text-3); }
 .status.unknown i { background: var(--text-3); }
+/* 账号异常（被平台停用 / 要验证）：红=失败，黄=要处理（2026-11-13） */
+.status.bad { color: var(--danger); }
+.status.bad i { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.status.warn { color: var(--warn); }
+.status.warn i { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+/* 异常状态必须**看得见怎么处理**（2026-11-18）：原来只写在 title 里，
+   触屏/截图/录屏永远看不到，用户只能自己去猜"要验证"该怎么办。 */
+.state-fix { font-size: 9.5px; color: var(--text-3); margin-top: 2px; line-height: 1.25; }
+.bad-hint { color: var(--danger); font-weight: 600; }
 
 .ip { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-3); display: block; overflow: hidden; text-overflow: ellipsis; }
 .ip.sub { font-size: 9.5px; opacity: 0.75; margin-top: 1px; }

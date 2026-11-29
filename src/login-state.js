@@ -18,8 +18,43 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** 代表登录态的 cookie 名（TikTok 网页端，任一存在即视为已登录） */
+/**
+ * 代表登录态的 cookie 名（TikTok 网页端，任一存在即视为已登录）
+ * —— 保留这个导出是为了兼容老代码；多平台请看 `PLATFORM_COOKIES`。
+ */
 export const SESSION_COOKIES = ['sessionid', 'sessionid_ss', 'sid_tt', 'sid_guard'];
+
+/**
+ * 各平台的「域名 + 登录 cookie 名」（2026-11-15 加 YouTube 时补的）。
+ *
+ * 为什么必须分平台：以前只有 `%tiktok%` 和 `%instagram%` 两条路，其它平台一律落到
+ * `%tiktok%` → YT01 明明登录好了，预检却报「没有任何 TikTok cookie」，定时发布整轮被跳过。
+ * YouTube 的登录 cookie 在 `.youtube.com` / `.google.com` 上，名字是 SID / __Secure-1PSID 这一套，
+ * 跟 TikTok 的 sessionid 完全不是一回事。
+ */
+export const PLATFORM_COOKIES = {
+  tiktok: { label: 'TikTok', hosts: ['%tiktok%'], session: SESSION_COOKIES },
+  instagram: { label: 'Ins', hosts: ['%instagram%'], session: ['sessionid', 'ds_user_id'] },
+  youtube: {
+    label: 'YouTube',
+    hosts: ['%youtube%', '%google%'],
+    session: ['SID', '__Secure-1PSID', '__Secure-3PSID', 'SSID', 'SAPISID', 'LOGIN_INFO'],
+  },
+  facebook: { label: 'Facebook', hosts: ['%facebook%'], session: ['c_user', 'xs'] },
+  x: { label: 'X', hosts: ['%x.com%', '%twitter%'], session: ['auth_token', 'ct0'] },
+  xiaohongshu: { label: '小红书', hosts: ['%xiaohongshu%'], session: ['web_session', 'a1'] },
+};
+
+/** 按环境名前缀猜平台（TK01/01 → tiktok，YT01 → youtube …） */
+export function platformFromEnvName(env) {
+  const e = String(env || '').trim().toUpperCase();
+  if (/^(INS|IG)/.test(e)) return 'instagram';
+  if (/^YT/.test(e)) return 'youtube';
+  if (/^FB/.test(e)) return 'facebook';
+  if (/^XHS/.test(e)) return 'xiaohongshu';
+  if (/^X\d/.test(e)) return 'x';
+  return 'tiktok';
+}
 
 /** FoxProfile 的 camoufox_data 目录（每个环境一个子目录） */
 export function foxDataDir() {
@@ -44,13 +79,38 @@ async function getSqlite() {
 
 /**
  * 读一个环境的登录态。
+ * @param {object} [opts]
+ * @param {string} [opts.dir] 覆盖 camoufox_data 目录
+ * @param {string} [opts.hostLike='%tiktok%'] 按哪个域名过滤 cookie（Ins 传 '%instagram%'）
+ * @param {string} [opts.label='TikTok'] 文案里显示的平台名
  * @returns {Promise<{env:string, state:'in'|'out'|'unknown', cookies:number, session:number,
  *                    note:string, dbFile:string, mtime:string}>}
  */
 export async function checkLogin(env, opts = {}) {
   const name = String(env || '').toUpperCase();
   const dbFile = cookieDbFor(name, opts.dir);
-  const out = { env: name, state: 'unknown', cookies: 0, session: 0, note: '', dbFile, mtime: '' };
+  /**
+   * 平台自动识别（2026-11-14 真机事故 + 2026-11-15 加 YouTube）：
+   * 调度器的预检调的是 `checkLogins(list)`，**没传平台** → 老实现一律按 `%tiktok%` 查。
+   * 于是 8 个 Ins 号全被判「未登录」→ 整轮批量任务全跳过；加 YouTube 后同样被误杀。
+   *
+   * 现在：
+   *   · 显式传 platform / hostLike 就用传的（调用方最清楚）；
+   *   · 没传就按环境名前缀猜（INS/IG、YT、FB、XHS、X）；
+   *   · 猜的那个平台**一条 cookie 都没有**时，把其它平台的规则都试一遍
+   *     （用户给环境起名不规范时也能认出来）；
+   *   · 仍然拿不准就保持 unknown —— 预检只拦"确定没登录"。
+   */
+  const explicitHost = opts.hostLike ? String(opts.hostLike) : '';
+  const explicitPlatform = String(opts.platform || '').toLowerCase();
+  const guessed = explicitPlatform || platformFromEnvName(name);
+  const ruleOf = (p) => PLATFORM_COOKIES[p] || PLATFORM_COOKIES.tiktok;
+  const primaryRule = ruleOf(guessed);
+  const primaryHosts = explicitHost
+    ? (explicitHost.split('|').map((s) => s.trim()).filter(Boolean))
+    : primaryRule.hosts;
+  const label = String(opts.label || primaryRule.label);
+  const out = { env: name, state: 'unknown', cookies: 0, session: 0, note: '', dbFile, mtime: '', platform: guessed };
 
   if (!name) {
     out.note = '环境名为空';
@@ -73,21 +133,63 @@ export async function checkLogin(env, opts = {}) {
     return out;
   }
 
-  try {
-    const db = new sqlite.DatabaseSync(dbFile, { readOnly: true });
+  /** 按一组 host 查一次；返回 {total, session} 或 null（读失败） */
+  const probeHosts = (db, hosts, sessionNames = SESSION_COOKIES) => {
     try {
-      const placeholders = SESSION_COOKIES.map(() => '?').join(',');
+      const ph = sessionNames.map(() => '?').join(',');
+      const hostClause = hosts.map(() => 'host LIKE ?').join(' OR ');
+      // host / cookie 名都用参数传（不拼字符串）：同一个函数要服务多个平台
       const row = db
         .prepare(
           `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN name IN (${placeholders}) THEN 1 ELSE 0 END) AS session
-             FROM moz_cookies WHERE host LIKE '%tiktok%'`,
+                  SUM(CASE WHEN name IN (${ph}) THEN 1 ELSE 0 END) AS session
+             FROM moz_cookies WHERE (${hostClause})`,
         )
-        .get(...SESSION_COOKIES);
-      out.cookies = Number(row?.total || 0);
-      out.session = Number(row?.session || 0);
+        .get(...sessionNames, ...hosts);
+      return { total: Number(row?.total || 0), session: Number(row?.session || 0) };
+    } catch (_) {
+      return null;
+    }
+  };
+
+  try {
+    const db = new sqlite.DatabaseSync(dbFile, { readOnly: true });
+    try {
+      let hit = probeHosts(db, primaryHosts, primaryRule.session);
+      let usedLabel = label;
+      let usedPlatform = guessed;
+      // 猜的平台一条 cookie 都没有、且调用方没显式指定 → 把其它平台都试一遍
+      if (!explicitHost && !explicitPlatform && hit && hit.total === 0) {
+        for (const [p, rule] of Object.entries(PLATFORM_COOKIES)) {
+          if (p === guessed) continue;
+          const alt = probeHosts(db, rule.hosts, rule.session);
+          if (alt && alt.total > 0) {
+            hit = alt;
+            usedLabel = rule.label;
+            usedPlatform = p;
+            break;
+          }
+        }
+      }
+      /**
+       * 查询本身失败（坏文件 / 不是 sqlite / 表结构不对）时 `probeHosts` 返回 null。
+       * 这时必须保持 `unknown` —— 之前漏了这个判断，`hit ? ... : 0` 把 null 当成 0 条 cookie，
+       * 于是"读不了"被说成"未登录"，任务会被白白跳过。
+       * 单测 `login-state.test.js` 的「坏文件（不是 sqlite）→ unknown」正是守这条。
+       */
+      if (!hit) {
+        out.note = 'cookie 库读取失败（可能是坏文件或表结构不对）';
+        return out;
+      }
+      out.cookies = hit.total;
+      out.session = hit.session;
+      out.platform = usedPlatform;
       out.state = out.session > 0 ? 'in' : 'out';
-      if (out.state === 'out') out.note = out.cookies ? '有 cookie 但没有 sessionid' : '没有任何 TikTok cookie';
+      if (out.state === 'out') {
+        out.note = out.cookies
+          ? `有 ${out.cookies} 条 ${usedLabel} cookie 但没有登录 session`
+          : `没有任何 ${usedLabel} cookie`;
+      }
     } finally {
       db.close();
     }
@@ -129,23 +231,57 @@ export function resolveEnvs(accountValue, cfg) {
       if (env) envs.push(env);
       continue;
     }
-    // 配置里没有这条（例如新加的环境还没写进配置）——只要能对上 TKxx / 纯数字就照用
-    if (/^TK\d+$/i.test(a)) envs.push(up);
+    // 配置里没有这条（例如新加的环境还没写进配置）——只要能对上「前缀 + 序号」就照用。
+    // 2026-11-15：以前只认 `TK\d+`，于是定时里写 YT01 / INS03 会被静默丢掉（任务"没执行"）。
+    if (/^[A-Z]{1,5}\d+$/i.test(a)) envs.push(up);
     else if (/^\d+$/.test(a)) envs.push('TK' + a.padStart(2, '0'));
   }
   return [...new Set(envs)];
 }
 
-/** 配置里所有已登记的环境 */
+/** 配置里所有已登记的环境（任何平台前缀，不只是 TK） */
 export function allConfigEnvs(cfg) {
   const accounts = Array.isArray(cfg?.accounts) ? cfg.accounts : [];
   return [
     ...new Set(
       accounts
         .map((a) => String(a.bitEnvId || a.browserEnv || a.name || '').toUpperCase())
-        .filter((e) => /^TK\d+$/i.test(e)),
+        .filter((e) => /^[A-Z]{1,5}\d+$/i.test(e)),
     ),
   ];
+}
+
+/**
+ * 把定时任务里**已经被删掉的账号**剔出去（2026-11-15 真机）。
+ *
+ * 现象：祥哥在账号页删了 INS03/INS04/INS06（被平台要求验证），但定时里那条 18:10 养号
+ * 仍然写着这三个号 → 下一轮会去开三个不存在环境，各失败一次、白耗几分钟。
+ *
+ * 口径：账号名/环境名任一在配置里存在就算保留；纯数字（TikTok 的 "01"）照旧保留。
+ * 返回 `{ kept, dropped }`，调用方必须把 dropped 写进日志（不能静默忽略）。
+ *
+ * @param {string[]} list   定时里写的账号（`01` / `INS03` / `TK01`…）
+ * @param {object} cfg      config/user.json
+ */
+export function dropMissingAccounts(list, cfg) {
+  const accounts = Array.isArray(cfg?.accounts) ? cfg.accounts : [];
+  const known = new Set();
+  for (const a of accounts) {
+    for (const k of [a.bitEnvId, a.browserEnv, a.name]) {
+      const s = String(k || '').trim().toUpperCase();
+      if (s) known.add(s);
+    }
+  }
+  const kept = [];
+  const dropped = [];
+  for (const raw of (Array.isArray(list) ? list : [])) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const up = /^\d+$/.test(s) ? `TK${s.padStart(2, '0')}` : s.toUpperCase();
+    if (known.has(up) || known.has(s.toUpperCase())) kept.push(s);
+    else dropped.push(s);
+  }
+  return { kept, dropped };
 }
 
 /** 结果对象 → 一行说明 */
@@ -155,4 +291,4 @@ export function describeLogin(one) {
   return `${one.env} 登录态未知（${one.note}）`;
 }
 
-export default { SESSION_COOKIES, foxDataDir, cookieDbFor, checkLogin, checkLogins, resolveEnvs, allConfigEnvs, describeLogin };
+export default { SESSION_COOKIES, PLATFORM_COOKIES, platformFromEnvName, foxDataDir, cookieDbFor, checkLogin, checkLogins, resolveEnvs, dropMissingAccounts, allConfigEnvs, describeLogin };

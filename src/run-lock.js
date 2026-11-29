@@ -29,7 +29,10 @@ export function lockFile(dataDir) {
 /** 锁内容是否过期（没心跳 / 心跳太旧 / 时间戳不可解析） */
 export function isStale(lock, nowMs = Date.now(), staleMs = DEFAULT_STALE_MS) {
   if (!lock || typeof lock !== 'object') return true;
-  const beat = Date.parse(lock.beatAt || lock.startedAt || '');
+  // beatAt 可能是 ISO 字符串，也可能是**毫秒数字**（老版本/别的调用方）。
+  // 只认字符串会让数字被 Date.parse 成 NaN → 判成「过期」→ 两个人同时开浏览器。
+  const raw = lock.beatAt || lock.startedAt || '';
+  const beat = typeof raw === 'number' ? raw : Date.parse(raw);
   if (!Number.isFinite(beat)) return true;
   return nowMs - beat > staleMs;
 }
@@ -83,9 +86,68 @@ export function tryAcquire(file, { kind = 'job', pid = process.pid, fsImpl = fs,
   };
   try {
     fsImpl.ensureDirSync(path.dirname(file));
-    const tmp = `${file}.${pid}.tmp`;
-    fsImpl.writeFileSync(tmp, JSON.stringify(lock, null, 2));
-    fsImpl.renameSync(tmp, file);
+    /**
+     * 🔴 抢占必须是**一个原子动作**（2026-11-29 修）。
+     *
+     * 原来只有 tmp + rename：rename 本身是原子的，但"读过没锁 → 写"这两步之间不原子。
+     * 两个进程（调度器 + 用户点的界面按钮 / 两个闹钟同时到点）会同时读到"没锁"、都判定可以接管、
+     * 然后各自 rename —— **两个都成功**，两边都认为自己是持锁人，于是同时去开同一个 FoxProfile
+     * 环境（`foxStopOthers()` 会互相把对方的浏览器关掉）。这就是 2026-11-18 17:37/18:21
+     * 两轮打架那类事故的成因。
+     *
+     * 现在用 `openSync(file, 'wx')` 抢"文件存在权"：`wx` = 只有文件不存在时才创建成功，
+     * 是文件系统级别的原子操作，N 个进程同时来只有一个能返回 fd，其余全拿 EEXIST。
+     * 抢到之后再往里写 JSON —— 内容是后写的，所以不追求"内容也原子"：
+     * 万一崩在写中间，`readLock()` 解析失败会返回 null，下一轮按"没锁"处理并重新抢，
+     * 代价只是多跑一次，比两个进程同时跑安全得多。
+     */
+    // 判定可以接管时，锁文件还在原地 —— 必须先删掉，否则下面的 `wx` 必然 EEXIST。
+    // ⚠️ 两种"要删"的情况必须分开，否则会把别人**正在写**的锁删掉：
+    //   ① `cur` 有内容 = 真锁（stale / 持锁进程已死）→ 删；
+    //   ② `cur` 为 null 但文件在 = 内容读不出来。这可能有两种原因：
+    //      · 别人刚 `openSync('wx')` 成功、还没 `writeFileSync`（文件已存在但内容空）——
+    //        这时**绝对不能删**，删了等于把刚抢到的锁让出去，结果两个人都拿到锁；
+    //      · 遗留的坏锁文件（上一次崩在写一半）。
+    // 用 mtime 区分：刚改过（<2 秒）= 正在写，让开；老文件 = 真坏了，清掉重抢。
+    // 这个窗口是实测出来的：8 个进程同时抢，改之前 5 个都"赢"了（out/verify-run-lock-race.mjs）。
+    const fileExists = typeof fsImpl.existsSync === 'function' ? fsImpl.existsSync(file) : !!cur;
+    if (fileExists && !cur) {
+      let ageMs = Infinity;
+      try {
+        if (typeof fsImpl.statSync === 'function') ageMs = Date.now() - fsImpl.statSync(file).mtimeMs;
+      } catch { ageMs = Infinity; }
+      if (ageMs < 2000) {
+        return { ok: false, holder: null, reason: 'raced: 锁文件刚被创建，另一个进程正在写，稍后重试' };
+      }
+    }
+    if (cur || fileExists) {
+      try { fsImpl.unlinkSync(file); } catch { /* 别人抢先删了也一样，继续去抢 */ }
+    }
+    // 有的调用方传的是精简 fs（单测里的内存实现只有最小集合）：没有 openSync 就退回
+    // tmp + rename —— 不追求跨进程原子，但**不能抛**，否则调用方拿到 write-failed 后
+    // 会一直重试（`waitForLock` 就是这么死循环的）。真实运行永远走下面的原子路径。
+    if (typeof fsImpl.openSync !== 'function') {
+      const tmp = `${file}.${pid}.tmp`;
+      fsImpl.writeFileSync(tmp, JSON.stringify(lock, null, 2));
+      fsImpl.renameSync(tmp, file);
+      return { ok: true, lock };
+    }
+    let fd = null;
+    try {
+      fd = fsImpl.openSync(file, 'wx');
+    } catch (e) {
+      if (e && e.code === 'EEXIST') {
+        // 上一秒别人刚抢到（或者我们判定可接管的那把锁又被别人换了）
+        const now = readLock(file, fsImpl);
+        return { ok: false, holder: now || cur, reason: 'raced: 另一个进程先抢到了锁' };
+      }
+      throw e;
+    }
+    try {
+      fsImpl.writeFileSync(fd, JSON.stringify(lock, null, 2));
+    } finally {
+      try { fsImpl.closeSync(fd); } catch { /* 关不掉不影响锁已建立 */ }
+    }
   } catch (e) {
     return { ok: false, holder: cur, reason: `write-failed: ${e.message}` };
   }
@@ -96,7 +158,15 @@ export function beat(file, { pid = process.pid, fsImpl = fs, nowMs = Date.now() 
   const cur = readLock(file, fsImpl);
   if (!cur || Number(cur.pid) !== Number(pid)) return false;
   try {
-    fsImpl.writeJsonSync(file, { ...cur, beatAt: new Date(nowMs).toISOString() });
+    /**
+     * 心跳也必须**原子写**（2026-11-29 修）：原来直接 `writeJsonSync(file, …)` 覆盖原文件，
+     * 写一半崩掉 = 锁文件变成半截 JSON → `readLock()` 解析失败返回 null → 别的进程判定
+     * "没锁"直接抢走 → 同一时刻两个进程跑同一批账号。心跳 30 秒一次，撞上概率不高但代价很大。
+     * 改成 tmp + rename（rename 覆盖已存在文件是原子的，读者要么看到旧内容要么看到新内容）。
+     */
+    const tmp = `${file}.${pid}.beat.tmp`;
+    fsImpl.writeFileSync(tmp, JSON.stringify({ ...cur, beatAt: new Date(nowMs).toISOString() }, null, 2));
+    fsImpl.renameSync(tmp, file);
     return true;
   } catch {
     return false;

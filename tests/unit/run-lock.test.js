@@ -25,6 +25,18 @@ const fakeFs = () => {
     writeJsonSync: (f, obj) => store.set(f, JSON.stringify(obj)),
     renameSync: (a, b) => { store.set(b, store.get(a)); store.delete(a); },
     unlinkSync: (f) => store.delete(f),
+    // 抢锁的原子动作：真实 fs 里是 open(path,'wx')，这里用"已存在就 EEXIST"模拟同一语义。
+    // fd 直接就是文件名，配合上面的 writeFileSync(f, data) 写入。
+    openSync: (f) => {
+      if (store.has(f)) {
+        const e = new Error('EEXIST: file already exists');
+        e.code = 'EEXIST';
+        throw e;
+      }
+      store.set(f, '');
+      return f;
+    },
+    closeSync: () => {},
   };
 };
 

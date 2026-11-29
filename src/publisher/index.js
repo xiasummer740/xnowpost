@@ -11,6 +11,7 @@
 import path from 'path';
 import fs from 'fs-extra';
 import { publishToTikTok } from './tiktok.js';
+import { publishToInstagram } from './instagram.js';
 import { envBudgetMs } from './waits.js';
 // 总预算分配（宿主给 45 分钟 → 子进程按"还剩多少"分给每一条）
 import { planItemBudget, envTotalBudgetMs, humanMin } from './budget.js';
@@ -18,6 +19,10 @@ import { resolveDataDir } from '../paths.js';
 import { writeJsonAtomicSync } from '../fs-atomic.js';
 import { closeFoxProfile } from '../collector/foxprofile.js';
 import { scanUnpublished, summarizeSkips, DEFAULT_MAX_PER_RUN } from '../output-scan.js';
+import { markerFileFor } from '../publish-marker.js';
+import { runPublishPipeline } from './base.js';
+// 适配器注册表（唯一注册处）—— 界面和 CLI 两个入口必须看到同一份
+import { getAdapter } from './adapters.js';
 
 // 数据目录统一走 paths.js（打包版 = %APPDATA%/xnowpost）
 // —— 不要再自己拼 path.resolve('.')，否则安装版会读写安装目录
@@ -37,16 +42,18 @@ function localToday() {
  * @param {number} [options.maxCount=0] 0 = 不限
  */
 export function findUnpublished(options = {}) {
-  const { onlyToday = true, maxCount = 0 } = options;
+  const { onlyToday = true, maxCount = 0, platform = '' } = options;
   const OUTPUT_DIR = outputDir();
-  console.log(`  [PUB] DATA_DIR=${resolveDataDir()} OUTPUT_DIR=${OUTPUT_DIR}`);
+  console.log(`  [PUB] DATA_DIR=${resolveDataDir()} OUTPUT_DIR=${OUTPUT_DIR}${platform ? ` 平台=${platform}` : ''}`);
 
   if (!fs.existsSync(OUTPUT_DIR)) {
     console.log(`  ⚠️ 目录不存在: ${OUTPUT_DIR}`);
     return [];
   }
   const today = localToday();
-  const { items, skipped, pending } = scanUnpublished({ outputDir: OUTPUT_DIR, today, onlyToday, maxCount });
+  // ⚠️ platform 必须传下去：每个平台只看自己那份发布标记，否则 TikTok 发过的内容
+  // Ins 会当成"已发布"跳过（2026-11-13 用户口径「不要混在一起」）
+  const { items, skipped, pending } = scanUnpublished({ outputDir: OUTPUT_DIR, today, onlyToday, maxCount, platform });
   const scope = onlyToday ? `当天 ${today}` : '全部日期（--any-date）';
   console.log(`  📋 扫描范围：${scope}；未发布 ${pending.length} 个，本轮候选 ${items.length} 个`);
   const summary = summarizeSkips(skipped);
@@ -61,15 +68,39 @@ export function findUnpublished(options = {}) {
  * 写 .published 标记（原子写，避免半截 JSON 让下一轮误判为未发布 → 重复上传）。
  * ⚠️ 兜底写入一律带 `confirmed: false` —— 没有"确认点到过 Post"的证据就不许写成成功。
  */
-function markUnconfirmedMarker(sessionPath, url = '', reason = '发布器未写入标记，兜底写为未确认') {
-  writeJsonAtomicSync(path.join(sessionPath, '.published'), {
+function markUnconfirmedMarker(sessionPath, url = '', reason = '发布器未写入标记，兜底写为未确认', platform = 'tiktok') {
+  // 文件名必须按平台走 `markerFileFor()`：老代码写死 `.published`，
+  // 于是 Ins 的"未确认"标记会污染 TikTok 的标记文件（2026-11-15 同批修的）。
+  writeJsonAtomicSync(path.join(sessionPath, markerFileFor(platform)), {
     publishedAt: new Date().toISOString(),
-    platform: 'tiktok',
+    platform,
     url,
     confirmed: false,
     note: 'post-clicked-unconfirmed',
     unconfirmedReason: reason,
   }, 2);
+}
+
+/**
+ * 这个环境名属于哪个平台（按配置里的 accounts[].bitEnvId / browserEnv 查）。
+ *
+ * 为什么不能只靠调用方传 platform：内容目录里不记平台（生成阶段与平台无关），
+ * 真正决定"这条发到哪"的是**发到哪个环境的哪个号**。让 --env TK01 自己查出 tiktok、
+ * --env INS01 查出 instagram，比让每个调用方都记得传对更不容易错。
+ */
+export function platformOfEnv(envId) {
+  const env = String(envId || '').trim().toUpperCase();
+  if (!env) return '';
+  try {
+    const cfgPath = path.join(resolveDataDir(), 'config', 'user.json');
+    if (!fs.existsSync(cfgPath)) return '';
+    const cfg = fs.readJsonSync(cfgPath);
+    const hit = (cfg.accounts || []).find((a) =>
+      String(a.bitEnvId || a.browserEnv || '').toUpperCase() === env);
+    return hit ? String(hit.platform || 'tiktok') : '';
+  } catch (_) {
+    return '';
+  }
 }
 
 /**
@@ -86,16 +117,22 @@ export async function publishAll(options = {}) {
   const {
     envId,
     apiKey,
-    platform = 'tiktok',
     maxCount = DEFAULT_MAX_PER_RUN,
     onlyToday = true,
     budgetMs,
+    dryRun = false,
   } = options;
-  const items = findUnpublished({ onlyToday, maxCount: 0 });
+  // 平台：显式传入优先；否则按环境名去配置里查（--env INS01 → instagram）
+  // 都没查到就按 tiktok（历史默认，也是唯一全能力平台）
+  const platform = String(options.platform || platformOfEnv(envId) || 'tiktok').toLowerCase();
+  const items = findUnpublished({ onlyToday, maxCount: 0, platform });
 
   if (items.length === 0) {
     console.log('📭 没有未发布的内容');
     return { published: 0, total: 0, failed: 0, skipped: 0, unconfirmed: 0, deferred: 0 };
+  }
+  if (!envId && platform !== 'tiktok') {
+    console.log(`  ⚠️ 发 ${platform} 必须指定环境（--env），本轮当成跳过`);
   }
 
   // 上限在扫描之后截断（扫描已经把"为什么没发"写进日志了）
@@ -140,27 +177,123 @@ export async function publishAll(options = {}) {
     console.log(`   ${item.title}`);
 
     try {
-      if (platform === 'tiktok') {
+      /**
+       * ① 先问**新抽象层**有没有这个平台的适配器（2026-11-15 起，YouTube 是第一个）。
+       *
+       * 走这条路时，预算 / dry-run 检查点 / 标记写入 / 确认语义 / 账本 / 清理
+       * 全部由 `runPublishPipeline()` 统一处理 —— 这里只负责翻译结果。
+       */
+      const adapter = getAdapter(platform);
+      if (adapter) {
         if (!envId) {
           console.log('  ⚠️ 未配置指纹浏览器环境名，跳过浏览器发布');
           skipped++;
           continue;
         }
-        const url = await publishToTikTok({
+        // 标题/描述：文案.txt 第一行当标题，全文当描述（YouTube 描述框能吃多行）
+        let title = String(item.title || '');
+        let description = '';
+        try {
+          const txt = item.txtFile && fs.existsSync(item.txtFile)
+            ? fs.readFileSync(item.txtFile, 'utf-8')
+            : '';
+          if (!title && txt) title = txt.split('\n')[0].trim();
+          description = txt;
+        } catch { /* 读不到就只发标题 */ }
+
+        const r = await runPublishPipeline({
+          adapter,
           sessionPath: item.path,
-          videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
-          imageFiles: item.imageFiles.map(f => path.join(item.path, f)),
-          titleFile: item.txtFile,
+          files: {
+            videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
+            imageFiles: (item.imageFiles || []).map((f) => path.join(item.path, f)),
+          },
+          meta: { title, description },
           envId,
-          apiKey,
           budgetMs: itemBudgetMs,
+          dryRun,
+          log: console.log,
         });
-        // ⚠️ .published 是 tiktok.js 在「确认点到发布按钮」时写的。
-        //    这里只在标记缺失时兜底写入（且写成"未确认"，绝不假装成功）——
-        //    覆盖已有标记会把 "post-clicked-unconfirmed" 这类证据抹掉。
-        const markerPath = path.join(item.path, '.published');
+
+        if (r.reason === 'dry-run') {
+          console.log(`  🧪 演练完成（${platform} 未发布，也不标记为已发）`);
+          skipped++;
+          continue;
+        }
+        if (r.confirmed) {
+          console.log(`  ✅ 发布成功并已确认: ${r.url || '(链接未知)'}`);
+          published++;
+          continue;
+        }
+        // 没点过发布按钮 = 真失败（`open` / `upload` / `fillMeta` / `prepare` 任一步炸的），
+        // 以前这里一律说「已点击发布按钮，但结果未确认」—— 用户去平台上一看**根本没有这条内容**，
+        // 而程序既不重试也不重发，内容就这么静默丢了（2026-11-29 修）。
+        if (!r.clicked) {
+          console.log(`  ❌ 发布失败（没走到点发布按钮那一步，可以在下一轮重试）: ${r.reason || '未知原因'}`);
+          failed++;
+          continue;
+        }
+        // 点过按钮但没确认 → 不算成功、也不重发
+        console.log(`  ⚠️ 已点击发布按钮，但结果未确认（${r.reason || '未知原因'}）—— 不重试、不重发，请人工核对`);
+        unconfirmed++;
+        continue;
+      }
+
+      if (platform === 'tiktok' || platform === 'instagram') {
+        if (!envId) {
+          console.log('  ⚠️ 未配置指纹浏览器环境名，跳过浏览器发布');
+          skipped++;
+          continue;
+        }
+        const url = platform === 'instagram'
+          ? await publishToInstagram({
+            sessionPath: item.path,
+            videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
+            // 图文轮播（2026-11-13）：没有 mp4 但有 ≥2 张图时走这条路
+            imageFiles: (item.imageFiles || []).map(f => path.join(item.path, f)),
+            titleFile: item.txtFile,
+            envId,
+            budgetMs: itemBudgetMs,
+            dryRun,
+          })
+          : await publishToTikTok({
+            sessionPath: item.path,
+            videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
+            imageFiles: item.imageFiles.map(f => path.join(item.path, f)),
+            titleFile: item.txtFile,
+            envId,
+            apiKey,
+            budgetMs: itemBudgetMs,
+            /**
+             * 🧪 必须传 dryRun（2026-11-15 修的真 bug）。
+             *
+             * 上面 Ins 那个分支传了、TikTok 这个分支漏了 → `--dry-run` 对 TikTok **完全无效**，
+             * 一路真发。实锤：12:13 / 12:38 两次 `--dry-run --env TK01` 分别把
+             * am_0826、am_0748 真的发了出去（`.published` 里 confirmed:true）。
+             * 演练模式的安全网不能只覆盖一半平台。
+             */
+            dryRun,
+          });
+        /**
+         * 标记文件名必须**按平台区分**（2026-11-15 修的真 bug）。
+         *
+         * 老代码硬编码 `'.published'`，而 Ins 的发布器写的是 `.published-instagram.json`
+         * （`markerFileFor('instagram')`）→ 这里永远读不到 →
+         *   ① 兜底 `markUnconfirmedMarker()` 往 `.published` 里写一条"未确认"（污染 TikTok 的标记文件）
+         *   ② 再把这个自己刚写的"未确认"读出来 → **Ins 发布成功也被记成 unconfirmed**
+         * 这就是「Ins 发布成功率看起来特别低」的根源之一。
+         *
+         * `markerFileFor()` 早就写在 `publish-marker.js` 里了，只是这个入口没用它。
+         */
+        const markerPath = path.join(item.path, markerFileFor(platform));
+        if (dryRun) {
+          // 演练不写/不改 .published（不然这条内容会被永久跳过，等于静默丢掉）
+          console.log('  🧪 演练完成（未发布，也不标记为已发）');
+          skipped++;
+          continue;
+        }
         if (!fs.existsSync(markerPath)) {
-          markUnconfirmedMarker(item.path, typeof url === 'string' ? url : '');
+          markUnconfirmedMarker(item.path, typeof url === 'string' ? url : '', '发布器未写入标记，兜底写为未确认', platform);
         }
         let marker = {};
         try { marker = fs.readJsonSync(markerPath); } catch (_) { /* ignore */ }
@@ -173,7 +306,7 @@ export async function publishAll(options = {}) {
         }
         console.log(`  ✅ 发布成功并已确认: ${url || '(链接未知)'}`);
       } else {
-        console.log(`  ⚠️ 不支持的平台: ${platform}`);
+        console.log(`  ⚠️ 不支持的平台: ${platform}（已接通：tiktok / instagram / youtube）`);
         skipped++;
         continue;
       }
@@ -238,6 +371,24 @@ const isMain = process.argv[1] && (
 
 if (isMain) {
   const args = process.argv.slice(2);
+  // ⚠️ 必须有 --help 分支：2026-11-21 15:59 实测 `node src\publisher\index.js --help`
+  //    参数没被识别 → 静默走默认发布流程 → 真去开浏览器上传视频（好在停在「等待检查完成」没点 Post）。
+  //    想看用法永远不该触发发布。
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`用法：node src\\publisher\\index.js [选项]
+
+  --env TK01        发到指定指纹环境（**必填**：不传就退出，不再退回第一个环境——猜错=发错号）
+  --account 01      发到指定账号（配置里的 name，会换算成环境名）
+  --platform tiktok 平台（tiktok / instagram / youtube；传了 --env 会自动推断）
+  --max N           本轮最多发 N 条（0 = 不限）
+  --all             当天全部待发（不限条数）
+  --any-date        允许发非当天的旧会话（慎用：会发出老内容）
+  --dry-run         走到「点发布」之前停下，只验证流程通不通，什么都不发
+
+默认：只发当天、最多 ${DEFAULT_MAX_PER_RUN} 条。不传 --env/--account 会**直接退出**（不猜号）。
+本命令会**真实发布**，只想看用法就停在这一屏。`);
+    process.exit(0);
+  }
   // 安全默认：只发当天、最多 3 条。老会话必须显式 --any-date（P0-1 护栏）
   const options = { budgetMs: envBudgetMs(), onlyToday: true, maxCount: DEFAULT_MAX_PER_RUN };
 
@@ -254,6 +405,9 @@ if (isMain) {
     } else if (args[i] === '--any-date') {
       options.onlyToday = false;
       console.log('  ⚠️ --any-date：允许发布非当天的旧会话（慎用，会发出老内容）');
+    } else if (args[i] === '--dry-run') {
+      options.dryRun = true;
+      console.log('  🧪 --dry-run：走到「点发布」之前停下，只验证流程通不通（什么都不发）');
     } else if (args[i] === '--include-old') {
       options.onlyToday = false;
       console.log('  ⚠️ --include-old：同 --any-date（兼容旧写法）');
@@ -265,18 +419,42 @@ if (isMain) {
   if (fs.existsSync(configPath)) {
     try {
       const cfg = fs.readJsonSync(configPath);
-      // --account 01 → TK01（定时页里 account 存的是 name，不是环境名）
+      // --account 01 → 环境名（定时页里 account 存的是 name，不是环境名）
+      // ⚠️ 以前硬编码拼 `TK01`，加 Ins 之后 INS01 这种环境就找不到 —— 改成：
+      //    先用配置里这个账号真正配的环境名，找不到才退回旧规则 TK+序号。
       if (!options.envId && options.account) {
-        const env = `TK${String(options.account).replace(/^TK/i, '').padStart(2, '0')}`;
         const hit = (cfg.accounts || []).find((a) => String(a.name) === String(options.account));
-        options.envId = (hit && (hit.browserEnv || hit.bitEnvId)) || env;
-        console.log(`  🎯 --account ${options.account} → 环境 ${options.envId}`);
+        const configured = hit && (hit.browserEnv || hit.bitEnvId);
+        const isTiktok = !hit || !hit.platform || String(hit.platform) === 'tiktok';
+        const fallback = isTiktok
+          ? `TK${String(options.account).replace(/^TK/i, '').padStart(2, '0')}`
+          : `${String(hit.platform).toUpperCase()}${String(options.account).replace(/^[A-Za-z]+/i, '').padStart(2, '0')}`;
+        options.envId = configured || fallback;
+        if (hit && hit.platform) options.platform = options.platform || hit.platform;
+        console.log(`  🎯 --account ${options.account} → 环境 ${options.envId}${hit && hit.platform ? `（${hit.platform}）` : ''}`);
       }
+      /**
+       * 没有 --env / --account 时**不许猜**，直接不执行（2026-11-21 真实事故）。
+       *
+       * 事故经过：15:59 有人为了看用法跑了 `node src\publisher\index.js --help`。
+       * 当时这个文件的 argv 解析里还没有 help 分支 → 未识别参数被静默忽略 → 走到下面
+       * 原来那段"退回配置里第一个环境" → 选中 TK01 → 把本该发 TK03 的 pm_1216
+       * 传进了 TK01 的号（停在「等待检查完成」，没点 Post，所以零损失，纯属运气）。
+       *
+       * 更早的同一类事故：`--all` 不带 --env 时把所有待发内容都发到第一个环境，
+       * 一次就把多个号的内容全塞进一个号。
+       *
+       * 为什么不能靠猜：内容属于哪个账号，只有**调用方**知道（--env / --account）。
+       * 本命令只有 output 目录里的一堆会话，会话里也不记目标环境；凭"第一个可用环境"
+       * 推断没有任何依据，猜错就是把 A 号的内容发到 B 号，而且点了 Post 就收不回来。
+       * 宁可这一轮不发（退出码 1，调用方能看见），也不要静默发错号。
+       */
       if (!options.envId) {
-        options.envId = cfg.accounts?.[0]?.browserEnv || cfg.accounts?.[0]?.bitEnvId;
-        if (options.envId) {
-          console.log(`  ⚠️ 没指定 --env/--account，退回 accounts[0] = ${options.envId}（所有条目都发到这个环境）`);
-        }
+        console.error('\n❌ 没指定 --env / --account：不知道这些内容该发到哪个账号，本轮不执行。');
+        console.error('   内容属于哪个号只有调用方知道，猜错就是发错号，而且点了 Post 收不回来。');
+        console.error('   正确写法：node src\\publisher\\index.js --env TK03 --max 1');
+        console.error('   只想看用法：node src\\publisher\\index.js --help\n');
+        process.exit(1);
       }
       options.apiKey = cfg.bitApiKey || '';
     } catch (_) {}

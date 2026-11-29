@@ -76,6 +76,25 @@ test('batchResult：有失败就是 failed，一个都没成就是 skipped', () 
   assert.equal(batchResult({ total: 2, done: [], failed: ['01', '02'] }), 'failed');
 });
 
+/* ── 「未确认」不是失败（2026-11-29 真机）─────────────────────────────────
+ * 用户口径「上面报错、下面又说完成了」。批量分支里点过 Post 但没确认公开的号，
+ * 明细早就按 warn 记成「⚠️ 未确认」，汇总却还把它塞进 failedList →
+ * 同一轮同时打出「失败 1」和「未确认 1 条」，看着像两个矛盾结论。 */
+
+test('batchResult：全是未确认 → 既不是 failed 也不是 skipped，给 unconfirmed', () => {
+  assert.equal(batchResult({ total: 1, done: [], failed: [], unconfirmed: ['01'] }), 'unconfirmed');
+  // 有成功的号在，就还是 ok（未确认只影响它自己那一行）
+  assert.equal(batchResult({ total: 2, done: ['02'], failed: [], unconfirmed: ['01'] }), 'ok');
+  // 有真失败，就还是 failed（未确认不能把失败洗白）
+  assert.equal(batchResult({ total: 2, done: [], failed: ['01'], unconfirmed: ['02'] }), 'failed');
+});
+
+test('summarizeBatch：未确认要说是哪几个号，不能只报条数', () => {
+  const s = summarizeBatch({ total: 2, done: [], unconfirmedList: ['01'], unconfirmed: 1, wantPublish: true });
+  assert.match(s, /未确认 1 个（01/);
+  assert.doesNotMatch(s, /失败/, '未确认的号不该同时出现在失败里');
+});
+
 test('perAccountBudgetMs / totalBudgetMs：预算跟着账号数走，不再是固定 45 分钟', () => {
   const engine = 30 * 60 * 1000;
   const allow = 15 * 60 * 1000;

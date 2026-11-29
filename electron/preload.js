@@ -136,6 +136,17 @@ contextBridge.exposeInMainWorld('xnowpost', {
   proxyTest: () => ipcRenderer.invoke('proxy:test'),
   proxyRestart: () => ipcRenderer.invoke('proxy:restart'),
   proxyClear: () => ipcRenderer.invoke('proxy:clear'),
+  proxyParseSk5: (payload) => ipcRenderer.invoke('proxy:parseSk5', payload),
+  proxySaveSk5: (payload) => ipcRenderer.invoke('proxy:saveSk5', payload),
+  proxyAssignSk5: (payload) => ipcRenderer.invoke('proxy:assignSk5', payload),
+  proxyClearSk5: () => ipcRenderer.invoke('proxy:clearSk5'),
+  proxyListBackups: () => ipcRenderer.invoke('proxy:listBackups'),
+  proxyRestoreBackup: (payload) => ipcRenderer.invoke('proxy:restoreBackup', payload),
+  // SK5 清单单条编辑 / 单条删除（2026-11-21）：index 不改、台账同步前移的规则在主进程里
+  proxyUpdateNode: (payload) => ipcRenderer.invoke('proxy:updateNode', payload),
+  proxyDeleteNode: (payload) => ipcRenderer.invoke('proxy:deleteNode', payload),
+  // 批量设置到期日（十几个一起买的，多选后一次设）：不重建内核，纯元数据
+  proxySetExpiry: (payload) => ipcRenderer.invoke('proxy:setExpiry', payload),
 
   // 浏览器环境（FoxProfile 托管面：新建 / 删除 / 启动 / 停止 / 测出口）
   // 2026-10-28：整合成一个软件 —— 这个界面替代 FoxProfile 的窗口
@@ -157,6 +168,16 @@ contextBridge.exposeInMainWorld('xnowpost', {
   cancelAccountLogin: () => ipcRenderer.invoke('accounts:cancel'),
   syncAccountProfiles: (opts) => ipcRenderer.invoke('accounts:syncProfiles', opts),
   getAccountAvatar: (env) => ipcRenderer.invoke('accounts:avatar', env),
+  // 删除账号：环境 + 配置 + 资料缓存 + 头像 + 凭据一起清（2026-11-13）
+  removeAccount: (payload) => ipcRenderer.invoke('accounts:remove', payload),
+  // 账号健康自检（2026-11-14）：语言/时区与出口 IP 是否矛盾、同 IP 几个号、行为节奏
+  accountsHealth: (opts) => ipcRenderer.invoke('accounts:health', opts),
+  // 后台模式即时开关（2026-11-14）：切换时立刻把已开着的浏览器窗口 park/恢复
+  parkAllEnvs: (payload) => ipcRenderer.invoke('envs:parkAll', payload),
+  // 平台页一键添加账号：算下一个环境名 + 新建 FoxProfile 环境 + 绑定平台（2026-11-15）
+  addPlatformAccount: (payload) => ipcRenderer.invoke('platforms:addAccount', payload),
+  // 登录并在同一浏览器里抓资料，窗口保持开启（2026-11-15）
+  loginAndSync: (payload) => ipcRenderer.invoke('accounts:loginAndSync', payload),
   importAccountFile: (file) => ipcRenderer.invoke('accounts:import', file),
   copyText: (text) => ipcRenderer.invoke('accounts:copy', text),
   pickAccountImage: () => ipcRenderer.invoke('accounts:pickImage'),

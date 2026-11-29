@@ -123,6 +123,34 @@ test('latestPublishByEnv 合并账本与 .published，取较新的那个', () =>
   } finally { cleanup(root); }
 });
 
+test('latestPublishByEnv 同一时间戳两行（点击 + 确认）取 confirmed:true 那行', () => {
+  // 2026-11-21 真机：tiktok.js 一次发布会写两行账本，at 完全相同
+  //   点击瞬间 → confirmed:false，url .../upload
+  //   确认公开 → confirmed:true， url .../content
+  // 旧实现用 `curT > prevT` 严格比较，等号进不来 → 账号页「最后发布」永远显示"未确认"。
+  const root = makeDataDir();
+  const at = '2026-11-21T04:12:21.129Z';
+  try {
+    appendLedger(root, { env: 'TK01', at, session: 'pm_1210', title: '标题', url: 'https://www.tiktok.com/tiktokstudio/upload', confirmed: false });
+    appendLedger(root, { env: 'TK01', at, session: 'pm_1210', title: '标题', url: 'https://www.tiktok.com/tiktokstudio/content', confirmed: true });
+    const latest = latestPublishByEnv(root);
+    assert.equal(latest.TK01.confirmed, true, '同 at 的两行必须以 confirmed:true 为准');
+    assert.match(latest.TK01.url, /\/content$/, '取到的应是确认公开那条的 url');
+  } finally { cleanup(root); }
+});
+
+test('latestPublishByEnv 同一时间戳下 confirmed:false 不许覆盖已确认的 true', () => {
+  // 顺序反过来（先 true 后 false）也必须保持 true —— 别让一次异常路径把状态打回去。
+  const root = makeDataDir();
+  const at = '2026-11-21T05:00:00.000Z';
+  try {
+    appendLedger(root, { env: 'TK02', at, session: 'pm_1300', title: '标题', confirmed: true });
+    appendLedger(root, { env: 'TK02', at, session: 'pm_1300', title: '标题', confirmed: false });
+    const latest = latestPublishByEnv(root);
+    assert.equal(latest.TK02.confirmed, true);
+  } finally { cleanup(root); }
+});
+
 test('账本目录不存在时 appendLedger 会自动建目录，不抛异常', () => {
   const root = makeDataDir();
   try {

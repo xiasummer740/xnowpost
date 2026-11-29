@@ -4,6 +4,8 @@ import fs from 'fs-extra';
 import path from 'path';
 import { trackKolors } from './cost.js';
 import { getImageConfig } from './config.js';
+import { stripBrandForImage } from './brand.js';
+import { coverCopy } from './market.js';
 import { writeFileAtomic } from '../fs-atomic.js';
 import { registerCjkFont, FONT } from './fonts.js';
 
@@ -102,7 +104,10 @@ function getBrandTag(strategyKey) {
 
 // 增强图片 Prompt（含镜头语言和氛围）
 function enhancePrompt(prompt, layout, shotType, cameraMove, mood) {
-  const base = prompt.trim();
+  // 品牌词先剔干净（XNOW / 网址）：生图模型会把字母当"要画的字"，出来是乱码；
+  // 上游品牌（亦凡/千川）在出稿阶段已经换成 XNOW，这里连 XNOW 一起去掉。
+  // 兜底：如果 prompt 除了品牌什么都没有，给一句干净的场景描述，别把空串发给模型。
+  const base = stripBrandForImage(prompt).trim() || 'clean modern product scene, soft light';
   const parts = [base];
 
   // 镜头类型
@@ -133,6 +138,13 @@ function enhancePrompt(prompt, layout, shotType, cameraMove, mood) {
     parts.push('vertical composition for social media story, photorealistic, natural lighting');
   }
 
+  // 画面里**一个字都不许有**（2026-11-04 用户口径「不能有上游信息，自己生图」）：
+  // 只要 prompt 里出现品牌/网址，Kolors 就会去"画字"，实测出来是乱码（"TINKI DIVIDED SWIND ED 7"）；
+  // 更糟的是素材里带同行招牌时会被照着画。所有文字只由 Canvas 叠加（封面卡 + 字幕），
+  // 所以这里对每一张分镜底图都统一加负向约束，而不是只在封面加。
+  parts.push('no text, no letters, no words, no signage, no billboard lettering, '
+    + 'no logo, no brand name, no watermark, clean unlabeled surfaces');
+
   return parts.join(', ');
 }
 
@@ -155,7 +167,7 @@ async function fetchAIImage(prompt, kolorsSize, layout, shotType, cameraMove, mo
 }
 
 // ==== 竖屏布局 (9:16 / 3:4) ====
-function drawPortrait(ctx, w, h, title, subtitle, points, index, tags) {
+function drawPortrait(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy()) {
   // 轻量暗化
   const g = ctx.createLinearGradient(0, 0, 0, h);
   g.addColorStop(0, 'rgba(0,0,0,0.15)');
@@ -186,7 +198,7 @@ function drawPortrait(ctx, w, h, title, subtitle, points, index, tags) {
     ctx.font = `bold ${ts}px ${FONT}`; ctx.textAlign = 'center';
     const maxW = w * 0.82;
     const lines = wrapText(ctx, title, maxW);
-    const lh = ts * 1.35, sy = h * 0.24;
+    const lh = ts * 1.35, sy = h * 0.18;   // 上移：Ins Reels 顶部会挡 269px（0.14h），标题从 0.18h 起更稳
     lines.slice(0, 3).forEach((l, i) => {
       const y = sy + i * lh;
       ctx.strokeStyle = 'rgba(0,0,0,0.7)'; ctx.lineWidth = ts * 0.12; ctx.strokeText(l, w/2, y);
@@ -194,14 +206,27 @@ function drawPortrait(ctx, w, h, title, subtitle, points, index, tags) {
     });
   }
 
+  // 卖点卡片 / 软CTA / 底部话术 / 硬CTA —— **只画在封面（index 0）**
+  /**
+   * 2026-11-14 抽帧才发现的：这套"封面卡"布局原来**每个分镜都画**，
+   * 于是第 2/3/4 镜都带着「立即注册·网址」那个橙色按钮，
+   * 而字幕在 0.36h（1229px）、硬CTA 在 0.61h（1171px）—— **两者只差 11px，直接叠在一起**。
+   *
+   * 正确分工：
+   *   · 封面（index 0）：标题 + 卖点 + 软CTA + 底部话术 + 硬CTA（完整的转化卡）
+   *   · 分镜（index ≥ 1）：**只留标题**，中间放画面，底部留给字幕
+   * 这样既不会互相压住，也更像真人做的视频（转化信息集中在第一屏）。
+   */
+  const isCover = !(Number(index) > 0);
+
   // 卖点卡片
   let pointsBottom = 0; // 卡片底边，软CTA 要跟着往下让位（否则 3 条卖点会压住软CTA）
-  if (points?.length) {
+  if (isCover && points?.length) {
     const pSize = Math.round(h * 0.024);
     ctx.font = `bold ${pSize}px ${FONT}`; ctx.textAlign = 'center';
     const valid = points.filter(Boolean).slice(0, 4);
     const cardW = w * 0.82, cardX = (w - cardW) / 2;
-    const cardY = h * 0.52;
+    const cardY = h * 0.38;   // 上移：整块卡片必须落在 Ins 的安全区内（底部 672px 会被 UI 盖住）
     // 高度按行数算 + 上下内边距（原来少了一个行高，第 3 条会溢出卡片）
     const cardH = valid.length * pSize * 1.8 + pSize * 1.6;
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -215,19 +240,21 @@ function drawPortrait(ctx, w, h, title, subtitle, points, index, tags) {
     pointsBottom = cardY + cardH;
   }
 
-  // 软CTA：固定在 64% 位置；但卖点卡片更高时必须下移，不能互相压住
+  if (!isCover) return;   // 分镜到此为止：只保留暗化 + 品牌标签 + 序号 + 标题
+
+  // 软CTA：固定在 56% 位置；但卖点卡片更高时必须下移，不能互相压住
   const softSize = Math.round(h * 0.02);
-  const softY = Math.max(h * 0.64, pointsBottom + softSize * 2.2);
+  const softY = Math.max(h * 0.56, pointsBottom + softSize * 2.2);
   ctx.font = `${softSize}px ${FONT}`; ctx.textAlign = 'center';
-  const softText = '想知道具体价格？继续往下看';
+  const softText = copy.soft;
   textPlate(ctx, softText, w / 2, softY, softSize, { alpha: 0.55 });
   ctx.fillStyle = BRAND.white;
   ctx.fillText(softText, w/2, softY);
 
-  // 硬CTA 按钮 (78% 位置)
-  const ctaY = h * 0.78, ctaSize = Math.round(h * 0.024);
+  // 硬CTA 按钮：0.78h（1498px）会被 Ins 底部 672px 遮挡完全盖住 → 上移到 0.61h（1171px）
+  const ctaY = h * 0.61, ctaSize = Math.round(h * 0.024);
   ctx.font = `bold ${ctaSize}px ${FONT}`;
-  const ctaText = '立即注册 · xnow.taikon.top';
+  const ctaText = copy.cta;
   const ctaW = ctx.measureText(ctaText).width + 50, ctaH = ctaSize * 2.2;
   const ctaX = (w - ctaW) / 2;
 
@@ -241,10 +268,12 @@ function drawPortrait(ctx, w, h, title, subtitle, points, index, tags) {
   // 底部：同样垫黑底条，否则在亮画面上读不出来
   ctx.font = `${Math.round(h*0.016)}px ${FONT}`;
   ctx.textAlign = 'center';
-  const bottomText = '秒级交付 · 无需密码 · 全网最低价';
-  textPlate(ctx, bottomText, w / 2, h - 25, Math.round(h * 0.016), { alpha: 0.5 });
+  const bottomText = copy.bottom;
+  // 底部话术跟着软 CTA 走：放在它上方一行，避免固定坐标和软 CTA 重叠（2026-11-14 抽帧发现）
+  const bottomY = Math.round(softY - softSize * 2.4);
+  textPlate(ctx, bottomText, w / 2, bottomY, Math.round(h * 0.016), { alpha: 0.5 });
   ctx.fillStyle = BRAND.white;
-  ctx.fillText(bottomText, w/2, h - 25);
+  ctx.fillText(bottomText, w/2, bottomY);
 }
 
 /**
@@ -266,7 +295,7 @@ function textPlate(ctx, text, cx, baselineY, size, { alpha = 0.55 } = {}) {
 }
 
 // ==== 横屏布局 (16:9) ====
-function drawLandscape(ctx, w, h, title, subtitle, points, index, tags) {
+function drawLandscape(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy()) {
   // 左侧图片区域 (占 55%)，右侧文字卡片 (占 45%)
   const splitX = Math.round(w * 0.55);
 
@@ -294,7 +323,7 @@ function drawLandscape(ctx, w, h, title, subtitle, points, index, tags) {
     ctx.font = `bold ${ts}px ${FONT}`; ctx.textAlign = 'left';
     const maxW = (w - splitX) * 0.82;
     const lines = wrapText(ctx, title, maxW);
-    const lh = ts * 1.35, sy = h * 0.18;
+    const lh = ts * 1.35, sy = h * 0.24;
     lines.slice(0, 3).forEach((l, i) => {
       const y = sy + i * lh;
       ctx.strokeStyle = 'rgba(0,0,0,0.7)'; ctx.lineWidth = ts * 0.12; ctx.strokeText(l, splitX + 30, y);
@@ -322,12 +351,12 @@ function drawLandscape(ctx, w, h, title, subtitle, points, index, tags) {
   const ctaW = Math.round((w - splitX) * 0.75), ctaH = ctaSize * 2;
   roundRect(ctx, splitX + 30, h - ctaH - 30, ctaW, ctaH, ctaH/2); ctx.fill();
   ctx.fillStyle = BRAND.dark;
-  ctx.fillText('立即注册 xnow.taikon.top', splitX + 50, h - 30 - ctaH*0.4);
+  ctx.fillText(copy.ctaPlain, splitX + 50, h - 30 - ctaH*0.4);
 
   // 底部：垫黑底条（同竖屏，亮画面上细灰字读不出来）
   ctx.font = `${Math.round(h*0.022)}px ${FONT}`;
   ctx.textAlign = 'center';
-  const lsText = '秒级交付 · 无需密码 · 全网最低价';
+  const lsText = copy.bottom;
   textPlate(ctx, lsText, w / 2, h - 10, Math.round(h * 0.022), { alpha: 0.5 });
   ctx.fillStyle = BRAND.white;
   ctx.fillText(lsText, w/2, h - 10);
@@ -335,7 +364,8 @@ function drawLandscape(ctx, w, h, title, subtitle, points, index, tags) {
 
 // === 主渲染 ===
 async function overlayText(baseBuffer, opts) {
-  const { width, height, title, subtitle, tags, index, points } = opts;
+  const { width, height, title, subtitle, tags, index, points, market } = opts;
+  const copy = coverCopy(market);
   const img = await loadImage(baseBuffer);
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
@@ -346,9 +376,9 @@ async function overlayText(baseBuffer, opts) {
 
   const layout = getLayout(width, height);
   if (layout === 'landscape') {
-    drawLandscape(ctx, width, height, title, subtitle, points, index, tags);
+    drawLandscape(ctx, width, height, title, subtitle, points, index, tags, copy);
   } else {
-    drawPortrait(ctx, width, height, title, subtitle, points, index, tags);
+    drawPortrait(ctx, width, height, title, subtitle, points, index, tags, copy);
   }
 
   return canvas.toBuffer('image/png');
@@ -356,7 +386,8 @@ async function overlayText(baseBuffer, opts) {
 
 // === Canvas 回退 ===
 function generateWithCanvas(opts) {
-  const { width, height, title, index, points } = opts;
+  const { width, height, title, index, points, market } = opts;
+  const copy = coverCopy(market);
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
   const layout = getLayout(width, height);
@@ -402,13 +433,13 @@ function generateWithCanvas(opts) {
     }
   }
 
-  // 统一 CTA
+  // 统一 CTA（文案跟市场走：国内是"立即对接"，海外是"立即注册"）
   ctx.fillStyle = BRAND.orange;
   const ctaH2 = Math.round(height*0.05);
   roundRect(ctx, (width-260)/2, height - ctaH2 - 30, 260, ctaH2, ctaH2/2); ctx.fill();
   ctx.font = `bold ${Math.round(ctaH2*0.48)}px ${FONT}`; ctx.textAlign = 'center';
   ctx.fillStyle = BRAND.dark;
-  ctx.fillText('立即注册 xnow.taikon.top', width/2, height - 30 - ctaH2*0.4);
+  ctx.fillText(copy.ctaPlain, width/2, height - 30 - ctaH2*0.4);
 
   return canvas.toBuffer('image/png');
 }
@@ -425,29 +456,126 @@ function roundRect(ctx, x, y, w, h, r) {
 
 function wrapText(ctx, text, maxW) {
   if (!text) return [];
-  const lines = []; let line = '';
-  // 统一按字符切分（不管中英文），遇到空格保留作为换行机会
-  const chars = [...text];
-  for (const c of chars) {
-    const test = line + c;
-    if (ctx.measureText(test).width > maxW && line) {
-      lines.push(line);
-      line = c === ' ' ? '' : c;
+  const fits = (s) => ctx.measureText(s).width <= maxW;
+  const lines = [];
+
+  // 先按"标点 / 空格"切成语块，再装箱 —— 断点优先落在标点后。
+  // 纯按宽度硬切会把词切开（实测「同行都在铺量，你的曝 / 光被摊薄了」，"曝光"被劈成两半）。
+  const hardSplit = (token) => {
+    let cur = '';
+    for (const c of [...token]) {
+      if (!fits(cur + c) && cur) { lines.push(cur); cur = c === ' ' ? '' : c; }
+      else cur += c;
+    }
+    if (cur) lines.push(cur);
+  };
+  for (const token of segmentByClause(text)) {
+    if (!lines.length) {
+      // 第一块：放得下就占一行，自身超宽（没标点的长句）就硬切
+      if (fits(token)) lines.push(token);
+      else hardSplit(token);
+      continue;
+    }
+    const line = lines[lines.length - 1];
+    if (fits(line + token)) {
+      lines[lines.length - 1] = line + token;
+    } else if (!fits(token)) {
+      hardSplit(token);          // 语块自己就超宽 → 新起一行按字硬切
     } else {
-      line = test;
+      lines.push(token);
     }
   }
-  if (line) lines.push(line);
-  return lines;
+  const cleaned = lines.map((l) => l.trim()).filter(Boolean);
+
+  // 末行失衡（视觉上"最后一行只有几个字"）：末行短于上一行的一半时，
+  // 把最后两行合起来重新对半折，仍按宽度校验，超宽就保持原样。
+  // 实测两例：11+1「做海外号最怕的网络卡 / 顿」、9+3「稳、快、不掉链子的涨 / 粉方案」。
+  if (cleaned.length >= 2) {
+    const last = cleaned[cleaned.length - 1];
+    const lastLen = [...last].length;
+    const prevLen = [...cleaned[cleaned.length - 2]].length;
+    if (lastLen && lastLen < Math.ceil(prevLen / 2)) {
+      const merged = [...(cleaned[cleaned.length - 2] + last)];
+      const half = Math.ceil(merged.length / 2);
+      const a = merged.slice(0, half).join('').trim();
+      const b = merged.slice(half).join('').trim();
+      if (a && b && fits(a)) {
+        cleaned.splice(cleaned.length - 2, 2, a, b);
+      }
+    }
+  }
+
+  // 避头点：行首不许出现标点或"的/了/地/得"（实测「做海外号最怕 / 的网络卡顿」——
+  // 第二行以"的"开头，读起来像断了半句）。把上一行末字挪下来，挪完仍要放得下。
+  // ⚠️ 必须放在上面的"末行失衡重折"**之后**：重折会重新产生行首禁排字（第一版放前面，
+  // 结果重折又把"的"推回行首，等于白挪）。
+  for (let i = 1; i < cleaned.length; i++) {
+    let guard = 0;
+    while (guard++ < 3 && cleaned[i] && '，。、；：！？,.;:!?的了地得'.includes([...cleaned[i]][0])) {
+      const prev = [...cleaned[i - 1]];
+      if (prev.length <= 2) break;
+      const moved = prev.pop();
+      const next = moved + cleaned[i];
+      if (!fits(next)) break;
+      cleaned[i - 1] = prev.join('').trim();
+      cleaned[i] = next;
+    }
+  }
+  return cleaned;
 }
 
+/** 按标点 / 空白切成语块，标点留在语块末尾（中文没空格，只能靠标点给断点机会）。 */
+function segmentByClause(text) {
+  const out = [];
+  let cur = '';
+  for (const c of [...String(text)]) {
+    cur += c;
+    if ('，。、；：！？,.;:!?'.includes(c)) { out.push(cur); cur = ''; }
+    else if (c === ' ') { out.push(cur); cur = ''; }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+// 给单测看（孤字折行是肉眼可见的排版缺陷，必须有回归）
+export const wrapTextForTest = wrapText;
+
 // === 导出 ===
-export async function generateImage({ prompt, width=1080, height=1920, seed, index=0, title, subtitle, tags, points, shotType, cameraMove, mood }) {
+/**
+ * 去掉生图模型自带的「AI 生成」水印。
+ *
+ * 为什么必须有（2026-11-04 用户口径「不能有上游信息，自己生图」）：
+ * 硅基流动 Kolors 返回的图**右下角自带「AI 生成」水印**，我们会把它当底图整张画进封面，
+ * 于是成片第 1.6 秒的封面卡右下角就挂着三个字 —— 观感像模板片，而且那是第三方痕迹。
+ * 做法：裁掉底部 6%（水印条），再等比放大填满原尺寸（横向居中裁掉溢出部分）。
+ * 只对 AI 底图做；Canvas 占位图没有水印。
+ * 失败不能连带丢掉这张图 —— 调用方用 try/catch 兜住，出错就用原图。
+ */
+async function trimAiWatermark(buf, width, height) {
+  const keepRatio = 0.94;                     // 保留上方 94%，底部 6% 是水印条
+  const img = await loadImage(buf);
+  const srcH = Math.round(img.height * keepRatio);
+  if (srcH <= 0) return buf;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d');
+  // 等比放大到"高度刚好填满"，宽度会溢出 → 水平居中裁掉
+  const scale = height / srcH;
+  const dw = width * scale;
+  ctx.drawImage(img, 0, 0, img.width, srcH, (width - dw) / 2, 0, dw, height);
+  return canvas.encode('png');
+}
+// 给单测用（内部函数，产物是 PNG buffer）
+export const trimAiWatermarkForTest = trimAiWatermark;
+
+export async function generateImage({ prompt, width=1080, height=1920, seed, index=0, title, subtitle, tags, points, shotType, cameraMove, mood, market }) {
   const kolorsSize = toKolorsSize(width, height);
   const layout = getLayout(width, height);
-  // 把文案文本追加到生图 prompt，让图片内容与文案匹配
-  const enhancedPrompt = title
-    ? `${prompt}, the scene visually reflects the text concept: "${title.substring(0, 60)}"`
+  // 让画面与文案对齐：**只把英文那行**拼进 prompt。
+  // 以前拼的是中文 title —— 中文进生图 prompt 只会被画成乱码（实测 "TINKI DIVIDED SWIND ED 7"），
+  // 而且现在要求画面里一个字都不许有（文字全由 Canvas 叠加）。英文更可控，短、可剥离。
+  const hint = String(subtitle || '').trim();
+  const enhancedPrompt = hint
+    ? `${prompt}, the scene visually reflects this idea: "${stripBrandForImage(hint).substring(0, 80)}"`
     : prompt;
 
   // 底图最多试 cfg.retries 次（config/default.json 的 image.retries/retryDelay，
@@ -475,15 +603,23 @@ export async function generateImage({ prompt, width=1080, height=1920, seed, ind
   if (!base) {
     imageQuality.canvasFallbacks++;
     console.log(`  ⚠️ AI(${lastErr ? lastErr.message : 'unknown'}), 回退纯 Canvas（该张为占位图，画面降级）`);
-    return generateWithCanvas({ width, height, title, subtitle, tags, index, points });
+    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market });
+  }
+
+  // 先去水印（Kolors 右下角「AI 生成」），失败就用原图，绝不因此丢画面
+  let baseNoMark = base;
+  try {
+    baseNoMark = await trimAiWatermark(base, width, height);
+  } catch (err) {
+    console.log(`  ⚠️ 去水印失败(${err.message})，改用原图（右下角可能残留「AI 生成」）`);
   }
 
   try {
     console.log(`  ✍️ 叠加...`);
-    return await overlayText(base, { width, height, title, subtitle, tags, index, points });
+    return await overlayText(baseNoMark, { width, height, title, subtitle, tags, index, points, market });
   } catch (err) {
     console.log(`  ⚠️ 文字叠加失败(${err.message})，改用纯 Canvas`);
-    return generateWithCanvas({ width, height, title, subtitle, tags, index, points });
+    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market });
   }
 }
 

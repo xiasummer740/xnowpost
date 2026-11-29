@@ -114,5 +114,6 @@ test('发内容能指定账号（2026-10-19 发错号事故的护栏）', () => 
   assert.match(p, /必须带 account/);
 });
 test('工具总数受控（每次加能力都要显式改这个数，防"偷偷多塞"）', () => {
-  assert.equal(PUBLIC_TOOLS_NAMES.length, 22);
+  // 22 → 23（2026-11-15 审计 P2-11）：新增 run_warmup（平台 / 账号 / 分钟数）
+  assert.equal(PUBLIC_TOOLS_NAMES.length, 23);
 });

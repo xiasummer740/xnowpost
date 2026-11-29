@@ -4,6 +4,7 @@ import path from 'path';
 import { generateVoice, getAudioDuration } from './voice.js';
 import { getPlatformConfig } from '../platforms/index.js';
 import { findFFmpeg } from './tools.js';
+import { ffmpegThreadArgs, readBackgroundMode } from '../background-mode.js';
 import { getVideoStyleConfig, getEngineConfig } from './config.js';
 import { resolveCodeRoot } from '../paths.js';
 
@@ -225,7 +226,27 @@ function createAss(scenes, outPath, w, h, lang, durations) {
   const marginLR = Math.round(w * 0.07);
   // 底部边距：中文在上、英文在下（同字号，两块各占一行距）
   const lineGap = Math.round(fontSize * 1.25);
-  const marginVEn = Math.round(h * 0.27);
+  /**
+   * ⚠️ 字幕离底距离要按 **Instagram Reels 的遮挡**来定，不能只用 TikTok 的
+   * （2026-11-14 用户提问「INS 的视频大小是不是跟 TikTok 有点不一样」）。
+   *
+   * 两个平台的 UI 遮挡（1080×1920，Meta 官方 Reels 广告安全区口径）：
+   *   · Instagram Reels：顶部 269px、**底部 672px**、左右各 65px → 安全区 950×979
+   *   · TikTok：      顶部 ~130px、底部 ~480px、右侧按钮区更宽
+   * 原来 marginVEn = h*0.27 = 518px，正好夹在 480 和 672 之间 ——
+   * TikTok 勉强露出来，**发到 Ins 会被底部文案/按钮整块盖住**。
+   * ⚠️ 2026-11-14 二修：0.36 只是"按 MarginV 公式算出来在安全区"，**实测并不在**。
+   *
+   * 用 PIL 逐带量像素（脚本 `scripts/_measure_bands.py`）得到的真值：
+   *   MarginV = 691（0.36h）→ 英文字幕实际落在 y 1312~1360，**超出 1248 安全线 112px**；
+   *   反推：实际「距底」≈ MarginV − 131px（ASS 的行框/baseline 占了这部分）。
+   * 也就是说公式值和渲染值之间有个约 130px 的固定偏差，光看公式会以为"已经安全了"。
+   *
+   * 现在按实测校准到 **0.45h（864px）** → 预期英文落在 y≈1187、中文 y≈1112，
+   * 都在 1248 以内且留 60px 余量。改这个值必须重新抽帧 + 跑 `_measure_bands.py` 验证，
+   * 别再凭公式拍。
+   */
+  const marginVEn = Math.round(h * 0.45);
   const marginVZh = marginVEn + lineGap;
 
   let ass =
@@ -249,8 +270,23 @@ function createAss(scenes, outPath, w, h, lang, durations) {
   // 行高（ASS 行距≈字号的 1.2 倍）与两块之间的间隙
   const lineH = Math.round(fontSize * 1.2);
   const blockGap = Math.round(fontSize * 0.35);
-  // 中文块**底边**的绝对 y（从上算）：落在下三分之一、避开 TikTok 底部文案条
-  const zhBottomY = Math.round(h * (isPortrait ? 0.665 : 0.72));
+  /**
+   * 中文块**底边**的绝对 y（从上算）—— **这才是真正决定字幕位置的变量**。
+   *
+   * 2026-11-14 二修教训：字幕用的是 `{\an2\pos(x, zhBottomY)}` 绝对定位，
+   * **`marginVEn`（Style 里的 MarginV）早就被 `\pos` 覆盖了** ——
+   * 我上一版把 marginVEn 从 0.27 改到 0.36 再改到 0.45，实测位置一动不动（PIL 逐带量过：
+   * 三次都是中文 1216~1280、英文 1312~1360）。改错变量了。
+   *
+   * Ins Reels 安全区底边是 1248（1920−672）。英文块在中文下面：
+   *   enBottomY = zhBottomY + blockGap + enLines × lineH
+   *             = zhBottomY + 21 + n × 72
+   * 按**最坏情况 2 行英文**反推：zhBottomY ≤ 1248 − 21 − 144 − 30(余量) ≈ 1053。
+   * 取 0.54h = 1037 → 中文底 1037 · 英文 1 行 1130 · 2 行 1202（都在 1248 内，2 行也留 46px 余量）。
+   * （0.56 实测：2 行英文时底部正好 1248，顶着边界没余量，所以再收一档）
+   * 视觉上仍在下三分之一，不会顶到画面主体。
+   */
+  const zhBottomY = Math.round(h * (isPortrait ? 0.54 : 0.72));
 
   let t = 0;
   for (let i = 0; i < scenes.length; i++) {
@@ -323,7 +359,19 @@ export function highlightKeyword(text, keyword) {
  * spawnSync 会等进程结束，不存在管道死锁风险。
  */
 function runFFmpeg(args, { cwd, timeout = 10 * 60 * 1000 } = {}) {
-  const r = spawnSync(FFMPEG, args, {
+  /**
+   * 后台模式：限制 ffmpeg 线程数（2026-11-14 祥哥「后台执行任务，不影响电脑的使用」）。
+   *
+   * ffmpeg 的合成/编码是**唯一会占满多核**的操作（一台机器上跑一条 1080×1920 视频，
+   * xfade 滤镜能把 8 核全吃掉，你切窗口就卡）。限到核心数的一半后，
+   * 成片时间会略长（实测约 +15%），但前台应用明显不卡。
+   *
+   * `-threads` 放在参数最前面（输入选项位置），对输入解码和输出编码都生效；
+   * 关掉后台模式时**一个参数都不加**，保持原来的满速行为。
+   */
+  const threadArgs = ffmpegThreadArgs(readBackgroundMode(process.env.XNOWPOST_DATA_DIR || ''));
+  const fullArgs = [...threadArgs, ...args];
+  const r = spawnSync(FFMPEG, fullArgs, {
     windowsHide: true,
     shell: false,
     cwd,

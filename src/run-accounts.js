@@ -50,12 +50,24 @@ export function parseAccountLine(raw) {
   if (NOISE.test(line)) return null;
 
   // ① 养号 / 发布这类按环境名报的
-  let m = line.match(/^(?:✅|⚠️?|❌)\s*(TK\d{2})\b/);
-  if (m) return { env: m[1], level, text: clip(line) };
+  /**
+   * ⚠️ 2026-11-14：这里原来只认 `TK\d{2}` —— Ins 养号的收尾行是
+   * `✅ INS09  正常完成  看 11 条/189 秒 · 赞 1 · 关注 0`，一条都匹配不到。
+   * 于是调度器跑完 Ins 养号后「已完成任务」表写着"这轮没记逐号结论"（实际跑了，只是解析丢了）。
+   * 用户问「INS 养号定时闹钟全流程正常吗」就是卡在这一环。
+   * 现在认 `TK01` / `INS01` 两种前缀，数字 1~3 位，且不区分大小写。
+   */
+  let m = line.match(/^(?:✅|⚠️?|❌)\s*([A-Z]{2,5}\d{1,3})\b/i);
+  if (m) return { env: m[1].toUpperCase(), level, text: clip(line) };
 
   // ② 批量：`✅ 批量 · 账号 01（1/11） 完成`
   m = line.match(/^(?:✅|⚠️?|❌)\s*批量\s*·\s*账号\s*(\d{1,2})/);
   if (m) return { env: 'TK' + String(m[1]).padStart(2, '0'), level, text: clip(line) };
+
+  // ②b 批量（多平台）：`✅ 批量 · INS01 …` / `✅ 批量 · YT01 …`
+  // 前缀只认 TK|INS 会把 YouTube 漏掉 → 那轮又变成"没记逐号结论"（2026-11-29 修）。
+  m = line.match(/^(?:✅|⚠️?|❌)\s*批量\s*·\s*([A-Z]{2,5}\d{1,3})/i);
+  if (m) return { env: m[1].toUpperCase(), level, text: clip(line) };
 
   // ③ 采集：`✅ 01: {…}`（两位数账号序号 + 冒号）
   m = line.match(/^(?:✅|⚠️?|❌)\s*(\d{2}):\s/);
@@ -80,6 +92,96 @@ export function parseAccountResults(lines = []) {
     if (hit) byEnv.set(hit.env, hit);
   }
   return [...byEnv.values()].sort((a, b) => a.env.localeCompare(b.env));
+}
+
+/**
+ * 逐号结论 + 「计划覆盖的账号」→ 表格要画的那一排（缺的号也画出来）
+ *
+ * 为什么要有它（2026-11-03 用户口径）：「还有其它账号呢，什么状态也没说呀」——
+ * 14:00 那轮养号配置的是 11 个号，记录里只有 8 个（旧的 400 行缓冲把 01/02/03 挤掉了），
+ * 表格就只画 8 个 chip，用户没法判断那 3 个号是「没让它跑」还是「跑了没记录」。
+ *
+ * 现在按 `planned` 补位：有结论的用结论，没结论的给一条 `level:'none'`（界面灰显）——
+ * 缺几号、缺哪几号，一眼看见。`planned` 里没有、但确实有结论的号也照画（老记录没 planned）。
+ *
+ * @returns {{rows: Array<{env:string, level:string, text:string, missing?:boolean}>, missing: string[]}}
+ */
+export function mergePlannedAccounts(accounts = [], planned = []) {
+  const list = (Array.isArray(accounts) ? accounts : []).filter((a) => a && a.env);
+  const planList = (Array.isArray(planned) ? planned : [])
+    .map((e) => String(e || '').trim())
+    .filter(Boolean);
+  // 一条结论都没有 = 「这轮没记逐号结论」，和「缺了某几个号」是两件事：
+  // 前者画一排灰牌等于把 11 个号都说成"缺"，但结果又写着「全部成功」——用户会当成自相矛盾。
+  // 所以全空时不补位，交给界面说「这轮没记逐号结论（计划 11 个号）」。
+  if (!list.length) return { rows: [], missing: planList, empty: true };
+  const byEnv = new Map();
+  for (const a of list) byEnv.set(String(a.env).trim(), a);
+  const rows = [];
+  const missing = [];
+  const seen = new Set();
+  for (const env of planList) {
+    if (seen.has(env)) continue;
+    seen.add(env);
+    const hit = byEnv.get(env);
+    if (hit) {
+      rows.push(hit);
+      byEnv.delete(env);
+    } else {
+      rows.push({ env, level: 'none', text: '本轮没有这个号的结论（没跑到它，或记录没落地）', missing: true });
+      missing.push(env);
+    }
+  }
+  for (const hit of byEnv.values()) rows.push(hit);
+  return { rows, missing, empty: false };
+}
+
+/**
+ * 流式收集逐号结论（**边跑边收**，不靠事后翻整轮输出）
+ *
+ * 为什么要有它（2026-11-03 发现）：调度器只留最近 400 行输出（开头固定 40 行），
+ * 批量轮一个号就有几百行、11 个号一轮 ⇒ 前几个号的 `✅ 批量 · 账号 01（1/11） 完成`
+ * 早就被滚动淘汰了。于是 `parseAccountResults(captureLines)` 返回空数组，
+ * 首页「已完成任务」表 11-02 / 11-03 两轮批量都显示「这轮没记逐号结论」——
+ * 而日志里 11 条完成行一条不少。逐号结论必须**在转发时**就攒下来。
+ */
+export function createAccountCollector() {
+  const byEnv = new Map();
+  return {
+    /** 吃一行原始输出；是逐号行就记下（返回命中的那条，便于调用方打点） */
+    push(raw) {
+      const hit = parseAccountLine(raw);
+      if (hit) byEnv.set(hit.env, hit);
+      return hit;
+    },
+    /**
+     * 直接登记一条结论 —— 给「结论不是子进程输出」的分支用。
+     *
+     * 2026-11-04 07:00 的教训：批量轮的 `✅ 批量 · 账号 01（1/11） 完成` 是**调度器自己**
+     * `log()` 打的汇总行，根本不经过 `forward()`（forward 只吃子进程 stdout）→ 流式收集
+     * 一条也收不到 → 首页那轮显示「11 个号 · 缺 11」的灰牌，而结果明明写着「全部成功」。
+     * 批量分支自己数出来的 `done / failedList / skippedList` 才是权威来源，直接 set 进来。
+     */
+    set(env, level, text) {
+      const key = String(env || '').trim();
+      if (!key) return null;
+      const item = {
+        env: key,
+        level: ['ok', 'warn', 'error'].includes(level) ? level : 'ok',
+        text: String(text || ''),
+      };
+      byEnv.set(key, item);
+      return item;
+    },
+    /** 已收到的账号数 */
+    get size() {
+      return byEnv.size;
+    },
+    /** 收尾：同一账号取最后一次，按环境名排序 */
+    list() {
+      return [...byEnv.values()].sort((a, b) => a.env.localeCompare(b.env));
+    },
+  };
 }
 
 /** 汇总成界面上的三个数 */

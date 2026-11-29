@@ -23,7 +23,7 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const PROMPT_DIR = path.join(ROOT, 'config', 'prompts');
-const ALLOWED_PLACEHOLDERS = ['STRATEGY_LABEL', 'STRATEGY_DESC', 'SCENE_COUNT', 'USER_TOPIC'];
+const ALLOWED_PLACEHOLDERS = ['STRATEGY_LABEL', 'STRATEGY_DESC', 'SCENE_COUNT', 'USER_TOPIC', 'MARKET_LABEL', 'MARKET_RULE'];
 
 /** 用与生产代码一致的方式渲染模板（全局替换） */
 function render(template, sceneCount) {
@@ -31,6 +31,8 @@ function render(template, sceneCount) {
     .replace(/\{STRATEGY_LABEL\}/g, '策略标签')
     .replace(/\{STRATEGY_DESC\}/g, '策略说明')
     .replace(/\{SCENE_COUNT\}/g, String(sceneCount))
+    .replace(/\{MARKET_LABEL\}/g, '海外市场')
+    .replace(/\{MARKET_RULE\}/g, '【市场隔离】')
     .replace(/\{USER_TOPIC\}/g, '');
 }
 

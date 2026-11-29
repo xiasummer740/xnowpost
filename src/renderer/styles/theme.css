@@ -66,9 +66,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  height: 34px;
-  padding: 0 14px;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: var(--r-sm);
   border: 1px solid var(--stroke-2);
   background: var(--bg2);
@@ -84,6 +84,15 @@
 .x-btn:active { transform: translateY(1px); }
 .x-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .x-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+/* 危险动作（删除账号这类）：红色是**语义**（不可逆），不是装饰 —— 2026-11-13 */
+.x-btn.danger {
+  color: var(--danger);
+  border-color: rgba(240, 81, 78, 0.45);
+  background: var(--danger-soft);
+}
+.x-btn.danger:hover { background: rgba(240, 81, 78, 0.2); border-color: var(--danger); }
+.x-mini.danger { color: var(--danger); border-color: rgba(240, 81, 78, 0.4); }
+.x-mini.danger:hover { background: var(--danger-soft); }
 .x-btn.primary {
   background: var(--brand-grad);
   background-size: 165% 165%;
@@ -106,10 +115,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
   border: 1px solid var(--stroke-2);
   background: transparent;
   color: var(--text-2);
@@ -140,30 +149,30 @@
       rgba(168, 85, 247, 0.75), rgba(59, 130, 246, 0.55) 45%,
       rgba(20, 184, 166, 0.65) 78%, rgba(236, 72, 153, 0.6)) border-box;
   border: 1px solid transparent;
-  border-radius: var(--r-md);
+  border-radius: 10px;
   backdrop-filter: blur(9px) saturate(135%);
-  box-shadow: 0 10px 30px rgba(4, 8, 16, 0.42);
+  box-shadow: 0 8px 24px rgba(4, 8, 16, 0.4);
   overflow: hidden;
 }
 .x-card-head {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 13px 16px;
+  gap: 8px;
+  padding: 10px 12px;
   border-bottom: 1px solid transparent;
   border-image: linear-gradient(90deg, rgba(168, 85, 247, 0.5), rgba(59, 130, 246, 0.3) 50%, rgba(20, 184, 166, 0.45)) 1;
   background: linear-gradient(90deg, rgba(168, 85, 247, 0.22), rgba(59, 130, 246, 0.13) 45%, rgba(20, 184, 166, 0.18));
 }
 .x-card-head .x-ic {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   background: var(--brand-grad);
   box-shadow: 0 2px 10px var(--brand-glow);
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 26px;
+  flex: 0 0 24px;
 }
 .x-card-head .x-ic svg { width: 15px; height: 15px; stroke: #fff; fill: none; stroke-width: 1.8; }
 .x-card-head h2 {
@@ -174,15 +183,15 @@
 }
 .x-card-head .x-hint { font-size: 11.5px; color: var(--text-3); }
 .x-card-head .x-spacer { flex: 1; }
-.x-card-body { padding: 6px 16px 12px; }
+.x-card-body { padding: 4px 12px 8px; }
 
 /* ── 字段行：标签 · 控件 · 操作 ── */
 .x-field {
   display: grid;
-  grid-template-columns: 150px minmax(0, 1fr) 96px;
+  grid-template-columns: 132px minmax(0, 1fr) 96px;
   align-items: center;
-  gap: 14px;
-  padding: 9px 0;
+  gap: 12px;
+  padding: 7px 0;
 }
 .x-field + .x-field { border-top: 1px dashed rgba(34, 48, 63, 0.7); }
 .x-field .x-label {
@@ -201,8 +210,8 @@
 .x-select,
 .x-textarea {
   width: 100%;
-  height: 36px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
   background: var(--bg1);
   border: 1px solid var(--stroke-2);
@@ -212,7 +221,7 @@
   outline: none;
   transition: border-color 0.16s, box-shadow 0.16s;
 }
-.x-textarea { height: auto; padding: 8px 10px; line-height: 1.5; resize: vertical; }
+.x-textarea { height: auto; padding: 6px 8px; line-height: 1.45; resize: vertical; }
 .x-input::placeholder,
 .x-textarea::placeholder { color: #5a6a7d; }
 .x-input:focus,
@@ -226,9 +235,9 @@
 
 /* ── 标签徽标 ── */
 .x-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 20px;
   white-space: nowrap;
 }
@@ -247,9 +256,9 @@
 /* ── 底部提示条 ── */
 .x-tip {
   display: flex;
-  gap: 9px;
+  gap: 8px;
   align-items: flex-start;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-radius: var(--r-sm);
   background: var(--info-soft);
   border: 1px solid rgba(76, 154, 255, 0.22);
@@ -269,11 +278,11 @@
 .x-head {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 0 0 16px;
+  gap: 12px;
+  padding: 0 0 11px;
 }
 .x-head h1 {
-  font-size: 16.5px;
+  font-size: 21px;
   font-weight: 700;
   letter-spacing: 0.2px;
   background: var(--brand-grad);
@@ -315,8 +324,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
-  padding: 48px 20px;
+  gap: 8px;
+  padding: 36px 16px;
   color: var(--text-3);
   font-size: 13px;
 }
@@ -452,4 +461,44 @@
     linear-gradient(rgba(17, 26, 39, 0.97), rgba(17, 26, 39, 0.97)) padding-box,
     linear-gradient(135deg, rgba(168, 85, 247, 0.7), rgba(59, 130, 246, 0.5), rgba(20, 184, 166, 0.6)) border-box !important;
   box-shadow: 0 18px 44px rgba(3, 6, 12, 0.6), 0 0 0 1px rgba(139, 92, 246, 0.12) !important;
+}
+
+/* ── 同一页内的 tab 切换条（浏览器环境 / SK5 分配 两个视图互相直达） ──
+   选中态用品牌色的 16% 软底 + 35% 内描边：品牌色只做品牌，别拿状态色（--ok/--warn/--danger）当强调色。
+   品牌色跟随 theme.css:28 的 --brand（紫 #a78bfa），所以两页的 tab 条与侧栏选中项同色系；
+   要换成固定红色就把 .x-tab.on 的两条 brand 变量换回 rgba(255,46,91,.16) / #FF2E5B。 */
+.x-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg2);
+  border: 1px solid var(--stroke);
+  flex: 0 0 auto;
+}
+.x-tab {
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.2;
+  color: var(--text-2);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.x-tab:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+.x-tab.on {
+  background: var(--brand-soft);
+  background: color-mix(in srgb, var(--brand) 16%, transparent);
+  color: var(--brand);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 35%, transparent);
+}
+.x-tab.on:hover {
+  background: color-mix(in srgb, var(--brand) 22%, transparent);
+  color: var(--brand);
 }

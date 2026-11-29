@@ -1,19 +1,37 @@
 import 'dotenv/config';
 import cron from 'node-cron';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import path from 'path';
 import fs from 'fs-extra';
 import { dataPath, resolveCodeRoot } from './paths.js';
 import { writeJsonAtomicSync } from './fs-atomic.js';
 import { todayStr } from './organizer.js';
-import { checkLogins, resolveEnvs, allConfigEnvs, describeLogin } from './login-state.js';
+import { checkRun, firedKeysFromRuns } from './run-dedupe.js';
+import { checkLogins, resolveEnvs, allConfigEnvs, describeLogin, dropMissingAccounts } from './login-state.js';
+// 平台 → 养号脚本 的唯一映射（表里没有 = 未接，明确跳过而不是回落 TikTok）
+import { WARM_SCRIPTS, warmScriptFor } from './warmup-scripts.js';
 import { buildRunRecord, resultFromRunWithRetry, pickSession, writeRunRecord, RUNS_REL } from './scheduled-run.js';
-import { parseAccountResults } from './run-accounts.js';
+import { parseAccountResults, createAccountCollector } from './run-accounts.js';
+// 补跑今天错过的任务（默认关；应用启动时按 XNOWPOST_CATCH_UP=1 才补）
+import { pickCatchUpJobs, describeCatchUp } from './catch-up.js';
 // 任务串行排队（不丢轮）+ 超时连进程树一起结束 + 跨进程互斥
 import { createSerialQueue } from './serial-queue.js';
 import { killTree } from './process-tree.js';
 import * as runLock from './run-lock.js';
 import { orderBatchAccounts, summarizeBatch, batchResult, perAccountBudgetMs, totalBudgetMs } from './batch-plan.js';
+
+/**
+ * 这个环境属于哪个平台（按配置里的 accounts 查）。
+ * 平台隔离的基础函数：养号/发布/批量都要知道"这批号是哪个平台的"，
+ * 否则会拿 TikTok 的脚本去跑 Ins 的号（2026-11-13 加 Ins 时补的）。
+ */
+function platformOfEnv(env, cfg, fallback = 'tiktok') {
+  const e = String(env || '').trim().toUpperCase();
+  if (!e) return fallback;
+  const list = (cfg && Array.isArray(cfg.accounts)) ? cfg.accounts : [];
+  const hit = list.find((a) => String(a.bitEnvId || a.browserEnv || a.name || '').toUpperCase() === e);
+  return hit ? String(hit.platform || fallback).toLowerCase() : fallback;
+}
 
 // 代码目录（打包版 = app.asar.unpacked）与数据目录（%APPDATA%/xnowpost）是两回事：
 // 子进程 cwd 用代码目录才能定位 src/*.js；日志与 TG 配置必须用数据目录，
@@ -75,6 +93,34 @@ const DEFAULT_JOBS = [
 // 所有活跃的 cron 任务引用，用于热重载
 let cronTasks = [];
 
+/**
+ * 「一个闹钟一天只跑一次」的守卫状态（2026-11-18 重复发布事故后加的，见 src/run-dedupe.js）。
+ *
+ * 键是 `<本地日期>-<jobId>`。入队前就登记 —— RUN_QUEUE 只能挡并发，挡不住「上一轮刚跑完，
+ * 排队的第二份立刻开始」，而发布类任务重跑就是重复上传。
+ * 启动时会从今天的 `data/runs/<日期>-<HHMM>-<jobId>.json` 还原，重启也绕不过去。
+ */
+const FIRED_TODAY = new Set();
+// 显式解除守卫（调试用）：XNOWPOST_ALLOW_RERUN=1
+const ALLOW_RERUN = process.env.XNOWPOST_ALLOW_RERUN === '1';
+// 每条闹钟被触发过几次 —— 出现 ≥2 就是「重复触发」，日志里一眼能看见
+const FIRE_COUNTS = new Map();
+// 每条闹钟上一次的 time（热重载时对比，用来判断"用户把时间改掉了"）
+const LAST_JOB_TIME = new Map();
+
+function seedFiredToday() {
+  try {
+    const dir = dataPath(RUNS_REL);
+    if (!fs.existsSync(dir)) return;
+    const day = todayStr();
+    const keys = firedKeysFromRuns(fs.readdirSync(dir), day);
+    for (const k of keys) FIRED_TODAY.add(k);
+    if (keys.size) log(`🔒 今天已跑过的闹钟 ${keys.size} 个，已登记（同日重复触发会被跳过）`);
+  } catch (e) {
+    log(`⚠️ 读取今日轮次记录失败（不影响运行，只是重启后可能不再拦重复触发）: ${e.message || e}`);
+  }
+}
+
 function getLogPath() {
   // 用本地日期（toISOString 是 UTC，北京时间 00:00–08:00 会写进前一天的日志）
   const d = todayStr();
@@ -129,6 +175,11 @@ const CAPTURE_KEEP_HEAD = 40;
 // 批量任务的计数（发布了几条 / 有几条没确认），每轮开始清零
 let runCounters = null;
 
+// 逐号结论**流式**收集：captureLines 只留 400 行，批量轮一个号就几百行，
+// 前几个号的「✅ 批量 · 账号 01（1/11） 完成」会被滚动淘汰 → 事后解析永远是空数组
+// （2026-11-03 实测：11-02 / 11-03 两轮批量在首页都显示「这轮没记逐号结论」）。
+let runAccounts = null;
+
 /** 子进程输出按行转发到调度器日志 */
 function forward(text) {
   if (!text) return;
@@ -139,13 +190,15 @@ function forward(text) {
     // 批量任务要统计"这一轮到底发出去几条"：日志缓冲会被滚动淘汰，所以边转发边计数
     if (runCounters) {
       if (/\.published 已确认公开|发布成功并已确认/.test(one)) runCounters.published += 1;
-      if (/未确认（|确认公开失败/.test(one)) runCounters.unconfirmed += 1;
+      if (/未确认（|没能确认公开|确认公开失败/.test(one)) runCounters.unconfirmed += 1;
     }
     if (captureLines) {
       captureLines.push(one);
       // 只从「开头之外」滚动淘汰：CAPTURE_KEEP_HEAD 之前的位置不动
       if (captureLines.length > CAPTURE_MAX) captureLines.splice(CAPTURE_KEEP_HEAD, 1);
     }
+    // 逐号结论边转发边收（不受 400 行缓冲影响）
+    if (runAccounts) runAccounts.push(one);
   }
 }
 
@@ -269,6 +322,13 @@ async function runWithRetry(args, label, { kind = 'engine', retryOnFail = true, 
       return { ok: true, partial: true, reason: '有账号没养成（播放被拦 / 翻页卡住 / 启动没就绪）' };
     }
 
+    // 退出码 5 = 「没有可采的账号」：任务指向的平台一个号都没有，或 --accounts 给的号不存在。
+    // 这是配置问题，重试（每次再开一堆环境探测）纯属白跑，直接报失败让人去改配置。
+    if (r.code === 5) {
+      log(`❌ ${label} 失败：没有可采的账号（${(r.message || '').trim().slice(0, 120) || '平台没配号 / 指定的号不存在'}），本轮不重试`);
+      return { ok: false, reason: '没有可采的账号（配置里找不到这个平台/这些账号）' };
+    }
+
     lastMessage = r.message;
     if (r.timeout) {
       sawTimeout = true;
@@ -318,9 +378,20 @@ function safeAccountList(value) {
   return list.filter(s => !s.startsWith('-'));
 }
 
-/** 读用户配置（账号 → 环境的映射都在这里） */
-function loadUserConfig() {
+/** 这一轮**计划**覆盖哪些环境 —— 写进轮次记录，界面才能把「缺的号」灰着列出来 */
+function plannedEnvs(job) {
   try {
+    const cfg = loadUserConfig();
+    const list = safeAccountList(job.collectAccounts || job.warmupAccounts || job.accounts || job.accountsList || job.account);
+    const envs = list.length ? resolveEnvs(list.join(','), cfg) : allConfigEnvs(cfg);
+    return (Array.isArray(envs) ? envs : []).filter(Boolean);
+  } catch (_) {
+    return [];   // 这只是一行展示字段，算不出来不能影响整轮
+  }
+}
+
+/** 读用户配置（账号 → 环境的映射都在这里） */
+function loadUserConfig() {  try {
     return fs.readJsonSync(USER_CONFIG_FILE);
   } catch (e) {
     log(`⚠️ 读不到 user.json（${e.message}），无法预检登录态`);
@@ -365,12 +436,41 @@ async function runJob(job) {
 
   if (job.mode === 'collect') {
     // 如果保存了勾选的账号，只采集这些账号
-    const accounts = safeAccountList(job.collectAccounts);
+    // 已删除的账号剔掉（2026-11-15 真机：删了号，定时里还留着 → 白开环境）
+    const { kept: accounts, dropped: droppedCollect } = dropMissingAccounts(safeAccountList(job.collectAccounts), cfg);
+    if (droppedCollect.length) log(`⚠️ 这些账号已从配置删除，本轮采集跳过：${droppedCollect.join(', ')}`);
     const args = ['src/collector/index.js'];
     if (accounts.length) args.push('--accounts', accounts.join(','));
+
+    /**
+     * 平台隔离（2026-11-13）：
+     * 没勾具体账号时按**闹钟记录的 platform** 采，别把两个平台混在一轮里 ——
+     * 采集器虽然会按每个号自己的平台选 scraper，但混着采会让
+     * 「采集完成 3/14」这类口径、以及未登录预检全都失去意义。
+     */
+    const collectPlats = new Set();
+    if (accounts.length) {
+      for (const e of resolveEnvs(accounts.join(','), cfg)) collectPlats.add(platformOfEnv(e, cfg));
+    } else if (job.platform) {
+      collectPlats.add(String(job.platform).toLowerCase());
+    }
+    if (collectPlats.size > 1) {
+      log(`⏭️ 跳过「${job.label || job.time}」：采集闹钟勾了跨平台的账号（${[...collectPlats].join('、')}）。`);
+      log('   请在「定时」页按平台分开勾选（一个采集闹钟只管一个平台）。');
+      return { result: 'skipped', reason: `采集闹钟跨了多个平台：${[...collectPlats].join('、')}` };
+    }
+    const collectPlatform = [...collectPlats][0] || '';
+    if (collectPlatform) {
+      args.push('--platform', collectPlatform);
+      log(`📊 采集平台：${collectPlatform}`);
+    }
+
     // 采集不拦（采集器自己会跳过未登录的号），但先把「谁没登录」写进日志，
     // 否则只能等一轮跑完看「7 个账号采集失败」才知道
     const envs = accounts.length ? resolveEnvs(accounts.join(','), cfg) : allConfigEnvs(cfg);
+    // 采集也要 FoxProfile：2026-11-16 06:04 那轮 07 号就是「FoxProfile 未运行（127.0.0.1:8000 连不上）」
+    // 导致 followers/following/total_likes 三项没采到 —— 和养号/发布同一类环境抖动，先探测+拉起。
+    await preflightFoxProfile(`采集 ${job.label || job.time}`);
     const pre = await precheckLogin(envs);
     if (pre.out.length) {
       log(`⚠️ 以下环境未登录，采集大概率会失败：${pre.out.map(r => r.env).join(', ')}`);
@@ -379,18 +479,61 @@ async function runJob(job) {
     return outcomeOf(await runWithRetry(args, job.label, { kind: 'collect' }));
     // daily.js 已被 collector/index.js 内部调用，无需单独执行
   } else if (job.mode === 'publish') {
-    const envs = allConfigEnvs(cfg);
+    /**
+     * 平台隔离（2026-11-13）：
+     * 发布闹钟必须知道"发到哪个平台"，否则 `src/publisher/index.js` 默认走 tiktok，
+     * 把 Ins 的内容也塞给 TikTok 的发布器（或者反过来）。
+     * 目标账号 = 这个闹钟点名的账号；没点名就用该平台配置里的第一个。
+     */
+    const pickAccount = safeAccountList(job.account)[0] || '';
+    const targetEnvs = pickAccount ? resolveEnvs(pickAccount, cfg) : [];
+    const targetEnv = targetEnvs[0] || '';
+    const platform = job.platform
+      ? String(job.platform).toLowerCase()
+      : platformOfEnv(targetEnv || allConfigEnvs(cfg)[0], cfg);
+
+    // 只预检**这个平台**的环境（别拿 TikTok 的登录态去拦 Ins 的发布）
+    const platEnvs = (cfg.accounts || [])
+      .filter((a) => String(a.platform || 'tiktok').toLowerCase() === platform)
+      .map((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase())
+      .filter(Boolean);
+    const envs = targetEnv ? [targetEnv] : platEnvs;
+    // 发布要真开浏览器点按钮：FoxProfile 没起时先自动拉起（审计 P1-5）
+    await preflightFoxProfile(`发布 ${job.label || job.time}`);
     const pre = await precheckLogin(envs);
     if (envs.length && pre.out.length === envs.length) {
-      log(`⏭️ 跳过「${job.label || job.time}」：${envs.length} 个环境全都没登录。`);
+      log(`⏭️ 跳过「${job.label || job.time}」：${platform} 的 ${envs.length} 个环境全都没登录。`);
       log('   发布一定是失败，本轮不启动发布器（省时间、不留 FAILED 目录）。');
-      await sendAlert(`⏭️ 定时发布已跳过\n所有环境都未登录：${envs.join(', ')}\n时间: ${new Date().toLocaleString('zh-CN')}\n请先到账号页登录。`);
+      await sendAlert(`⏭️ 定时发布已跳过\n${platform} 所有环境都未登录：${envs.join(', ')}\n时间: ${new Date().toLocaleString('zh-CN')}\n请先到账号页登录。`);
       return { result: 'skipped', reason: `所有环境都没登录（${envs.join('、')}），没启动发布器` };
     }
     if (pre.out.length) {
       log(`⚠️ 这些环境未登录，本轮发布会跳过/失败：${pre.out.map(r => r.env).join(', ')}`);
     }
-    return outcomeOf(await runWithRetry(['src/publisher/index.js', '--all'], job.label, {
+
+    const pubArgs = ['src/publisher/index.js', '--all', '--platform', platform];
+    /**
+     * 发布闹钟**必须点名账号**（2026-11-21 修正）。
+     *
+     * 原来这里写的是「没点名就用该平台配置里的第一个账号」，日志还写着
+     * 「每个平台的号各发各的」—— 但发布器那边根本没有"各发各的"这个能力：
+     * 不带 --env 时它只会退回配置里第一个环境，于是所有待发内容全塞进一个号。
+     * 两句谎叠在一起，谁都没发现，只是因为最近没有 publish 模式的闹钟在跑。
+     *
+     * 内容属于哪个号，只有**生成那一刻**知道（batch 模式逐号 `--account NN`）。
+     * publish 模式下 output 里只剩一堆会话，会话里也不记目标环境；
+     * 凭"第一个环境"猜，猜错就是把 A 号的内容发到 B 号，且点了 Post 收不回来。
+     * 所以没点名就明确不执行，让用户去定时页补账号，而不是静默发错号。
+     */
+    if (!targetEnv) {
+      log('❌ 发布闹钟没有点名账号（account 为空）：不知道待发内容该发到哪个号，本轮不执行。');
+      log('   内容属于哪个号只有生成时知道；凭"第一个环境"猜 = 可能把 A 号的内容发到 B 号。');
+      log('   处理：到定时页给这个闹钟点明账号，或改用「批量生成+发布」模式（生成时就定好发给谁）。');
+      return { result: 'failed', reason: '发布闹钟未点名账号，未执行（避免发错号）' };
+    }
+    pubArgs.push('--env', targetEnv);
+    log(`📤 发布平台：${platform}（目标环境 ${targetEnv}）`);
+    return outcomeOf(await runWithRetry(pubArgs, job.label, {
       kind: 'publish',
       // 宿主超时 = 子进程总预算 + 收尾余量；总预算交给子进程逐条分配，
       // 这样"待发 2 条"时不会第一条吃掉 30 分钟、第二条被宿主掐死半路。
@@ -412,13 +555,45 @@ async function runJob(job) {
     lo = Math.max(1, Math.min(60, lo));
     hi = Math.max(lo, Math.min(60, hi));
 
-    const accounts = safeAccountList(job.warmupAccounts || job.account);
+    const rawAccounts = safeAccountList(job.warmupAccounts || job.account);
+    // 已经删掉的账号不要再开环境（2026-11-15 真机：定时里还留着被删的 INS03/04/06，
+    // 下一轮会去开三个不存在环境、各失败一次白耗几分钟）
+    const { kept: accounts, dropped } = dropMissingAccounts(rawAccounts, cfg);
+    if (dropped.length) log(`⚠️ 这些账号已从配置删除，本轮跳过：${dropped.join(', ')} —— 建议到定时页把它们取消勾选`);
     if (!accounts.length) {
       log(`⏭️ 跳过「${job.label || job.time}」：这个养号闹钟还没勾选账号。`);
       log('   到「定时」页点「选择要养的账号」勾上要养的号（可多选，会按顺序一个一个养）。');
       return { result: 'skipped', reason: '养号闹钟没勾选账号（不知道该养谁）' };
     }
     const envs = resolveEnvs(accounts.join(','), cfg);
+
+    /**
+     * 平台隔离（2026-11-13 用户口径「每个不同的平台是要分开的，不要混在一起」）：
+     *   一个养号闹钟只能养**同一个平台**的号。
+     *   TikTok 和 Ins 的养号脚本、页面结构、动作判据完全不一样，
+     *   混在一个闹钟里会把 Ins 的号丢给 tk-warmup 跑（那套是刷 TikTok 推荐页的）。
+     */
+    const plats = new Set(envs.map((e) => platformOfEnv(e, cfg)));
+    if (plats.size > 1) {
+      log(`⏭️ 跳过「${job.label || job.time}」：这个闹号的账号跨了多个平台（${[...plats].join('、')}）。`);
+      log('   不同平台的养号脚本不能混在一个闹钟里 —— 请在「定时」页按平台分开建闹钟。');
+      return { result: 'skipped', reason: `养号闹钟混了多个平台：${[...plats].join('、')}` };
+    }
+    const platform = [...plats][0] || 'tiktok';
+    /**
+     * 养号脚本按平台分派（2026-11-15 加 YouTube 时改正）。
+     * 以前是 `platform === 'instagram' ? ins-warmup : tk-warmup` —— 任何第三个平台
+     * （youtube / facebook / x）都会落到 **TikTok 养号**上，等于拿 YT01 去刷 TikTok 推荐页，
+     * 跑完还不知道自己跑错了。映射表在 `src/warmup-scripts.js`（有单测）；
+     * 表里没有的平台 = 养号未接，明确跳过，不猜。
+     */
+    const warmScript = warmScriptFor(platform);
+    if (!warmScript) {
+      log(`⏭️ 跳过「${job.label || job.time}」：${platform} 的养号脚本还没接（已接：${Object.keys(WARM_SCRIPTS).join(' / ')}）`);
+      return { result: 'skipped', reason: `${platform} 养号未接` };
+    }
+    if (platform !== 'tiktok') log(`🎯 这个闹钟是 ${platform} 的养号（脚本 ${warmScript}）`);
+
     const pre = await precheckLogin(envs);
     if (envs.length && pre.out.length === envs.length) {
       log(`⏭️ 跳过「${job.label || job.time}」：${envs.length} 个环境全都没登录，养号没有意义。`);
@@ -437,20 +612,35 @@ async function runJob(job) {
 
     log(`👥 养号排队 ${accounts.length} 个号：${accounts.join(' → ')}`);
     log(`🎲 每号随机 ${lo}~${hi} 分钟（各自独立抽），最长预算约 ${budgetMin} 分钟`);
+    // FoxProfile 是外部服务：夜里挂掉时整轮会逐个环境失败（近 469 次养号里 20 次是这个原因）
+    // 标签别再写成「养号 养号」：任务名本身常就叫"养号"，那就只带时间
+    await preflightFoxProfile(job.label && job.label !== '养号' ? `养号·${job.label}` : `养号 ${job.time || ''}`.trim());
     const args = [
-      'scripts/tk-warmup.mjs',
-      '--accounts', accounts.join(','),
+      warmScript,
+      '--accounts', envs.length ? envs.join(',') : accounts.join(','),
       '--minutes-min', String(lo),
       '--minutes-max', String(hi),
     ];
-    return outcomeOf(await runWithRetry(args, job.label, { kind: 'warmup', retryOnFail: false, timeoutMs }));
+    // XNOWPOST_FROM_SCHEDULER=1：养号脚本的互斥闸门要知道「这轮是定时任务自己起的」
+    // （2026-11-16 19:54：命令行起的 TK01 把正在养号的 INS08 浏览器关了）
+    return outcomeOf(await runWithRetry(args, job.label, {
+      kind: 'warmup', retryOnFail: false, timeoutMs,
+      env: { XNOWPOST_FROM_SCHEDULER: '1' },
+    }));
   } else if (job.mode === 'batch') {
     // ── 批量：生成 + 发布，一个闹钟一串账号 ─────────────────────────────
     // 用户口径（2026-10-29）：「我设置闹钟开始，然后选择几个账号，你就按顺序生成、发布完就完事了」。
     // 以前要排 11 个「每 5 分钟一个」的闹钟，还得猜"一轮给多少分钟"——
     // 现在就是一个闹钟、一串账号，按顺序一个一个做，做完就结束。
     // 时间按账号数算（不再是固定 45 分钟那一套），中途某个号失败只跳过它，不影响后面的号。
-    const picks = safeAccountList(job.accounts || job.accountsList || job.warmupAccounts || job.account);
+    const rawPicks = safeAccountList(job.accounts || job.accountsList || job.warmupAccounts || job.account);
+    // 已经删掉的账号不要再开环境（和养号分支 554 行同一个理由，2026-11-29 补上）：
+    // 定时里留着被删的号 → 每个号都会去开一个不存在的环境、失败一次、白等几分钟，
+    // 最后汇总成「N 个号成功 0，失败 N」，看着像批量功能坏了，其实就是账号列表没清理。
+    const { kept: picks, dropped: droppedBatch } = dropMissingAccounts(rawPicks, cfg);
+    if (droppedBatch.length) {
+      log(`⚠️ 这些账号已从配置删除，本轮跳过：${droppedBatch.join(', ')} —— 建议到定时页把它们取消勾选`);
+    }
     if (!picks.length) {
       log(`⏭️ 跳过「${job.label || job.time}」：这个批量闹钟还没勾选账号。`);
       log('   到「定时」页点「选择要处理的账号」勾上要跑的号（可多选，会按顺序一个一个跑）。');
@@ -483,6 +673,7 @@ async function runJob(job) {
     const done = [];      // 成功
     const failedList = []; // 失败
     const skippedList = []; // 跳过
+    const unconfirmedList = []; // 点过 Post 但没确认公开（不算失败，但也不是成功）
     let published = 0;
     let unconfirmed = 0;
 
@@ -495,6 +686,8 @@ async function runJob(job) {
       if (outNow.length && outNow.length === envsOfThis.length) {
         log(`⏭️ ${tag} 未登录，跳过（不生成、不发布，省 API 费用）`);
         skippedList.push(account);
+        // 跳过的号也要留结论：否则首页只会把它画成"没有结论"，看起来像记录丢了
+        if (runAccounts) runAccounts.set(envsOfThis[0] || account, 'warn', `⏭️ ${tag} 未登录，跳过（没生成、没发布）`);
         continue;
       }
       const args = ['src/index.js', '--video-only', '--account', account];
@@ -510,7 +703,28 @@ async function runJob(job) {
       runCounters = null;
       if (r && r.ok) done.push(account);
       else if (r && r.insufficient) skippedList.push(account);
+      // 「未确认」不是失败（2026-11-29 修）：点过 Post 但没证明公开，重发会造成重复作品，
+      // 所以既不重试也不记 error —— 上面 696 行的行内结论早就按 warn 记了，
+      // 但这里的汇总列表还把它塞进 failedList，于是同一轮里「⚠️ 未确认」和「失败 1」同时出现，
+      // 用户看到的就是"下面说未确认、上面说失败"。
+      else if (r && r.unconfirmed) unconfirmedList.push(account);
       else failedList.push(account);
+      // 逐号结论：`🚀/✅ 批量 · 账号 NN 完成` 是**这里** log 出来的汇总行，不进 forward()，
+      // 所以必须显式登记，不然首页那轮永远是"没记逐号结论"（2026-11-04 07:00 实测）。
+      if (runAccounts) {
+        const envName = envsOfThis[0] || account;
+        // 「未确认」不是失败：点过 Post 但没证明公开，重发会造成重复作品，所以既不重试也不记 error。
+        const unconfirmed = !!(r && r.unconfirmed);
+        const lv = (r && r.ok) ? 'ok' : (unconfirmed || (r && r.insufficient)) ? 'warn' : 'error';
+        // 原因必须取 reason：runWithRetry 的返回值里**没有 message 字段**（只有 result/reason/timeout），
+        // 2026-11-21 前这里写的是 (r && r.message)，于是所有失败号在轮次记录里都只有「失败」两个字，
+        // 12:10 那轮 4 个失败（TK03/05/08/09）的真实原因全丢了，复盘时无从下手。
+        const why = (r && r.ok) ? ''
+          : `——${(r && (r.reason || r.message)) || '没拿到原因（退出码非 0，详见当轮日志）'}`;
+        const word = lv === 'ok' ? '完成' : unconfirmed ? '未确认' : '失败';
+        const head = lv === 'ok' ? '✅' : lv === 'warn' ? '⚠️' : '❌';
+        runAccounts.set(envName, lv, `${head} ${tag} ${word}${why}`);
+      }
     }
 
     const summary = summarizeBatch({
@@ -518,6 +732,7 @@ async function runJob(job) {
       done,
       failed: failedList,
       skipped: skippedList,
+      unconfirmedList,
       published,
       unconfirmed,
       wantPublish,
@@ -528,7 +743,7 @@ async function runJob(job) {
     } else {
       log(`✅ 批量任务跑完：${summary}`);
     }
-    const result = batchResult({ total: queue.length, done, failed: failedList });
+    const result = batchResult({ total: queue.length, done, failed: failedList, unconfirmed: unconfirmedList });
     return { result, reason: summary };
   } else {
     // 🔴 如果闹钟指定了账号，会加自动发布参数（作为独立 argv 元素传递，不拼字符串）
@@ -599,9 +814,38 @@ const LOCK_FILE = runLock.lockFile(dataPath(''));
 const LOCK_WAIT_MS = 20 * 60 * 1000;
 
 async function runJobTracked(job) {
+  // 同一天同一 job 只跑一轮（2026-11-18：批量轮跑完 10 秒后被第二次触发，差点整轮重发）
+  const guard = checkRun({ job, day: todayStr(), fired: FIRED_TODAY, allowRerun: ALLOW_RERUN });
+  if (guard.skip) {
+    log(`⏭️ ${guard.reason}`);
+    return { result: 'skipped', reason: '今天已经跑过（防重复发布，已跳过重复触发）' };
+  }
+  // 入队即登记：排队期间再来一次触发也只算一轮；进程被杀则下次启动会从 runs 记录还原
+  FIRED_TODAY.add(guard.key);
   // 串行队列：cron 到点就入队；前面还没跑完就排队等着（老实现是 spawnSync 占死事件循环，
   // 跨过下一轮的分钟 = 那一轮当天静默消失。宁可晚几分钟，也不能悄悄少发一条）。
   return RUN_QUEUE.push(() => executeJob(job), job);
+}
+
+/**
+ * 任务前的 FoxProfile 预检（2026-11-15 审计 P1-5）。
+ *
+ * 近 469 次养号里 20 次失败是「FoxProfile 未运行 / Browser is still starting」——
+ * FoxProfile 是外部服务，夜里挂掉/被关掉时整轮任务会逐个环境失败。
+ * `ensureFoxProfile()` 会先探活、没起就自动拉起来并等最多 60 秒；拿不到只告警不拦
+ * （宁可放过，让任务自己再试一次）。
+ */
+async function preflightFoxProfile(what) {
+  try {
+    const { ensureFoxProfile } = await import('./collector/foxprofile.js');
+    const ok = await ensureFoxProfile(process.env.FOXPROFILE_API || undefined, { waitSeconds: 60 });
+    if (!ok) log(`⚠️ FoxProfile 预检未通过（${what}）—— 这一轮可能因环境起不来而失败`);
+    else log(`🧩 FoxProfile 就绪（${what}）`);
+    return ok;
+  } catch (e) {
+    log(`⚠️ FoxProfile 预检异常（${what}）：${e.message || e}`);
+    return false;
+  }
 }
 
 /** 真正跑一轮（已进入串行队列，同一时刻只有一个） */
@@ -622,6 +866,7 @@ async function executeJob(job) {
   const startedAtMs = Date.now();
   captureLines = [];
   runCounters = null;   // 计数只在批量分支里用，别把上一轮的数字带进来
+  runAccounts = createAccountCollector();   // 逐号结论流式收集（见 forward()）
   let outcome = { result: 'failed', reason: '' };
   try {
     outcome = (await runJob(job)) || { result: 'ok', reason: '' };
@@ -631,6 +876,9 @@ async function executeJob(job) {
   } finally {
     const lines = captureLines || [];
     captureLines = null;
+    // 逐号结论优先用流式收集的那份；流式一条都没收到（老路径/异常退出）再退回扫缓冲行
+    const streamedAccounts = runAccounts ? runAccounts.list() : [];
+    runAccounts = null;
     try {
       // 会话目录从引擎自己的 `📅 …/am_0830` 行里取：比"猜最新目录"准，
       // 也不会把上一轮（或手动发布）的会话算成本轮产物。
@@ -645,8 +893,10 @@ async function executeJob(job) {
         session: sess ? sess.session : '',
         logFile: getLogPath(),
         // 逐号结论（谁成了、谁没成）：首页「已完成任务」表读的就是这个字段。
-        // 解析在本轮输出上做，不依赖事后去 grep 日志文件。
-        accounts: parseAccountResults(lines),
+        // ⚠️ 不能用 lines 现算：批量轮一个号几百行，captureLines 早把前面的完成行淘汰了。
+        accounts: streamedAccounts.length ? streamedAccounts : parseAccountResults(lines),
+        // 计划覆盖哪些号：界面拿它和 accounts 对比，缺的号灰着列出来（别让它"什么都没说"）。
+        planned: plannedEnvs(job),
       });
       writeRunRecord(dataPath(RUNS_REL), record);
     } catch (e) {
@@ -661,7 +911,82 @@ async function executeJob(job) {
   return outcome;
 }
 
+/**
+ * 「一个闹钟都没启用」不能只写一行日志就静默返回（2026-11-19 事故）。
+ *
+ * 那天 08:03 热重载读到全部 disabled 之后，调度器**一整天没有注册任何任务**：
+ * 18:00 的批量发布、19:00 的养号一声不响地全没跑，日志里只有一行
+ * `⚠️ 没有启用的定时任务`，被后面几百行输出淹掉，直到第二天翻记录才发现整天白丢。
+ *
+ * 现在做三件事：
+ *   ① 落一份 `data/schedule-status.json`（界面/巡检脚本可读，能显示"当前 0 个启用"）；
+ *   ② 每 30 分钟重复告警一次（而不是只在重载那一下说一遍）——按天算，一整天会留 20+ 条，
+ *      翻日志不可能漏；
+ *   ③ 恢复启用后主动清掉告警定时器 + 把状态文件改回 enabled。
+ */
+const SCHEDULE_STATUS_FILE = () => dataPath('data', 'schedule-status.json');
+let disabledWatchTimer = null;
+let disabledSince = '';
+
+function reportAllDisabled(jobs) {
+  const total = Array.isArray(jobs) ? jobs.length : 0;
+  if (!disabledSince) disabledSince = new Date().toISOString();
+  const note = total === 0
+    ? 'schedule.json 是空数组'
+    : `配置里 ${total} 个闹钟全部 enabled=false`;
+
+  log(`⚠️ 没有启用的定时任务 —— ${note}，今天不会有任何定时任务执行`);
+  // 2026-11-19 的教训：这行以前只说一次，之后就彻底没声了
+
+  try {
+    writeJsonAtomicSync(SCHEDULE_STATUS_FILE(), {
+      at: new Date().toISOString(),
+      since: disabledSince,
+      enabled: 0,
+      total,
+      note,
+      hint: '若这不是你手动关的，检查界面「定时」页的开关；scheduler.js 的 DEFAULT_JOBS 模板本身全是 enabled:false，配置读坏也会落到这个状态',
+    }, 2);
+  } catch (e) {
+    log(`⚠️ 写 schedule-status.json 失败: ${e.message || e}`);
+  }
+
+  if (!disabledWatchTimer) {
+    disabledWatchTimer = setInterval(() => {
+      log(`🚨 仍在「没有启用的定时任务」状态（自 ${disabledSince}），今天不会执行任何闹钟 —— 请到「定时」页检查开关`);
+    }, 30 * 60 * 1000);
+    if (disabledWatchTimer.unref) disabledWatchTimer.unref(); // 别因为这个定时器挡住进程退出
+  }
+}
+
+function stopDisabledWatch() {
+  if (disabledWatchTimer) {
+    clearInterval(disabledWatchTimer);
+    disabledWatchTimer = null;
+    log('✅ 定时任务恢复启用（之前处于「没有启用的定时任务」状态）');
+  }
+  if (disabledSince) {
+    disabledSince = '';
+    try {
+      writeJsonAtomicSync(SCHEDULE_STATUS_FILE(), {
+        at: new Date().toISOString(),
+        enabled: 'ok',
+      }, 2);
+    } catch (_) { /* 状态文件写失败不影响调度 */ }
+  }
+}
+
 // 加载配置并注册 cron
+//
+// ⚠️ `lastGoodJobs`：读失败时**不许**落 DEFAULT_JOBS（2026-11-29 修）。
+// 原来 catch 里 `jobs = DEFAULT_JOBS`，而 DEFAULT_JOBS 全是 disabled → `enabled.length === 0`
+// → `reportAllDisabled` + return，**所有闹钟当场全停**。而 schedule.json 有那么一瞬间被写坏
+// （两个进程同时写、磁盘满、断电）是很常见的，用户会看到「今天什么都没跑」，
+// 日志里只有一行"⚠️ 读取失败，使用默认配置"，根本看不出这是把实盘计划清空了。
+// 现在：读失败就**沿用上一次成功读到的计划**；连一次都没读到才什么都不注册
+// （也绝不写盘覆盖用户的 schedule.json —— 只有"文件不存在"才写默认值）。
+let lastGoodJobs = null;
+
 function loadSchedule() {
   // 清理旧任务
   cronTasks.forEach(t => t.stop());
@@ -677,19 +1002,53 @@ function loadSchedule() {
       jobs = DEFAULT_JOBS;
     }
   } catch (e) {
-    log(`⚠️ 读取 schedule.json 失败，使用默认配置: ${e.message}`);
-    jobs = DEFAULT_JOBS;
+    log(`⚠️ 读取 schedule.json 失败: ${e.message}`);
+    if (lastGoodJobs) {
+      log(`   ↳ 沿用上一次成功读取的 ${lastGoodJobs.length} 条任务（不清空计划，等文件修好会自动重载）`);
+      jobs = lastGoodJobs;
+    } else {
+      log('   ↳ 启动后一次都没读到过配置，本轮不注册任何闹钟（不覆盖文件，下次变化会重试）');
+      return;
+    }
   }
 
   if (!Array.isArray(jobs)) {
-    log('⚠️ schedule.json 格式不是数组，使用默认配置');
-    jobs = DEFAULT_JOBS;
+    if (lastGoodJobs) {
+      log('⚠️ schedule.json 格式不是数组 —— 沿用小一次成功读取的计划，不覆盖文件');
+      jobs = lastGoodJobs;
+    } else {
+      log('⚠️ schedule.json 格式不是数组，且没有可沿用的计划 —— 本轮不注册闹钟');
+      return;
+    }
   }
+  lastGoodJobs = jobs;
 
   const enabled = jobs.filter(j => j && j.enabled);
   if (enabled.length === 0) {
-    log('⚠️ 没有启用的定时任务');
+    reportAllDisabled(jobs);
     return;
+  }
+  stopDisabledWatch();
+
+  // 改了时间的闹钟 → 解除它「今天已经跑过」的登记。
+  // 2026-11-21 真实踩到：用户把 #23 从 12:10 挪到 18:00（id 没变），12:10 跑完已登记
+  // `2026-11-21-23`，于是 18:00 触发时被「同一天只跑一次」守卫**静默跳过**，
+  // 用户以为任务坏了，实际是白等一晚。
+  // 守卫要防的是「同一时刻被重复触发」（2026-11-18 17:37/18:21 连发两轮的事故），
+  // 不是防「用户重新安排到另一个时间点」—— 后者本来就该按新时间跑。
+  // 只在热重载时有"上次时间"可比；进程刚启动时 LAST_JOB_TIME 为空，不做判断。
+  for (const job of enabled) {
+    const id = job && job.id != null ? String(job.id) : '';
+    if (!id) continue;
+    const now = String(job.time || '');
+    const prev = LAST_JOB_TIME.get(id);
+    if (prev != null && prev !== now) {
+      const key = `${todayStr()}-${id}`;
+      if (FIRED_TODAY.delete(key)) {
+        log(`🔓 #${id} 时间从 ${prev} 改成 ${now}，已解除今天「跑过了」的登记（按新时间照常触发）`);
+      }
+    }
+    LAST_JOB_TIME.set(id, now);
   }
 
   for (const job of enabled) {
@@ -702,6 +1061,12 @@ function loadSchedule() {
     let task;
     try {
       task = cron.schedule(cronExpr, () => {
+        // 触发溯源（2026-11-18 补）：谁被触发、几点、第几次。那次「一轮刚跑完又起一轮」时
+        // 日志里只有 `⏳ 已排队`，看不出第二次触发的来源；现在每次触发单独一行，
+        // 同一 job 一天出现两条以上触发行 = 重复触发，runJobTracked 的守卫会跳过其中多余的。
+        const n = (FIRE_COUNTS.get(job.id) || 0) + 1;
+        FIRE_COUNTS.set(job.id, n);
+        log(`⏱️ 闹钟触发 #${job.id} ${job.time} ${job.label}（第 ${n} 次，expr="${cronExpr}"）`);
         // runJobTracked 内部已经 catch 了异常并落记录；这里再兜一层，
         // 因为 cron 回调里的未处理 rejection 会直接杀掉整个调度器进程。
         runJobTracked(job).catch(e => log(`⚠️ 任务异常（${job.label}）: ${e.message || e}`));
@@ -711,20 +1076,27 @@ function loadSchedule() {
       continue;
     }
     cronTasks.push(task);
-    log(`  ⏰ ${job.time} → ${job.label} ${job.mode !== 'collect' ? `(${job.mode})` : ''}`);
+    log(`  ⏰ #${job.id} ${job.time} → ${job.label} ${job.mode !== 'collect' ? `(${job.mode})` : ''}  expr="${cronExpr}"`);
   }
 }
 
 // ===== 热重载：监听 schedule.json 变化 =====
-let lastReload = 0;
+//
+// ⚠️ 原来是「防抖 5 秒 + watchFile 轮询 3 秒」，两个数字写反了：watchFile 只在 mtime 变了
+// 才回调一次，5 秒内的第二次改动**根本不会再触发回调** → 那次保存永远不被加载，
+// 用户看到的是「改了闹钟、调度器日志没动静，等到点上没跑」。
+// 现在改成 trailing debounce：每次变化重置计时器，静默 1.5 秒后统一加载一次
+// —— 连续保存多次也只加载最终那一版，而且**不会丢**。
+let reloadTimer = null;
 function watchSchedule() {
   try {
-    fs.watchFile(SCHEDULE_FILE, { interval: 3000 }, () => {
-      const now = Date.now();
-      if (now - lastReload < 5000) return; // 防抖
-      lastReload = now;
-      log('🔄 检测到配置变化，重新加载定时任务...');
-      loadSchedule();
+    fs.watchFile(SCHEDULE_FILE, { interval: 2000 }, () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        log('🔄 检测到配置变化，重新加载定时任务...');
+        loadSchedule();
+      }, 1500);
     });
   } catch (e) {
     log(`⚠️ 文件监听启动失败: ${e.message}`);
@@ -739,8 +1111,52 @@ console.log(`  -> cwd:    ${CODE_ROOT}`);
 console.log(`  -> timeout: collect ${TIMEOUTS.collect / 1000}s / engine ${TIMEOUTS.engine / 1000}s / publish ${(TIMEOUTS.publish + PUBLISH_SLACK_MS) / 1000}s（其中发布总预算 ${TIMEOUTS.publish / 1000}s，逐条分配）`);
 console.log(`  -> retry: ${MAX_RETRIES} times, hot-reload enabled\n`);
 
+seedFiredToday();   // 先把「今天已经跑过哪些闹钟」从 data/runs 还原，重启也不会重跑第 2 次
 loadSchedule();
 watchSchedule();
 
+/**
+ * 补跑今天错过的任务（2026-11-15 审计 P0-1，默认关）。
+ *
+ * 为什么放在启动阶段：应用没开 = 调度器不在 = 那一轮静默消失。用户开了「补跑」后，
+ * 应用一启动就把**今天已经过点、但没有记录**的任务补跑一遍（串行队列，不会并发）。
+ * 口径在 `src/catch-up.js`（10 条单测）：过点 ≥5 分钟、不超过 12 小时、当天跑过的不补。
+ */
+async function runCatchUp() {
+  if (process.env.XNOWPOST_CATCH_UP !== '1') return;
+  try {
+    let jobs = [];
+    try { jobs = fs.existsSync(SCHEDULE_FILE) ? fs.readJsonSync(SCHEDULE_FILE) : []; } catch { jobs = []; }
+    const dir = dataPath(RUNS_REL);
+    const today = new Date().toLocaleDateString('sv-SE');
+    const runsToday = [];
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.startsWith(today) || !f.endsWith('.json')) continue;
+        try { runsToday.push(fs.readJsonSync(path.join(dir, f))); } catch { /* 坏文件跳过 */ }
+      }
+    } catch { /* 没记录目录 = 没跑过 */ }
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const picked = pickCatchUpJobs({ jobs, runsToday, nowMin });
+    if (!picked.length) { log('⏱️ 补跑：今天没有需要补的任务'); return; }
+    log(`⏱️ 补跑：今天错过 ${picked.length} 条 —— ${picked.map(describeCatchUp).join('、')}`);
+    for (const item of picked) {
+      log(`⏱️ 补跑开始：${describeCatchUp(item)}`);
+      try {
+        // 走串行队列，行为和准点触发完全一致（记录 / 回报 / 锁都一样）
+        // eslint-disable-next-line no-await-in-loop
+        const r = await runJobTracked(item.job);
+        log(`⏱️ 补跑结束：${describeCatchUp(item)} → ${r && r.result ? r.result : 'ok'}`);
+      } catch (e) {
+        log(`⚠️ 补跑异常（${describeCatchUp(item)}）：${e.message || e}`);
+      }
+    }
+  } catch (e) {
+    log(`⚠️ 补跑流程异常：${e.message || e}`);
+  }
+}
+
 process.stdin.resume();
+runCatchUp().catch((e) => log(`⚠️ 补跑启动异常：${e.message || e}`));
 console.log('[Scheduler] ready (' + cronTasks.length + ' tasks)\n');

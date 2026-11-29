@@ -55,10 +55,22 @@
           <!--
             发布状态放在卡片右侧（2026-10-19 加）：这一列原来是空的，
             想确认"这条发出去没"要回首页看「今日产出」—— 现在首页只管待发布，状态归这里。
+            平台隔离（2026-11-13）：同一条内容可能被两个平台各发一次，
+            所以按平台逐个显示（TikTok ✅ / Ins 待发），而不是给一个含糊的总状态。
           -->
           <div class="item-state">
-            <span v-if="item.published && item.confirmOk" class="st ok">✅ 已发{{ item.publishEnv ? ' ' + item.publishEnv : '' }}</span>
-            <span v-else-if="item.published" class="st warn" title="点过 Post 但没确认公开，按未确认处理，不会重发">⚠️ 未确认</span>
+            <template v-if="item.platforms && item.platforms.length">
+              <span
+                v-for="p in item.platforms"
+                :key="p"
+                class="st"
+                :class="item.pubs[p].confirmed ? 'ok' : 'warn'"
+                :title="item.pubs[p].confirmed
+                  ? `${platLabel(p)} 已发布（${item.pubs[p].env || '未知环境'}${item.pubs[p].at ? ' · ' + fmtAt(item.pubs[p].at) : ''}）`
+                  : `${platLabel(p)} 点过发布按钮但没确认公开，按未确认处理，不会重发`"
+              >{{ item.pubs[p].confirmed ? '✅' : '⚠️' }} {{ platLabel(p) }}</span>
+              <span v-if="item.platforms.length < 2" class="st mute">· {{ missingPlatLabel(item.platforms) }}待发</span>
+            </template>
             <span v-else-if="item.failed" class="st bad" title="这一轮标记了 FAILED">❌ 失败</span>
             <span v-else class="st mute">待发</span>
           </div>
@@ -110,11 +122,33 @@
 
 <script setup>
 import { ref, onMounted, nextTick } from 'vue';
+import { allPlatforms } from '../platforms.js';
 
 const history = ref([]);
 const loading = ref(true);
 const selectedDir = ref(null);
 const detail = ref(null);
+
+/* 平台标签 / 格式化（2026-11-13：历史页要能分开看"这条发到哪个平台了"） */
+const PLAT_LABELS = { tiktok: 'TikTok', instagram: 'Ins', xiaohongshu: '小红书', youtube: 'YouTube', facebook: 'FB', x: 'X' };
+function platLabel(p) { return PLAT_LABELS[String(p || '').toLowerCase()] || p; }
+/**
+ * "这条内容还没发到哪个平台" —— 只有**接了发布器**的平台才算数。
+ * 2026-11-15：以前写死 `['tiktok','instagram']`，加 YouTube 后一条只发了 TikTok 的内容
+ * 会被提示"还可以发到 Ins"，而真正缺的 YouTube 一个字都不提。
+ */
+const PUBLISHABLE = allPlatforms().filter((p) => p.caps && p.caps.publish).map((p) => p.key);
+function missingPlatLabel(already) {
+  const miss = PUBLISHABLE.filter((p) => !already.includes(p));
+  return miss.length ? platLabel(miss[0]) : '';
+}
+function fmtAt(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  } catch { return ''; }
+}
 
 async function load() {
   loading.value = true;

@@ -50,7 +50,12 @@ export function summarizeBatch(r = {}) {
   if (failed.length) parts.push(`失败 ${failed.length}（${failed.join('、')}）`);
   if (skipped.length) parts.push(`跳过 ${skipped.length}（${skipped.join('、')}）`);
   if (r.wantPublish) parts.push(`发布 ${Number(r.published) || 0} 条`);
-  if (Number(r.unconfirmed) > 0) {
+  // 未确认要分两种口径说：有账号名单时说"哪几个号"，只有条数时只说条数。
+  // 2026-11-29 之前这些号同时进了 failed，同一轮会打出「失败 1，未确认 1 条」，自相矛盾。
+  const unconfirmedList = Array.isArray(r.unconfirmedList) ? r.unconfirmedList : [];
+  if (unconfirmedList.length) {
+    parts.push(`未确认 ${unconfirmedList.length} 个（${unconfirmedList.join('、')}——点过 Post 但没证明公开，请人工核对）`);
+  } else if (Number(r.unconfirmed) > 0) {
     parts.push(`未确认 ${Number(r.unconfirmed)} 条（点过 Post 但没证明公开，请人工核对）`);
   }
   return parts.join('，');
@@ -60,8 +65,12 @@ export function summarizeBatch(r = {}) {
  * 整轮的结果码（轮次记录/助手回报按它说话）。
  * 有失败就是 failed；一个都没成就是 skipped；否则 ok。
  */
-export function batchResult({ total = 0, done = [], failed = [] } = {}) {
+export function batchResult({ total = 0, done = [], failed = [], unconfirmed = [] } = {}) {
   if (Array.isArray(failed) && failed.length) return 'failed';
+  // 只有"点过 Post 没确认"的号 → 既不是 failed（会让人以为内容没发出去），
+  // 也不是 skipped（会被当成没干活）。给一个自己的结果码，连续失败判据里它只断链、不算失败。
+  if (Array.isArray(unconfirmed) && unconfirmed.length
+      && (!Array.isArray(done) || !done.length)) return 'unconfirmed';
   if (!Array.isArray(done) || !done.length) return 'skipped';
   if (Number(total) > 0 && done.length + (failed || []).length === 0) return 'skipped';
   return 'ok';

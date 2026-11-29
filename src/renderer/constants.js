@@ -31,10 +31,12 @@ export const METRIC_LABELS = {
   following: '关注',
   new_followers: '新增粉丝',
   total_likes: '总获赞',
+  // Instagram / Facebook 主页头部给的是「帖子数」，不是"播放"，单独一个键别混进 views
+  posts: '帖子',
 }
 
 export const METRICS_ORDER = [
-  'followers', 'new_followers', 'following', 'total_likes', 'views',
+  'followers', 'new_followers', 'following', 'total_likes', 'posts', 'views',
   'profile_views', 'likes', 'comments', 'shares',
   'saves', 'reach', 'engagement',
 ]
@@ -43,13 +45,27 @@ export const METRICS_ORDER = [
 // 只留三种：批量生成+发布（一个闹钟一串账号）/ 仅视频 / 养号。
 // 'auto'/'post' 仍然保留在 MODE_LABEL_MAP 里：老的 schedule.json 和轮次记录里还有它们，
 // 读取时要能翻译成人话（只是界面上不再给入口）。
+//
+// 2026-11-15 加 `publish`：YouTube / Instagram 的「把积压内容发到这个平台」是独立任务
+// （不生成、只发布）。界面以前没有这个模式 → 加了 publish 闹钟也**看不见**，
+// 一点「保存全部」就被静默删掉（当天真丢了 4 条，含两条按平台的采集）。
 export const MODE_OPTIONS = [
   { value: 'batch', label: '批量生成+发布' },
   { value: 'video', label: '仅视频' },
+  { value: 'publish', label: '只发布' },
   { value: 'warmup', label: '养号' },
 ]
 
-export const MODE_LABEL_MAP = { auto: '视频+图文', video: '仅视频', post: '仅图文', batch: '批量生成+发布', warmup: '养号' }
+export const MODE_LABEL_MAP = {
+  auto: '视频+图文', video: '仅视频', post: '仅图文', batch: '批量生成+发布', warmup: '养号', publish: '只发布',
+}
+
+/**
+ * 整理旧标签时只许覆盖这些"历史默认名"。
+ * 别无条件覆盖：`load()` 原来对每个 job 都写 `label = 模式名`，
+ * 于是「发布（YouTube）」这种带平台的标签每次打开页面都被改成「只发布」，平台信息就丢了。
+ */
+export const LEGACY_MODE_LABELS = ['早间内容', '视频+图文', '仅图文', '批量生成+发布', '仅视频', '养号', '只发布']
 
 /** 格式化数字（万/K） */
 export function formatNum(n) {

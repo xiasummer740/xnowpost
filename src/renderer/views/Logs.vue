@@ -12,11 +12,8 @@
 
     <div class="stat-bar">
       <span v-if="isHistory" class="history-badge">📂 历史日志：{{ historyDate }}</span>
-      <span v-else class="history-badge live">🟢 实时：今天（读日志文件，重启也不会丢）</span>
-      <span class="stat-text">
-        共 {{ baseLogs.length }} 行
-        <template v-if="activeFilter !== 'all' || activeSource !== 'all'"> ｜筛选后 {{ filteredLogs.length }} 行</template>
-      </span>
+      <span v-else class="history-badge live">🟢 实时 · 今天（每 5 秒自动刷新）</span>
+      <span class="stat-text">{{ humanSummary }}</span>
       <span v-if="hiddenByClear > 0" class="cleared-chip" @click="clearedUntil = ''">
         🧹 已清屏 {{ hiddenByClear }} 行 · 点这里恢复
       </span>
@@ -28,12 +25,13 @@
         :class="{ active: viewMode === 'runs' }"
         @click="setViewMode('runs')"
         title="每一轮任务压成一行，点开才看细节"
-      >🧩 按任务分组</span>
+      >🧩 每轮一行</span>
       <span
         class="filter-chip mode"
         :class="{ active: viewMode === 'flat' }"
         @click="setViewMode('flat')"
-      >📜 全部行</span>
+        title="一行一行看原始日志，排障时才用"
+      >📜 原始日志</span>
       <span class="filter-sep">｜</span>
       <span
         v-for="t in filterTypes"
@@ -42,17 +40,19 @@
         :class="{ active: activeFilter === t.key }"
         @click="activeFilter = t.key"
       >{{ t.label }}</span>
-      <span class="filter-sep">｜</span>
-      <span
-        v-for="s in sourceTypes"
-        :key="s.key"
-        class="filter-chip source"
-        :class="{ active: activeSource === s.key }"
-        @click="activeSource = s.key"
-      >{{ s.label }}</span>
-      <span v-if="viewMode === 'flat' && hiddenCount > 0" class="more-btn" @click="visibleCount += 2000">
-        ⬆️ 还有 {{ hiddenCount }} 行更早的，点这里再显示 2000 行
-      </span>
+      <template v-if="viewMode === 'flat'">
+        <span class="filter-sep">｜</span>
+        <span
+          v-for="s in sourceTypes"
+          :key="s.key"
+          class="filter-chip source"
+          :class="{ active: activeSource === s.key }"
+          @click="activeSource = s.key"
+        >{{ s.label }}</span>
+        <span v-if="hiddenCount > 0" class="more-btn" @click="visibleCount += 2000">
+          ⬆️ 还有 {{ hiddenCount }} 行更早的，点这里再显示 2000 行
+        </span>
+      </template>
     </div>
 
     <!-- ===== 按任务分组：一轮一行，点开看细节 ===== -->
@@ -60,19 +60,21 @@
       <div v-for="run in visibleRuns" :key="run.id" class="run">
         <div class="run-hd" :class="run.result" @click="toggleRun(run.id)">
           <span class="run-caret">{{ expanded[run.id] ? '▾' : '▸' }}</span>
-          <span class="run-time">{{ run.startTime }}</span>
-          <span class="run-title">{{ run.title }}</span>
+          <span class="run-time">{{ shortTime(run.startTime) }}</span>
+          <span class="run-title">{{ friendlyTitle(run.title) }}</span>
           <span class="run-result" :class="run.result">{{ resultText(run) }}</span>
-          <span v-if="run.durationText" class="run-meta">⏱ {{ run.durationText }}</span>
-          <span v-if="run.accounts.length" class="run-meta">👤 {{ run.accounts.join(',') }}</span>
-          <span v-if="run.envs.length" class="run-meta">🖥 {{ run.envs.join(',') }}</span>
-          <span v-if="run.published" class="run-meta ok">📤 已发 {{ run.published }}</span>
-          <span v-if="run.cost" class="run-meta">💰 ¥{{ run.cost }}</span>
-          <span v-if="run.errors.length" class="run-meta bad">❌ {{ run.errors.length }}</span>
-          <span v-if="run.warnings.length" class="run-meta warn">⚠️ {{ run.warnings.length }}</span>
-          <span class="run-count">{{ run.matched || run.count }} 行</span>
+          <template v-if="!run.pre">
+            <span v-if="run.durationMs > 0" class="run-meta">用了 {{ humanDuration(run.durationMs) }}</span>
+            <span v-if="showAccounts(run)" class="run-meta">👤 账号 {{ run.accounts.join(',') }}</span>
+            <span v-if="run.envs.length" class="run-meta">🖥 {{ run.envs.join(',') }}</span>
+            <span v-if="run.published" class="run-meta ok">📤 发了 {{ run.published }} 条</span>
+            <span v-if="run.cost" class="run-meta">💰 {{ costText(run.cost) }}</span>
+            <span v-if="run.errors.length" class="run-meta bad">❌ {{ run.errors.length }} 条错误</span>
+            <span v-if="run.warnings.length" class="run-meta warn">⚠️ {{ run.warnings.length }} 条提醒</span>
+          </template>
+          <span class="run-count">{{ expanded[run.id] ? run.count + ' 行原始日志' : '' }}</span>
         </div>
-        <div v-if="run.failReason" class="run-fail">{{ run.failReason }}</div>
+        <div v-if="run.failReason" class="run-fail">出错原因：{{ run.failReason }}</div>
         <div v-if="expanded[run.id]" class="run-body">
           <div v-for="(log, i) in run.lines" :key="i" class="log-line" :class="log.type">
             <span class="log-time">{{ log.time ? log.time.slice(11) : '' }}</span>
@@ -83,20 +85,20 @@
         </div>
       </div>
       <div v-if="visibleRuns.length === 0" class="empty">
-        {{ logs.length === 0 ? '暂无日志' : '没有匹配的日志' }}
+        {{ logs.length === 0 ? '这一天还没有日志（应用没运行过，或者日志已过期清理）' : '没有符合筛选条件的任务 —— 点上面「全部」看回来' }}
       </div>
     </div>
 
     <!-- ===== 全部行（原始视图） ===== -->
     <div v-else class="log-container" ref="listEl" @scroll.passive="onListScroll">
       <div v-for="(log, i) in filteredLogs" :key="i" class="log-line" :class="log.type">
-        <span class="log-time">{{ log.time }}</span>
+        <span class="log-time">{{ log.time ? log.time.slice(11) : '' }}</span>
         <span class="log-src" :class="log.source">{{ log.source === 'scheduler' ? '调度' : '应用' }}</span>
         <span class="log-level">{{ levelIcon(log.type) }}</span>
         <span class="log-msg">{{ log.message }}</span>
       </div>
       <div v-if="filteredLogs.length === 0" class="empty">
-        {{ logs.length === 0 ? '暂无日志' : '没有匹配的日志' }}
+        {{ logs.length === 0 ? '这一天还没有日志（应用没运行过，或者日志已过期清理）' : '没有符合筛选条件的日志 —— 点上面「全部」看回来' }}
       </div>
     </div>
   </div>
@@ -105,7 +107,10 @@
 <script setup>
 import { useAppStore } from '../stores/app.js';
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue';
-import { groupLogRuns, filterRuns } from '../lib/log-runs.js';
+import {
+  groupLogRuns, filterRuns,
+  humanDuration, friendlyTitle, costText, summarizeRuns,
+} from '../lib/log-runs.js';
 
 const store = useAppStore();
 const logs = computed(() => store.logs);
@@ -118,9 +123,9 @@ const isHistory = ref(false);
 
 const filterTypes = [
   { key: 'all', label: '全部' },
-  { key: 'success', label: '✅ 成功' },
-  { key: 'error', label: '❌ 错误' },
-  { key: 'warning', label: '⚠️ 警告' },
+  { key: 'error', label: '❌ 只看失败' },
+  { key: 'warning', label: '⚠️ 只看提醒' },
+  { key: 'success', label: '✅ 只看成功' },
   { key: 'info', label: 'ℹ️ 信息' },
 ];
 
@@ -154,8 +159,46 @@ async function setViewMode(mode) {
 }
 
 function resultText(run) {
-  return { success: '✅ 成功', error: '❌ 失败', unknown: '⏸ 未确认', muted: '· 杂项' }[run.result] || '';
+  return { success: '✅ 成功', error: '❌ 失败', unknown: '⏸ 结果没确认', muted: '' }[run.result] || '';
 }
+
+/**
+ * 标题里已经写了账号名（`批量生成 · INS10`）时，别再补一条「👤 账号 INS10」——
+ * 同一行里同一个名字出现两次，读的人会以为在说两个不同的东西。
+ * 只有标题里压根没提账号（`养号` / `数据采集`）时才补。
+ */
+function showAccounts(run) {
+  const accounts = run.accounts || [];
+  if (!accounts.length) return false;
+  const t = friendlyTitle(run.title);
+  return !accounts.every((a) => t.includes(a));
+}
+
+/*
+ * 时间只留「几点几分」（2026-11-29 用户口径「我看不懂」）：
+ * 一行里带着 2026-11-29 07:05:37 这种完整时间戳，读的人第一眼全被日期占满，
+ * 而日期已经由顶部那个日期选择器说清楚了。不是今天的日志才带上「月-日」。
+ */
+function shortTime(t) {
+  const s = String(t || '');
+  const m = s.match(/^\d{4}-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!m) return s;
+  let today = '';
+  try { today = new Date().toLocaleDateString('sv-SE'); } catch (_) {}
+  return s.startsWith(today) ? `${m[3]}:${m[4]}` : `${m[1]}-${m[2]} ${m[3]}:${m[4]}`;
+}
+
+/** 顶部那句「今天到底怎么样」：跑了几轮、几成几败，不看行数 */
+const humanSummary = computed(() => {
+  const s = summarizeRuns(allRuns.value);
+  if (!s.total) return '这一天没有跑过定时任务';
+  const parts = [`跑了 ${s.total} 轮任务`];
+  if (s.success) parts.push(`✅ ${s.success} 轮成功`);
+  if (s.error) parts.push(`❌ ${s.error} 轮失败`);
+  if (s.unknown) parts.push(`⏸ ${s.unknown} 轮没等到结果`);
+  if (s.misc) parts.push(`另有 ${s.misc} 条启动杂项`);
+  return parts.join(' · ');
+});
 
 const filteredLogs = computed(() => {
   let list = baseLogs.value
@@ -328,7 +371,9 @@ h2 { font-size: 24px; }
   background: var(--brand-soft);
   cursor: pointer;
 }
-.cleared-chip:hover { filter: brightness(1.1); }.stat-text { font-size: 12px; color: #64748b; }
+.cleared-chip:hover { filter: brightness(1.1); }
+/* 这一行现在是「今天到底怎么样」的结论，不是行数统计，所以要比辅助文字醒目 */
+.stat-text { font-size: 13px; color: #cbd5e1; }
 
 .filter-bar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
 .filter-sep { color: #334155; margin: 0 2px; }
@@ -346,13 +391,14 @@ h2 { font-size: 24px; }
 .run { border-bottom: 1px solid #1e293b; }
 .run-hd {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 7px 6px; cursor: pointer; font-size: 12.5px; font-family: monospace;
+  /* 标题行用正文字体（等宽体是给原始日志用的，读起来一股技术味） */
+  padding: 9px 8px; cursor: pointer; font-size: 13.5px;
 }
 .run-hd:hover { background: #1e293b55; }
 .run-caret { color: #64748b; width: 12px; flex: none; }
-.run-time { color: #94a3b8; }
+.run-time { color: #94a3b8; font-variant-numeric: tabular-nums; }
 .run-title { color: #e2e8f0; font-weight: 600; }
-.run-result { font-weight: 600; }
+.run-result { font-weight: 700; }
 .run-result.success { color: #22c55e; }
 .run-result.error { color: #ef4444; }
 .run-result.unknown { color: #f59e0b; }
@@ -385,7 +431,7 @@ h2 { font-size: 24px; }
   border: 1px solid transparent;
 }
 .log-line { display: flex; gap: 8px; padding: 3px 0; font-size: 13px; font-family: monospace; border-bottom: 1px solid #1e293b22; }
-.log-time { color: #64748b; min-width: 148px; }
+.log-time { color: #64748b; min-width: 74px; font-variant-numeric: tabular-nums; }
 .log-src {
   min-width: 34px; text-align: center; font-size: 10px; line-height: 16px;
   border-radius: 3px; padding: 0 4px; height: 16px; margin-top: 1px;

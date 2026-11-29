@@ -226,3 +226,19 @@ export function planSessionMinutes(rng, { accounts = 1, minutes = [8, 15], gapSe
   }
   return Math.round(total * 10) / 10;
 }
+/**
+ * 「这次养号最多看多少条」——按分钟数放大（2026-11-16 真机发现的问题）。
+ *
+ * 原实现固定用 `WARMUP_DEFAULTS.videosMax`（40）当硬上限，于是一个 15~30 分钟的号
+ * 在看满 40 条（约 9~10 分钟）就收工 —— 02:00 那轮 11 个号全都只用了 9~10 分钟，
+ * 预算的一半白白浪费（整轮 2.5 小时就结束了）。
+ *
+ * 现在：显式 `--videos N` 优先；否则按分钟数估（TikTok 平均 14 秒/条 ≈ 4 条/分钟），
+ * 下限仍是 videosMax（保持老行为），上限 500（一条 20 秒也不至于无限跑）。
+ */
+export function videosCapFor(minutes, explicit = 0, { perMinute = 4, hardMax = 500, floor = WARMUP_DEFAULTS.videosMax } = {}) {
+  const ex = Number(explicit);
+  if (Number.isFinite(ex) && ex > 0) return Math.round(ex);
+  const m = Math.max(1, Number(minutes) || 0);
+  return Math.min(hardMax, Math.max(Number(floor) || 0, Math.ceil(m * perMinute)));
+}

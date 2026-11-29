@@ -19,6 +19,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+// 平台隔离的发布标记（tiktok → .published，其它 → .published-<platform>.json）
+import { markerFileFor } from './publish-marker.js';
 
 /** 默认每轮最多发几条（积压时一次全推容易被判定为批量营销） */
 export const DEFAULT_MAX_PER_RUN = 3;
@@ -142,19 +144,32 @@ export function walkSessions(outputDir, { dateDirs = null } = {}) {
  */
 export function scanUnpublished(opts = {}) {
   const { outputDir, today, onlyToday = true, maxCount = 0, includeFailedRetry = true } = opts;
+  /**
+   * 平台（2026-11-13 用户口径「每个不同的平台是要分开的，不要混在一起」）。
+   * 传了 platform 就只看**这个平台自己的**发布标记：
+   *   tiktok → `.published`；其它平台 → `.published-<platform>.json`
+   * 不传 = 老行为（只看 `.published`），所有现有调用方不受影响。
+   *
+   * 为什么必须这样：旧实现只有一个 `.published`，TikTok 发过的会话在 Ins 眼里也是"已发布"
+   * → Ins 一条都发不出去（本轮真实踩到）。
+   */
+  const platform = String(opts.platform || '').trim().toLowerCase();
+  const markerFile = markerFileFor(platform);
   const items = [];
   const skipped = [];
   const pending = [];
 
   for (const row of walkSessions(outputDir)) {
-    const published = readMarker(row.path, '.published');
+    const published = readMarker(row.path, markerFile);
     const failed = readMarker(row.path, 'FAILED');
     const verdict = classifySession({ files: row.files, published, failed });
+    // 「演练」写下的标记不算发过 —— 否则演练一次，这条内容在真发时会被当成已发布跳过
+    const dryRunOnly = !!(published && published.note === 'dry-run');
     const time = sessionTime(row.session);
     const title = readTitle(row.path, row.files, row.session);
 
-    // 界面里的「待发布」列表：所有还没 .published 的（含 FAILED / 老会话），要标出来
-    if (!published && (verdict.action === 'publish' || verdict.action === 'retry' || verdict.reason.startsWith('failed'))) {
+    // 界面里的「待发布」列表：所有还没被**这个平台**发过的（含 FAILED / 老会话），要标出来
+    if ((!published || dryRunOnly) && (verdict.action === 'publish' || verdict.action === 'retry' || verdict.reason.startsWith('failed'))) {
       pending.push({
         date: row.date,
         session: row.session,
@@ -167,6 +182,12 @@ export function scanUnpublished(opts = {}) {
         old: !!(today && row.date !== today),
         retryable: verdict.action === 'retry',
       });
+    }
+
+    // 演练标记：既不算已发布，也不算"刚生成待发"，直接把判据放行到后续流程即可
+    if (dryRunOnly) {
+      verdict.action = 'publish';
+      verdict.reason = '';
     }
 
     if (verdict.action === 'skip') {

@@ -3,9 +3,11 @@ import OpenAI from 'openai';
 import fs from 'fs-extra';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { pickStrategy } from './strategy.js';
+import { pickStrategy, getStrategy } from './strategy.js';
 import { trackDeepSeek } from './cost.js';
-import { isDuplicate, saveContent } from './dedup.js';
+import { findDuplicate, saveContent } from './dedup.js';
+import { sanitizeBrand, sanitizeBrandDeep, findUpstreamBrand } from './brand.js';
+import { MARKETS, getMarket, marketLeak, describeLeak, marketRuleText, marketFromTopic } from './market.js';
 import { getDeepSeekConfig, getSceneCount, getContentPolicy, getEngineConfig } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,6 +37,10 @@ function sanitizeForPrompt(text) {
 
 let globalUserTopic = '';
 let globalScreenshotContext = '';
+let forcedStrategyKey = '';  // --strategy 定向出稿（不指定就按权重抽签）
+// 本条内容锁定的市场（overseas / domestic）。封面卡底部话术要按市场走，
+// index.js 拿不到 generateWithDedup 内部的局部变量，所以这里留一份。
+let activeMarket = '';
 let strictPolicy = false;   // 触发违规重试时置位，让提示词更狠
 let schemaFeedback = '';    // 结构不全（漏 title_en 等）时置位，追加到下一轮提示词末尾
 
@@ -102,7 +108,25 @@ function scrubContent(content) {
 }
 
 export function setUserTopic(topic) {
-  globalUserTopic = topic ? sanitizeForPrompt(topic).substring(0, 200) : '';
+  globalUserTopic = topic ? sanitizeBrand(sanitizeForPrompt(topic)).substring(0, 200) : '';
+}
+
+/**
+ * 定向指定内容策略（`--strategy ad_delivery` 之类）。
+ * 不指定就走原来的加权抽签 —— 定时任务不需要这个参数，行为完全不变。
+ * 传空字符串 = 恢复抽签。
+ */
+export function setStrategy(key) {
+  forcedStrategyKey = key ? String(key).trim() : '';
+}
+
+/**
+ * 本条内容锁定的市场（'overseas' | 'domestic'）。
+ * 封面卡底部的话术按市场走（国内讲"先小量试单 / 一手资源"，海外讲"价格 / 免密 / 最低价"），
+ * 由 `src/index.js` 在生成封面时读它传给 `generateImage({ market })`。
+ */
+export function getActiveMarket() {
+  return activeMarket || 'overseas';
 }
 
 /**
@@ -119,7 +143,7 @@ export function setScreenshotContext(text) {
       (p.noPromise && PROMISE_RE.test(line));
     return !bad;
   });
-  globalScreenshotContext = sanitizeForPrompt(lines.join('\n')).substring(0, 1200);
+  globalScreenshotContext = sanitizeBrand(sanitizeForPrompt(lines.join('\n'))).substring(0, 1200);
 }
 
 function buildPrompt(template, strategy) {
@@ -132,6 +156,14 @@ function buildPrompt(template, strategy) {
     .replace(/\{STRATEGY_LABEL\}/g, sanitizeForPrompt(strategy.label))
     .replace(/\{STRATEGY_DESC\}/g, sanitizeForPrompt(strategy.desc))
     .replace(/\{SCENE_COUNT\}/g, String(getSceneCount()));
+
+  // 市场隔离（2026-11-04 用户口径「海外和国内的业务要放在不同的视频里」）：
+  // 模板里只保留两段"业务参考"文字，真正生效哪一段由这里决定 ——
+  // 注入 {MARKET_LABEL} 和整块 {MARKET_RULE}（只给这个市场的业务 + 另一个市场的禁用词）。
+  const mk = getMarket(strategy.market) || MARKETS.overseas;
+  prompt = prompt
+    .replace(/\{MARKET_LABEL\}/g, mk.label)
+    .replace(/\{MARKET_RULE\}/g, marketRuleText(mk.key));
 
   if (globalUserTopic) {
     prompt = prompt.replace(/\{USER_TOPIC\}/g, `\n## 用户指定的主题（优先围绕此主题创作）\n${globalUserTopic}\n`);
@@ -365,8 +397,23 @@ async function generateWithDedup(type) {
   // 再跑图文时就会把"上次缺字段"的提醒串到这次）。每次进新的一轮先清干净。
   schemaFeedback = '';
   strictPolicy = false;
+  // 市场锁定（2026-11-04 用户口径「海外和国内的业务放在不同的视频里」）：
+  // 优先级 = --strategy 指定 > 用户主题里明确提到的市场 > 第一条抽到谁就锁谁。
+  // **一轮生成里市场不许变**：否则"重写修串台"可能换成另一个市场，越修越乱。
+  const forced = forcedStrategyKey ? getStrategy(forcedStrategyKey) : null;
+  let lockedMarket = (forced && forced.market) || marketFromTopic(globalUserTopic) || '';
+  // 本轮已经撞过标题的策略：重试时不再抽它（同一策略 + 同市场，模型输出高度收敛，
+  // 2026-11-21 实测抽回同一族就一路吐近义句，5 次跑完照样重复）。
+  const usedStrategies = new Set();
   for (let attempt = 0; attempt < MAX; attempt++) {
-    const strategy = pickStrategy();
+    // 定向策略优先；否则在锁定市场内按权重抽签（没锁 = 全池，抽到即锁）
+    const strategy = forced || pickStrategy(lockedMarket, usedStrategies);
+    if (!lockedMarket) lockedMarket = strategy.market || '';
+    activeMarket = lockedMarket || 'overseas';   // 给封面卡话术用（拿不到就按海外口径）
+    const mk = getMarket(strategy.market) || MARKETS.overseas;
+    if (attempt === 0) {
+      console.log(`  🎯 本条只做「${mk.label}」市场 · 方向: ${strategy.label}`);
+    }
     const template = loadPrompt(type);
     const prompt = buildPrompt(template, strategy);
 
@@ -374,6 +421,14 @@ async function generateWithDedup(type) {
       '你是一个专业的海外社交媒体内容营销专家。Always return valid JSON only, no markdown wrapping.',
       prompt
     );
+
+    // 品牌归一（2026-11-04 用户口径「不要出现上游品牌，用我的品牌 XNOW」）：
+    // 模型偶尔会把素材/截图里的招牌名照抄进标题，而标题会原样写进 文案.txt/描述.txt
+    // 交给发布器 —— 发出去撤不回来。这里在**任何校验之前**先硬替换，改了什么要打出来。
+    const rebranded = sanitizeBrandDeep(content);
+    if (rebranded.length) {
+      console.log(`  🏷️ 品牌归一（上游品牌 → XNOW）：${rebranded.slice(0, 6).join(', ')}${rebranded.length > 6 ? ` 等 ${rebranded.length} 处` : ''}`);
+    }
 
     const title = content.title_zh;
     if (!title) throw new Error('DeepSeek 返回缺少标题');
@@ -424,6 +479,19 @@ async function generateWithDedup(type) {
       }
     }
 
+    // 市场隔离（用户口径「海外的业务和国内的业务要放在不同的视频里，不要弄混了」）：
+    // 出稿扫一遍**另一个市场**的专属词（千川/扫码授权/微信支付宝 ↔ VPN/科学上网/IG粉…）。
+    // 命中就带着清单重写一次；仍命中不报废整轮（模型偶尔犟），只喊出来让人过一眼。
+    const leaks = marketLeak(content, mk.key);
+    if (leaks.length && attempt < 1) {
+      schemaFeedback = `\n## 上一次串台了另一个市场（必须改掉）\n本条只做「${mk.label}」。下面这些词属于另一个市场，一律删掉并换成「${mk.label}」的说法：${describeLeak(leaks)}\n`;
+      console.log(`  🔀 市场串台（${describeLeak(leaks)}），重写中...`);
+      continue;
+    }
+    if (leaks.length) {
+      console.log(`  ⚠️ 市场串台未清（${describeLeak(leaks)}）—— 这条视频混了两个市场，发之前人工看一眼`);
+    }
+
     // 合规检查：价格 / 联系方式 / 硬承诺
     const hits = [
       ...policyViolations(content.title_zh),
@@ -432,6 +500,18 @@ async function generateWithDedup(type) {
         ...policyViolations(s.scene_text_zh), ...policyViolations(s.scene_text_en),
       ]),
     ];
+
+    // 品牌兜底：sanitizeBrandDeep 刚跑过，走到这里还有命中说明出现了**替换表没覆盖**的写法。
+    // 这种情况不重写（重写也治不好，白烧一次调用），只喊出来——看到这行就去补 brand.js 的替换表。
+    const leakedBrand = [
+      ...findUpstreamBrand(content.title_zh), ...findUpstreamBrand(content.title_en),
+      ...(content.scenes || []).flatMap(s => [
+        ...findUpstreamBrand(s.scene_text_zh), ...findUpstreamBrand(s.scene_text_en),
+      ]),
+    ];
+    if (leakedBrand.length) {
+      console.log(`  ⚠️ 出稿里还有上游品牌写法（${[...new Set(leakedBrand)].join('/')}），替换表需要补充：src/engine/brand.js`);
+    }
     if (hits.length && attempt < 2) {
       strictPolicy = true;   // 下一轮提示词加狠
       console.log(`  🚫 文案含敏感信息（${[...new Set(hits)].join('/')}），重写中(${attempt + 1}/2)...`);
@@ -441,10 +521,22 @@ async function generateWithDedup(type) {
       console.log(`  🧹 仍有敏感信息（${[...new Set(hits)].join('/')}），直接过滤`);
     }
 
-    // 去重检查
-    if (isDuplicate(title) && attempt < MAX - 1) {
-      console.log(`  🔄 标题重复，换策略重试(${attempt+1}/${MAX-1})...`);
-      continue;
+    // 去重检查：不是"重复就重试"那么简单 —— 重试必须带上**撞到的那条原文**当禁用样例，
+    // 并且排除掉刚用过的策略。否则 5 次重试会一路收敛，最后一次 `attempt < MAX-1`
+    // 不成立就硬放行，把和历史上几乎一样的标题发出去（2026-11-21 12:13 实测：
+    // 放行的「同样是100粉，为什么别人能接品牌合作？」和 11-20 那条 similarity 1.000）。
+    const dup = findDuplicate(title);
+    if (dup.dup) {
+      if (attempt < MAX - 1) {
+        usedStrategies.add(strategy.key);
+        schemaFeedback = `\n## 上一次的标题和以前发过的几乎一样（必须换说法）\n历史标题：「${dup.title}」\n相似度 ${(dup.sim * 100).toFixed(0)}%，已经重复了。\n这次必须换一个完全不同的切入角度和句式：不许只改一两个字、不许只换标点、不许把「别人/有人」「你/你们」互换充数。\n`;
+        console.log(`  🔄 标题重复（最像「${dup.title}」${(dup.sim * 100).toFixed(0)}%），换策略重试(${attempt + 1}/${MAX - 1})...`);
+        continue;
+      }
+      // 重试耗尽仍重复：宁可不发，也不把重复内容推上平台 —— 平台侧会按"重复上传"处理，
+      // 正是账号被限流的诱因之一。抛错 = 这个号本轮 FAILED，批量模式会继续跑下一个号。
+      console.log(`  ❌ 标题去重失败：重试 ${MAX} 次仍然重复（最像「${dup.title}」${(dup.sim * 100).toFixed(0)}%）—— 本轮不发这条，避免平台判重复`);
+      throw new Error(`标题重复且重试耗尽：「${title}」≈「${dup.title}」（${(dup.sim * 100).toFixed(0)}%）`);
     }
 
     // 落库前最后一道：把漏网的敏感片段摘掉，保证发布出去的内容干净
@@ -453,6 +545,8 @@ async function generateWithDedup(type) {
       console.log(`  🧹 已过滤敏感片段: ${removed.join(', ')}`);
       if (!content.title_zh) content.title_zh = '稳、快、不掉链子的涨粉方案';
     }
+    // 清洗可能把被替换的句子重新拼回来，最后再归一一次品牌（幂等，跑两遍不花钱）
+    sanitizeBrandDeep(content);
     strictPolicy = false;
 
     // 导入去重模块保存标题 + 完整内容
@@ -489,3 +583,5 @@ export async function generatePostContent(topic) {
 export { robustJSONParse, validateVideoContent, validatePostContent, fillMissingBilingual };
 // 供测试与外部校验使用（不参与主流程）
 export { policyViolations as checkSensitive, scrubClause as scrubSensitive };
+// 品牌归一（发布前兜底、单测也走这两个）
+export { sanitizeBrand as normalizeBrand, findUpstreamBrand };

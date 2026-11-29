@@ -14,8 +14,11 @@ import net from 'net';
 import path from 'path';
 import tls from 'tls';
 import { spawn } from 'child_process';
-import { buildXrayConfig, DEFAULT_PORTS } from './xray-config.js';
+import { buildXrayConfig, buildMultiXrayConfig, findOrphanEnvs, DEFAULT_PORTS } from './xray-config.js';
 import { parseProxyUri, describeNode } from './node.js';
+import { nodeOutbound, describeSocks, publicNode } from './socks-list.js';
+// 到期日：落盘前统一成 YYYY-MM-DD 或空串（界面按本地日历日算剩余天数）
+import { normalizeExpiry } from './expiry.js';
 
 let child = null;
 let currentPorts = [];
@@ -23,6 +26,10 @@ let currentPorts = [];
 export const ENGINE_PORTS = DEFAULT_PORTS;
 
 export const nodeFile = (dataDir) => path.join(dataDir, 'data', 'proxy-node.json');
+/** SK5 清单（多条）：一次粘一批节点，一个环境分一条 */
+export const nodesFile = (dataDir) => path.join(dataDir, 'data', 'proxy-nodes.json');
+/** 分配台账：哪个环境用哪条端口、走第几条节点 */
+export const assignFile = (dataDir) => path.join(dataDir, 'data', 'proxy-assign.json');
 export const configFile = (dataDir) => path.join(dataDir, 'data', 'xray', 'config.json');
 export const pidFile = (dataDir) => path.join(dataDir, 'data', 'xray', 'xray.pid');
 export const logFile = (dataDir) => path.join(dataDir, 'logs', 'xray.log');
@@ -80,6 +87,239 @@ export function clearNode(dataDir) {
   }
 }
 
+/** 读 SK5 清单（没有就返回空数组，绝不 throw —— 界面要能空白显示） */
+export function readNodes(dataDir) {
+  try {
+    const doc = fs.readJsonSync(nodesFile(dataDir));
+    const nodes = Array.isArray(doc?.nodes) ? doc.nodes.filter((n) => n && n.host && n.port) : [];
+    return { savedAt: doc?.savedAt || '', raw: doc?.raw || '', nodes };
+  } catch (_) {
+    return { savedAt: '', raw: '', nodes: [] };
+  }
+}
+
+/** 备份目录：任何一次覆盖之前先存一份 —— 2026-11-20 用户 14 条被整份覆盖后无路可退 */
+export const backupDir = (dataDir) => path.join(dataDir, 'data', 'backup');
+
+/**
+ * 覆盖前备份一个文件（保留最近 keep 份）。
+ * 2026-11-20 事故：`saveSk5` 整份覆盖 + 无备份 + SSD TRIM，14 条节点的账号密码永久丢失。
+ * @returns {string} 备份文件路径；没备份成返回 ''
+ */
+export function backupBeforeOverwrite(dataDir, file, prefix, keep = 10) {
+  try {
+    if (!fs.existsSync(file)) return '';
+    const dir = backupDir(dataDir);
+    fs.ensureDirSync(dir);
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const dest = path.join(dir, `${prefix}-${stamp}.json`);
+    // 同一秒内多次保存也要各留一份（用户连点/脚本连跑）
+    let final = dest;
+    let seq = 2;
+    while (fs.existsSync(final)) {
+      final = path.join(dir, `${prefix}-${stamp}-${seq}.json`);
+      seq += 1;
+    }
+    fs.copySync(file, final);
+    const olds = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith('.json'))
+      .sort();
+    while (olds.length > keep) {
+      const victim = path.join(dir, olds.shift());
+      try {
+        fs.removeSync(victim);
+      } catch (_) {
+        /* 忽略 */
+      }
+    }
+    return dest;
+  } catch (_) {
+    return '';
+  }
+}
+
+/** 保存 SK5 清单（密码要留给内核用，落盘不清除；界面一律走 publicNode 脱敏） */
+export function saveNodes(dataDir, { nodes = [], raw = '' } = {}) {
+  const list = (Array.isArray(nodes) ? nodes : []).map((n, i) => ({
+    index: i,
+    protocol: 'socks5',
+    host: n.host,
+    port: Number(n.port),
+    user: n.user || '',
+    pass: n.pass || '',
+    raw: n.raw || '',
+    // ⚠️ 这个字段必须在这里显式列出：saveNodes 是白名单式重建，漏一个就等于
+    // 每次保存都把到期日清空（界面上"设过的日期一刷新就没了"，极难查）。
+    expiresAt: normalizeExpiry(n.expiresAt),
+  }));
+  const file = nodesFile(dataDir);
+  fs.ensureDirSync(path.dirname(file));
+  // 先备份再覆盖：这是唯一的后悔药
+  const backup = backupBeforeOverwrite(dataDir, file, 'proxy-nodes');
+  fs.writeJsonSync(file, { savedAt: new Date().toISOString(), raw: String(raw || ''), nodes: list }, { spaces: 2 });
+  return backup ? { file, backup } : { file };
+}
+
+/** 列出清单备份（新的在前，带条数，供界面「恢复上一份」用） */
+export function listNodeBackups(dataDir) {
+  const dir = backupDir(dataDir);
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => /^proxy-nodes-\d{8}-\d{6}(-\d+)?\.json$/.test(f))
+      .sort()
+      .reverse()
+      .map((f) => {
+        const p = path.join(dir, f);
+        let count = 0;
+        try {
+          count = (fs.readJsonSync(p)?.nodes || []).length;
+        } catch (_) {
+          count = -1;
+        }
+        let mtime = '';
+        try {
+          mtime = fs.statSync(p).mtime.toISOString();
+        } catch (_) {
+          mtime = '';
+        }
+        return { name: f, count, mtime };
+      });
+  } catch (_) {
+    return [];
+  }
+}
+
+/** 从备份恢复清单（覆盖前会把当前那份也备份掉） */
+export function restoreNodeBackup(dataDir, name) {
+  const safe = path.basename(String(name || ''));
+  if (!/^proxy-nodes-\d{8}-\d{6}(-\d+)?\.json$/.test(safe)) return { ok: false, message: '备份名不合法' };
+  const src = path.join(backupDir(dataDir), safe);
+  if (!fs.existsSync(src)) return { ok: false, message: '这份备份不在了' };
+  let doc = null;
+  try {
+    doc = fs.readJsonSync(src);
+  } catch (e) {
+    return { ok: false, message: `备份文件读不出来：${e.message}` };
+  }
+  const nodes = Array.isArray(doc?.nodes) ? doc.nodes : [];
+  if (!nodes.length) return { ok: false, message: '这份备份里一条节点都没有' };
+  const r = saveNodes(dataDir, { nodes, raw: doc.raw || '' });
+  return { ok: true, count: nodes.length, backup: safe, file: r.file };
+}
+
+
+/** 节点唯一键：同地址 + 同账号算同一条（端口/账号不同就是不同出口） */
+export function nodeKey(n) {
+  const h = String(n?.host || '').trim().toLowerCase();
+  const p = Number(n?.port) || 0;
+  const u = String(n?.user || '').trim().toLowerCase();
+  return `${h}:${p}:${u}`;
+}
+
+/**
+ * 合并 SK5 清单（2026-11-20 用户口径：「我添加一条，之前的 14 条怎么清空了」）。
+ * 旧实现是整份覆盖，粘一条新节点就把历史清单全冲掉、台账跟着越界丢失。
+ * 现在：新节点按 nodeKey 去重追加到末尾，已存在的跳过（保留原 index，台账不动）。
+ *
+ * 纯函数，单测 tests/unit/proxy-merge.test.js。
+ * @param {Array} prev     已落盘的节点（带 index）
+ * @param {Array} incoming 刚解析出来的节点（host/port/user/pass/raw）
+ * @returns {{nodes:Array, added:number, skipped:number}}
+ */
+export function mergeNodes(prev = [], incoming = []) {
+  const list = (Array.isArray(prev) ? prev : [])
+    .filter((n) => n && n.host && n.port)
+    .map((n) => ({
+      host: n.host,
+      port: Number(n.port),
+      user: n.user || '',
+      pass: n.pass || '',
+      raw: n.raw || '',
+      // 到期日必须原样带过去（2026-11-29 修）：旧实现只挑 5 个字段，
+      // 「粘一条新节点」= 整份清单重写 → 之前逐条设好的到期日全被抹掉，
+      // 台账回到「未设置到期日」，续费提醒跟着失效。
+      expiresAt: normalizeExpiry(n.expiresAt),
+    }));
+  const seen = new Set(list.map(nodeKey));
+  let added = 0;
+  let skipped = 0;
+  for (const n of Array.isArray(incoming) ? incoming : []) {
+    if (!n || !n.host || !n.port) continue;
+    const k = nodeKey(n);
+    if (seen.has(k)) {
+      skipped += 1;
+      continue;
+    }
+    seen.add(k);
+    added += 1;
+    list.push({
+      host: n.host,
+      port: Number(n.port),
+      user: n.user || '',
+      pass: n.pass || '',
+      raw: n.raw || '',
+      // 新粘进来的节点也可能自带到期日（订阅链接的 expires 注释 / 手动填），别丢
+      expiresAt: normalizeExpiry(n.expiresAt),
+    });
+  }
+  const nodes = list.map((n, i) => ({
+    index: i,
+    protocol: 'socks5',
+    host: n.host,
+    port: n.port,
+    user: n.user || '',
+    pass: n.pass || '',
+    raw: n.raw || '',
+    expiresAt: n.expiresAt || '',
+  }));
+  return { nodes, added, skipped };
+}
+
+export function clearNodes(dataDir) {
+  for (const f of [nodesFile(dataDir), assignFile(dataDir)]) {
+    try {
+      fs.removeSync(f);
+    } catch (_) {
+      /* 忽略 */
+    }
+  }
+  return true;
+}
+
+/** 分配台账：`slots: [{env, port, nodeIndex}]` */
+export function readAssign(dataDir) {
+  try {
+    const doc = fs.readJsonSync(assignFile(dataDir));
+    const slots = Array.isArray(doc?.slots) ? doc.slots.filter((s) => s && s.env && s.port) : [];
+    return { savedAt: doc?.savedAt || '', slots };
+  } catch (_) {
+    return { savedAt: '', slots: [] };
+  }
+}
+
+export function saveAssign(dataDir, { slots = [] } = {}) {
+  const file = assignFile(dataDir);
+  fs.ensureDirSync(path.dirname(file));
+  backupBeforeOverwrite(dataDir, file, 'proxy-assign');
+  fs.writeJsonSync(
+    file,
+    {
+      savedAt: new Date().toISOString(),
+      slots: (Array.isArray(slots) ? slots : []).map((s) => ({
+        env: String(s.env),
+        port: Number(s.port),
+        nodeIndex: Number(s.nodeIndex),
+      })),
+    },
+    { spaces: 2 },
+  );
+  return file;
+}
+
 export function isRunning() {
   return !!(child && !child.killed && child.exitCode === null);
 }
@@ -111,19 +351,35 @@ function killStaleByPidFile(dataDir) {
 
 /**
  * 起内核。重复调用是安全的（已在跑就直接返回）。
- * @returns {Promise<{ok:boolean, pid?:number, ports?:number[], message?:string}>}
+ *
+ * 两种模式：
+ *   ① 单节点（老链路）：传 `outbound` 或读 `data/proxy-node.json`，全部端口走同一条节点；
+ *   ② 多节点（2026-11-20 SK5 清单）：传 `nodes`（或读 `data/proxy-nodes.json`）+ `slots`，
+ *      每条端口按台账走自己的节点 —— 一个环境一条出口。
+ *
+ * @returns {Promise<{ok:boolean, pid?:number, ports?:number[], message?:string, mode?:string}>}
  */
-export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound }) {
+export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound, nodes, slots } = {}) {
   if (isRunning()) return { ok: true, pid: child.pid, ports: currentPorts, message: '已在运行' };
   const exe = bin || resolveXrayBin({});
   if (!exe) return { ok: false, message: '找不到代理内核 xray.exe（安装包里丢了 resources/bin）' };
 
+  const savedNodes = Array.isArray(nodes) && nodes.length ? nodes : readNodes(dataDir).nodes;
+  const useMulti = savedNodes.length > 0;
   const node = outbound || readNode(dataDir)?.outbound;
-  if (!node) return { ok: false, message: '还没配置节点' };
+  if (!useMulti && !node) return { ok: false, message: '还没配置节点' };
+
+  const useSlots = Array.isArray(slots) ? slots : readAssign(dataDir).slots;
 
   let doc;
   try {
-    doc = buildXrayConfig({ outbound: node, ports });
+    doc = useMulti
+      ? buildMultiXrayConfig({
+          outbounds: savedNodes.map((n, i) => nodeOutbound(n, `proxy-${i}`)),
+          ports,
+          slots: useSlots,
+        })
+      : buildXrayConfig({ outbound: node, ports });
   } catch (e) {
     return { ok: false, message: `生成配置失败：${e?.message || e}` };
   }
@@ -132,6 +388,11 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
   fs.ensureDirSync(path.dirname(cfg));
   fs.ensureDirSync(path.dirname(logFile(dataDir)));
   fs.writeFileSync(cfg, JSON.stringify(doc, null, 2), 'utf8');
+
+  // 台账没覆盖的端口会被 xray 兜底到 0 号节点（= 跟别人共用出口）。
+  // 2026-11-28：YT01 的 :1104 不在台账里，静默跟 INS08 共用 157.238.145.123，
+  // 只有健康体检撞出来才看得见。这里启动就报，别等它变成"15 个号共用出口"。
+  const unassigned = Array.isArray(doc?.unassigned) ? doc.unassigned : [];
 
   // 日志只追加不清理会越滚越大（每次重启一行 + xray 自己的 warn），超过 5MB 就轮转一次
   try {
@@ -147,7 +408,31 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
 
   // xray 自己会写日志；这里再兜一层 stdout/stderr（配置错时错误只在 stderr）
   const logStream = fs.createWriteStream(logFile(dataDir), { flags: 'a' });
-  logStream.write(`\n===== ${new Date().toISOString()} 启动内核：${describeNode(readNode(dataDir)?.node)} =====\n`);
+  logStream.write(
+    useMulti
+      ? `\n===== ${new Date().toISOString()} 启动内核：SK5 清单 ${savedNodes.length} 条，已分配 ${
+          Array.isArray(useSlots) ? useSlots.length : 0
+        } 个环境 =====\n`
+      : `\n===== ${new Date().toISOString()} 启动内核：${describeNode(readNode(dataDir)?.node)} =====\n`,
+  );
+  if (unassigned.length) {
+    // 2026-11-29 纠正：上一版把「台账没覆盖的端口」一律写成"会跟别人共用出口 IP"，
+    // 实际上这里绝大多数只是**多开出来的空转监听**（DEFAULT_PORTS 30 条，台账 15 条），
+    // 根本没有环境指向它们 —— 于是每次启动都刷一条假警告，把真正的事故埋掉
+    // （YT01 指向 :1104 却没进台账，就藏在这 15 个端口里）。
+    // 现在的口径：只陈述事实 + 给出核对手段，不再断言"共用出口"。
+    logStream.write(
+      `ℹ️ socks 监听 ${ports.length} 条，台账覆盖 ${
+        (useSlots || []).filter((s) => ports.includes(Number(s && s.port))).length
+      } 条；`
+      + `另 ${unassigned.length} 条（${unassigned.slice(0, 12).join(',')}${unassigned.length > 12 ? ' …' : ''}）`
+      + '没有环境指向，空转不占出口\n',
+    );
+    logStream.write(
+      '   注意：若有环境是手动把代理写成这些端口（新加号时手填 socks5://127.0.0.1:xxxx 就会出现），\n'
+      + '   它会走 0 号节点的兜底出口、与拿到 0 号的环境共用 IP —— 用「环境」页的「健康体检」核对每个号的实际出口 IP。\n',
+    );
+  }
 
   const p = spawn(exe, ['run', '-c', cfg], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child = p;
@@ -172,7 +457,7 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
   while (Date.now() < deadline) {
     if (!isRunning()) return { ok: false, message: '内核启动后立刻退出了，去「日志」页看 logs/xray.log' };
     if (await portListening(ports[0])) {
-      return { ok: true, pid: p.pid, ports: currentPorts };
+      return { ok: true, pid: p.pid, ports: currentPorts, unassigned };
     }
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -203,9 +488,9 @@ export async function stopEngine() {
 }
 
 /** 重启（换节点、改端口后调用） */
-export async function restartEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound }) {
+export async function restartEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound, nodes, slots }) {
   await stopEngine();
-  return startEngine({ dataDir, bin, ports, outbound });
+  return startEngine({ dataDir, bin, ports, outbound, nodes, slots });
 }
 
 export function portListening(port, host = '127.0.0.1', timeout = 1500) {
@@ -286,8 +571,10 @@ export function probeExitIp(port, { host = 'api.ipify.org', timeout = 12000 } = 
 }
 
 /** 界面用的一句话状态 */
-export async function status({ dataDir, bin }) {
+export async function status({ dataDir, bin, profiles = [] }) {
   const saved = readNode(dataDir);
+  const multi = readNodes(dataDir);
+  const assign = readAssign(dataDir);
   const running = isRunning();
   const ports = running ? currentPorts : [];
   const first = ports[0] || ENGINE_PORTS[0];
@@ -295,16 +582,42 @@ export async function status({ dataDir, bin }) {
   if (running && (await portListening(first))) {
     probe = await probeExitIp(first);
   }
+  // 台账覆盖检查：FoxProfile 里有环境在用、但台账没有的端口
+  const orphan = findOrphanEnvs(profiles, assign.slots);
   return {
-    configured: !!saved,
+    configured: !!saved || multi.nodes.length > 0,
     node: saved?.node || null,
     url: saved?.url || '',
-    describe: saved?.node ? describeNode(saved.node) : '未配置',
-    savedAt: saved?.savedAt || '',
+    describe: multi.nodes.length
+      ? `SK5 清单 ${multi.nodes.length} 条（已分配 ${assign.slots.length} 个环境）`
+      : saved?.node
+        ? describeNode(saved.node)
+        : '未配置',
+    savedAt: multi.savedAt || saved?.savedAt || '',
     bin: bin || resolveXrayBin({}),
     running,
     pid: enginePid(),
     ports,
+    /** 多节点模式的界面数据（密码一律脱敏） */
+    sk5: {
+      count: multi.nodes.length,
+      // ⚠️ 这里原来手写了一份字段清单，加到期日时又漏了一遍 ——
+      // 结果是"保存成功、日志显示到期日、界面一刷新回到未设置"。
+      // 一律走 publicNode：脱敏与字段口径只有一处真源。
+      nodes: multi.nodes.map((n) => publicNode(n)),
+      slots: assign.slots,
+      savedAt: multi.savedAt,
+      /**
+       * 台账覆盖检查（2026-11-28）：
+       * 台账里一个 nodeIndex 只给一个环境，但**台账之外**的环境会走 xray 的 0 号兜底，
+       * 跟显式拿了 0 号的环境共用出口 IP（INS08 与 YT01 就是这么撞的）。
+       * 界面据此把「未分配 SK5」画成红字，不等于要扣分。
+       */
+      orphans: orphan.orphans,
+      orphanCount: orphan.orphans.length,
+      covered: orphan.covered,
+      profileCount: orphan.total,
+    },
     exitIp: probe?.ok ? probe.ip : '',
     probeError: probe && !probe.ok ? probe.error : '',
     logFile: logFile(dataDir),
@@ -318,6 +631,21 @@ export async function importNode({ dataDir, bin, url, ports = ENGINE_PORTS }) {
   saveNode(dataDir, { node: parsed.node, outbound: parsed.outbound, url });
   const r = await restartEngine({ dataDir, bin, ports, outbound: parsed.outbound });
   if (!r.ok) return { ok: false, message: r.message, node: parsed.node };
+  // 2026-11-20：SK5 清单非空时 startEngine 走多节点（useMulti），这条单节点根本不进配置。
+  // 此时 ports[0] 是 SK5 台账的端口，探到的 IP 是 SK5 的 —— 不能拿它冒充"这条节点通了"。
+  const takeover = describeTakeover(dataDir);
+  if (takeover.active) {
+    return {
+      ok: true,
+      node: parsed.node,
+      describe: describeNode(parsed.node),
+      ports: r.ports || ports,
+      exitIp: '',
+      probeError: '',
+      takeover,
+      warning: takeover.message,
+    };
+  }
   const probe = await probeExitIp(ports[0]);
   return {
     ok: true,
@@ -326,6 +654,27 @@ export async function importNode({ dataDir, bin, url, ports = ENGINE_PORTS }) {
     ports: r.ports || ports,
     exitIp: probe.ok ? probe.ip : '',
     probeError: probe.ok ? '' : probe.error,
+    takeover,
+  };
+}
+
+/**
+ * 单节点是不是正被 SK5 清单接管（= `startEngine` 里 `useMulti` 为真）。
+ * 界面拿它决定要不要显示"这条节点保存了但不生效"的黄条。
+ * @returns {{active:boolean, count:number, assigned:number, message:string}}
+ */
+export function describeTakeover(dataDir) {
+  const count = readNodes(dataDir).nodes.length;
+  const assigned = readAssign(dataDir).slots.length;
+  if (!count) return { active: false, count: 0, assigned, message: '' };
+  return {
+    active: true,
+    count,
+    assigned,
+    message:
+      `当前有 ${count} 条 SK5 清单在接管出口（已分配 ${assigned} 个环境），` +
+      '内核按台账一个环境走一条 SK5，这条单节点只存了下来、没有生效，' +
+      '它也不会被拿去测出口。要改回单节点：到「SK5 分配」页点「清空清单与台账」再来这里保存。',
   };
 }
 
@@ -335,16 +684,30 @@ export default {
   readNode,
   saveNode,
   clearNode,
+  readNodes,
+  saveNodes,
+  mergeNodes,
+  nodeKey,
+  backupDir,
+  backupBeforeOverwrite,
+  listNodeBackups,
+  restoreNodeBackup,
+  clearNodes,
+  readAssign,
+  saveAssign,
   startEngine,
   stopEngine,
   restartEngine,
   importNode,
+  describeTakeover,
   status,
   probeExitIp,
   portListening,
   enginePid,
   isRunning,
   nodeFile,
+  nodesFile,
+  assignFile,
   configFile,
   logFile,
 };

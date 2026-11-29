@@ -109,6 +109,15 @@ export function getContentPolicy() {
     if (fs.existsSync(f)) user = fs.readJsonSync(f) || {};
   } catch (_) { /* 读不到就用默认 */ }
   const pick = (k, dflt) => (typeof user[k] === 'boolean' ? user[k] : (typeof c[k] === 'boolean' ? c[k] : dflt));
+  /**
+   * brandUrl（品牌官网 / 引流网址）**也要能被用户配置覆盖**（2026-11-13）：
+   * 原来只读 `config/default.json` 的 content.brandUrl —— 那是仓库里的文件，
+   * 用户在自己机器上想改等于改代码，于是"推广网站"这条主线一直是空的
+   * （实测生成的文案里一个网址都没有，纯讲运营技巧）。
+   * 现在优先级：user.json 顶层 brandUrl > default.json content.brandUrl。
+   */
+  const userUrl = typeof user.brandUrl === 'string' ? user.brandUrl.trim() : '';
+  const brandUrl = userUrl || (typeof c.brandUrl === 'string' ? c.brandUrl : '');
   return {
     noPrice: pick('noPrice', true),        // 不出现价格 / 金额 / 优惠 / 折扣
     noContact: pick('noContact', true),    // 不出现微信 / QQ / TG / 网址 / 邮箱
@@ -117,7 +126,7 @@ export function getContentPolicy() {
     maskPromoCode: pick('maskPromoCode', true),
     // 品牌官网：以前是代码里硬拼 "xnow.taikon.top" 加到文案末尾，
     // 一边说"不出现网址"一边自己加，自相矛盾。现在默认不加，要引流就填这里。
-    brandUrl: typeof c.brandUrl === 'string' ? c.brandUrl : '',
+    brandUrl,
   };
 }
 

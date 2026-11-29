@@ -3,6 +3,11 @@
     <!-- 标题栏：一个页面管完全部环境，不用再去 FoxProfile 的窗口 -->
     <div class="x-head">
       <h1>浏览器环境</h1>
+      <!-- 与 SK5 分配页同一个 tab 条（两页互相直达，路由不变） -->
+      <div class="x-tabs">
+        <router-link to="/envs" class="x-tab" :class="{ on: $route.path === '/envs' }">环境</router-link>
+        <router-link to="/sk5" class="x-tab" :class="{ on: $route.path === '/sk5' }">代理分配</router-link>
+      </div>
       <span class="x-sub">
         {{ envs.length }} 个环境 · 运行中 {{ runningCount }} · 已登录 {{ loggedCount }}
         <template v-if="proxy.configured"> · 出口 {{ proxy.running ? '内核运行中' : '内核未启动' }}</template>
@@ -144,9 +149,25 @@
         </div>
 
         <template v-if="panel === 'create'">
+          <!--
+            平台（2026-11-13 用户实测踩到）：FoxProfile 的起始页是**进程级**配置
+            （默认 TikTok Studio），不支持按环境指定 —— 建个 INS01 点启动照样开 TikTok。
+            这里让用户显式选平台，创建时写进账号配置；启动时主进程按平台导航到对应站。
+          -->
+          <div class="field">
+            <label>平台</label>
+            <select v-model="form.platform" class="x-select">
+              <!-- 平台清单来自 src/renderer/platforms.js（2026-11-15：以前写死两个，建不出 YTxx） -->
+              <option v-for="p in platformOptions" :key="p.key" :value="p.key">{{ p.name }}</option>
+            </select>
+            <p class="hint">
+              决定这个环境启动后打开哪个站的登录页，也会写进账号配置（账号页 / 采集 / 发布都按它走）。
+              环境名建议用平台前缀（{{ prefixHint }}）开头。
+            </p>
+          </div>
           <div class="field">
             <label>环境名</label>
-            <input v-model="form.name" class="x-input" placeholder="TK12" />
+            <input v-model="form.name" class="x-input" :placeholder="namePlaceholder" />
             <p class="hint">账号页 / 定时任务里就用这个名字，建议接着编号往下排。</p>
           </div>
           <div class="field">
@@ -202,7 +223,9 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+// 平台清单 / 环境名前缀的唯一来源（2026-11-15：以前这里写死 tiktok/instagram，建不出 YTxx）
+import { ENV_PREFIX, envPlatforms, platformOf } from '../platforms.js';
 
 /**
  * 浏览器环境（2026-10-28）
@@ -236,7 +259,7 @@ const ipInfo = reactive({});
 const panel = ref(''); // '' | 'create' | 'delete'
 const creating = ref(false);
 const deleting = ref(false);
-const form = reactive({ name: '', port: '', timezone: '', locale: '' });
+const form = reactive({ platform: 'tiktok', name: '', port: '', timezone: '', locale: '' });
 const delEnv = ref('');
 const delConfirm = ref('');
 
@@ -265,10 +288,30 @@ function say(text, kind = 'info') {
 
 function nextEnvName() {
   const names = envs.value.map((e) => String(e.env || '').toUpperCase());
+  // 按当前选的平台给默认名：TikTok → TK12，Instagram → INS04，YouTube → YT02…
+  const prefix = ENV_PREFIX[form.platform] || 'TK';
   let n = 1;
-  while (names.includes(`TK${String(n).padStart(2, '0')}`)) n += 1;
-  return `TK${String(n).padStart(2, '0')}`;
+  while (names.includes(`${prefix}${String(n).padStart(2, '0')}`)) n += 1;
+  return `${prefix}${String(n).padStart(2, '0')}`;
 }
+
+/** 建环境面板用到的派生值 */
+const platformOptions = computed(() => envPlatforms());
+const prefixHint = computed(() => (ENV_PREFIX[form.platform] || 'TK'));
+const namePlaceholder = computed(() => `${prefixHint.value}${String((envs.value.length || 0) + 1).padStart(2, '0')}`);
+
+/**
+ * 切平台时联动默认名（2026-11-14 用户口径「我删了可能还会使用 INS01，我要补齐啊 不能空着」）：
+ * 默认名本来就在 `nextEnvName()` 里**补最小空号**（删掉 INS01 后新建就给 INS01，不是 INS11），
+ * 但那只在打开面板时算一次 —— 先建面板（默认 TK12）再切到 Instagram，名字不会跟着变。
+ * 这里在用户**没手改过名字**（还是平台前缀 + 数字）时自动重算。
+ */
+watch(() => form.platform, () => {
+  const prefixes = Object.values(ENV_PREFIX).join('|');
+  if (!form.name || new RegExp(`^(${prefixes})\\d+$`, 'i').test(String(form.name))) {
+    form.name = nextEnvName();
+  }
+});
 
 let timer = null;
 
@@ -348,6 +391,7 @@ function openCreate() {
     say('后台服务没在跑，先点上面的「启动后台服务」', 'err');
     return;
   }
+  form.platform = 'tiktok';
   form.name = nextEnvName();
   form.port = '';
   form.timezone = '';
@@ -375,7 +419,7 @@ async function doCreate() {
   }
   creating.value = true;
   try {
-    const payload = { name };
+    const payload = { name, platform: form.platform || 'tiktok' };
     if (String(form.port || '').trim()) payload.port = Number(form.port);
     if (form.timezone) payload.timezone = form.timezone;
     if (form.locale) payload.locale = form.locale;
@@ -384,7 +428,7 @@ async function doCreate() {
       say(`❌ ${r?.message || '创建失败'}`, 'err');
       return;
     }
-    say(`✅ 已创建 ${r.env}（代理端口 ${r.port}）`, 'ok');
+    say(`✅ 已创建 ${r.env}（${platformOf(form.platform).name} · 代理端口 ${r.port}）`, 'ok');
     closePanel();
     await refresh();
   } catch (e) {

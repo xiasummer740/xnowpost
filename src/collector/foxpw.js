@@ -15,6 +15,8 @@
  * 这样发布器的业务逻辑（等视频处理完、填标题、开 AIGC 开关、点发布…）一行都不用重写。
  */
 import axios from 'axios';
+// 「页面通道没响应」判定（纯函数 + 单测 fox-errors.test.js）
+import { isUnresponsiveError, describeUnresponsive } from './fox-errors.js';
 import { foxBase, listFoxProfiles, foxLaunch, foxStop, foxStopOthers, launchAndWait, ensureFoxProfile } from './foxprofile.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
@@ -42,37 +44,108 @@ class FoxClient {
     this.base = base;
   }
 
+  /**
+   * 页面通道偶发无响应时的自愈（2026-11-15 真机）。
+   *
+   * 症状：后台模式把窗口停到屏幕外后，FoxProfile 的 /page/* 偶发 60 秒无响应 →
+   * `Browser did not respond: timed out`，一整轮养号作废（20:54 那轮 INS10 就是这样；
+   * 祥哥手动点「启动」是可见窗口，所以他那边完全正常）。
+   *
+   * 做法：认出这类错误 → 把窗口**拉回屏幕**（restoreEnvWindow）→ 等 1.5 秒重试一次。
+   * 只重试一次，第二次仍失败就把原错误抛出去（不掩盖真故障）。
+   */
+  /**
+   * 页面通道偶发无响应时的自愈（2026-11-15 真机，第二版）。
+   *
+   * 第一版直接 `restoreEnvWindow()` 把窗口拉回屏幕 —— 结果祥哥看到
+   * 「后台模式开着，浏览器却出现在桌面上」并当场指出（截图）。窗口不该出现在桌面。
+   *
+   * 现在的顺序（**都不动窗口位置**）：
+   *   ① reload 当前页（重新激活内容进程，最常见的"卡死"就是内容进程被系统挂起）；
+   *   ② 重新拉起这个环境（FoxProfile 会把它放回原来的位置，仍然是屏幕外）；
+   *   ③ 只有后台模式**关着**时才把窗口拉回来（那时候本来就该看得见）。
+   */
+  async _withRevealRetry(run) {
+    try {
+      return await run();
+    } catch (e) {
+      if (!isUnresponsiveError(e)) throw e;
+      // ① reload
+      try {
+        await axios.post(
+          `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}/page/pw`,
+          { chain: [{ m: 'reload' }] },
+          { timeout: 60_000, validateStatus: () => true, headers: { 'Content-Type': 'application/json' } },
+        );
+        await new Promise((r) => setTimeout(r, 1200));
+        console.log(`  ♻️ ${this.name} 页面通道没响应 → 已 reload 再试一次（窗口位置不变）`);
+        return await run();
+      } catch { /* 落到下一层 */ }
+      // ② 重新拉起环境（launchAndWait 内部按当前后台模式决定窗口位置）
+      try {
+        const { launchAndWait } = await import('./foxprofile.js');
+        await launchAndWait(this.name, this.base, { readySeconds: 90, pollMs: 2000 });
+        console.log(`  ♻️ ${this.name} reload 后仍无响应 → 已重新拉起环境再试一次`);
+        return await run();
+      } catch { /* 落到下一层 */ }
+      // ③ 后台模式关着（本来就该看得见）才把窗口拉回屏幕
+      let bgOn = true;
+      try {
+        const { readBackgroundMode } = await import('../background-mode.js');
+        bgOn = readBackgroundMode(resolveDataDir());
+      } catch { bgOn = true; }
+      if (bgOn) throw e;   // 后台模式开着：绝不把窗口放到桌面上
+      let revealed = false;
+      try {
+        const { restoreEnvWindow } = await import('./fox-window.js');
+        revealed = !!restoreEnvWindow(this.name);
+      } catch { /* ignore */ }
+      if (!revealed) throw e;
+      console.log(`  👁️ ${describeUnresponsive(this.name)}`);
+      await new Promise((r) => setTimeout(r, 1500));
+      return await run();
+    }
+  }
+
   async chain(steps) {
     const url = `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}/page/pw`;
-    let resp;
-    try {
-      resp = await axios.post(url, { chain: steps }, {
-        timeout: 180000,
-        validateStatus: () => true,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (e) {
-      if (e.code === 'ECONNREFUSED') throw new Error('FoxProfile 未运行（127.0.0.1:8000 连不上）');
-      throw new Error(`浏览器调用失败: ${e.message}`);
-    }
-    if (resp.status !== 200) {
-      const detail = resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`;
-      throw new Error(String(detail));
-    }
-    return resp.data;
+    const doPost = async () => {
+      let resp;
+      try {
+        resp = await axios.post(url, { chain: steps }, {
+          // 45 秒就够判定"页面通道没响应"了：原来 180 秒 → 一次卡顿白耗 3 分钟
+          // （2026-11-15：INS10 连续两次 `did not respond` 都等满 60 秒才进恢复分支）
+          timeout: 45000,
+          validateStatus: () => true,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      } catch (e) {
+        if (e.code === 'ECONNREFUSED') throw new Error('FoxProfile 未运行（127.0.0.1:8000 连不上）');
+        throw new Error(`浏览器调用失败: ${e.message}`);
+      }
+      if (resp.status !== 200) {
+        const detail = resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`;
+        throw new Error(String(detail));
+      }
+      return resp.data;
+    };
+    return this._withRevealRetry(doPost);
   }
 
   async post(path, body) {
     const url = `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}${path}`;
-    const resp = await axios.post(url, body || {}, {
-      timeout: 180000,
-      validateStatus: () => true,
-      headers: { 'Content-Type': 'application/json' },
+    // 截图/上传/对话框也走这里：同样享受"无响应就把窗口拉回屏幕再试一次"
+    return this._withRevealRetry(async () => {
+      const resp = await axios.post(url, body || {}, {
+        timeout: 180000,
+        validateStatus: () => true,
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (resp.status !== 200) {
+        throw new Error(String(resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`));
+      }
+      return resp.data;
     });
-    if (resp.status !== 200) {
-      throw new Error(String(resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`));
-    }
-    return resp.data;
   }
 
   async get(path, params) {
@@ -306,6 +379,27 @@ class FoxPage {
   async uploadViaButton(selector, filePath) {
     return this._client.post('/page/upload', { click_selector: selector, file_path: filePath });
   }
+
+  /**
+   * **多文件**上传（Instagram 图文轮播要用：一次塞 2~20 张图）。
+   *
+   * FoxProfile 的 `/page/upload` 只收单个 `file_path`（它内部 `set_input_files(file_path)`），
+   * 而 Playwright 的 `set_input_files` 本身是支持数组的 —— 所以走通用的 `pw` 链式调用：
+   *   { m:'locator', a:[sel] } → { m:'first' } → { m:'set_input_files', a:[[f1,f2,…]] }
+   * FoxProfile 的 pw 动作是 `getattr(target, member)(*args)`，数组会被原样透传。
+   * 2026-11-13 实测：先写成 `page.chain(...)` → `page.chain is not a function`
+   * （chain 在 `_client` 上，FoxPage 没有这个方法），所以在这里补一个公开入口。
+   */
+  async uploadFiles(selector, files) {
+    const arr = (Array.isArray(files) ? files : [files]).filter(Boolean).map(String);
+    if (!arr.length) throw new Error('uploadFiles 需要至少一个文件');
+    const d = await this._client.chain([
+      { m: 'locator', a: [String(selector)] },
+      { m: 'first' },
+      { m: 'set_input_files', a: [arr] },
+    ]);
+    return d?.result;
+  }
 }
 
 /**
@@ -339,14 +433,83 @@ export async function openFoxPage(envName, base, opts = {}) {
 
   const page = new FoxPage(name, base);
   await page.init();
-  // opts.minimize：只读任务（拉资料 / 采集读页面）可以把窗口缩到任务栏，不挡屏幕；
-  // 要点击的任务（养号点赞翻页、发布上传）绝对不能传 —— 最小化后鼠标事件点不动
-  // （2026-10-23 真机 A/B：可见时点「下一页」换片 ✅，最小化后同样点法不换 ❌）。
-  if (opts.minimize) {
+  /**
+   * 窗口怎么处理 —— 按"要不要点页面"分两种，别再一刀切（2026-11-14 祥哥：「跑任务打开浏览器
+   * 就会影响我正常操作电脑」）。
+   *
+   * | 场景 | 传什么 | 行为 |
+   * |---|---|---|
+   * | 只读任务（采集/拉资料） | `{ minimize: true }` | 最小化到任务栏（最省，但点不了页面） |
+   * | 要点要点击的（发布/养号/发动机） | **不传**（默认） | 后台模式开 → **park 到屏幕外**：不挡你、点击照常 |
+   * | 需要人看的（登录/扫码/改资料预览） | `{ visible: true }` | 窗口留在屏幕上 |
+   *
+   * 为什么不是"全部最小化"：2026-10-23 真机 A/B 实测，最小化后鼠标点击**不生效**
+   * （养号点「下一条」换不了片）。park 到屏幕外没这问题 —— 窗口仍是"显示中"，
+   * 点击走页面内坐标。2026-11-14 实测 park 后视频照播、点 Like 生效。
+   */
+  let bgMode = true;
+  try {
+    const { readBackgroundMode } = await import('../background-mode.js');
+    const { resolveDataDir } = await import('../paths.js');
+    bgMode = readBackgroundMode(resolveDataDir());
+  } catch { bgMode = true; }   // 读不到配置就按"后台"处理（用户的默认期望）
+
+  /**
+   * 窗口处理的三条规则（2026-11-15 祥哥指出的一处不一致，已修正）：
+   *
+   *   ⚠️ 老逻辑：`opts.minimize` 一传就无条件最小化 —— 哪怕「后台模式」开关是**关**的。
+   *   祥哥现场看到的：「我都没有打开开关，浏览器窗口为什么要收走」——
+   *   开关显示"窗口正常显示"，养号却照样把窗口缩到任务栏（ins-warmup 里硬写了 minimize:true）。
+   *
+   *   现在：**开关关 = 一律不动窗口**，只有开关开时才按任务类型处理。
+   *
+   *   ① opts.visible（登录/扫码/改资料预览）→ 永远留在屏幕上，不受开关影响
+   *   ② 后台模式关 → 什么都不做，窗口正常显示
+   *   ③ 后台模式开 + opts.minimize（只读任务）→ 最小化到任务栏
+   *   ④ 后台模式开 + 要点要点击的（发布/养号）→ park 到屏幕外（点击照常）
+   */
+  if (opts.visible) {
+    /**
+     * 登录/扫码这类要人看 —— 窗口必须真的在屏幕上。
+     *
+     * ⚠️ 2026-11-15 祥哥实测：「我关了后台模式，为什么窗口没回来」。
+     * 原因是 FoxProfile 复用已有窗口时，窗口可能还停在 `(-32000,-32000)`
+     * （上一轮被 park 过 / 看门狗 park 过），而这里只打了句"留在屏幕上"就什么都不做。
+     * **现在显式 restore 一次**：不管之前在哪，先把它拉回屏幕再交给用户。
+     */
+    try {
+      const { restoreEnvWindow } = await import('./fox-window.js');
+      if (restoreEnvWindow(name)) console.log(`  👁️ ${name} 的窗口已拉回屏幕（登录/需要你看着）`);
+      else console.log(`  👁️ ${name} 的窗口留在屏幕上（这个任务需要你看着）`);
+    } catch (_) {
+      console.log(`  👁️ ${name} 的窗口留在屏幕上（这个任务需要你看着）`);
+    }
+  } else if (!bgMode) {
+    /**
+     * 后台模式关 = 窗口必须正常显示。
+     *
+     * 同样要**主动 restore**：开关是刚关的，但窗口可能还停在屏幕外
+     * （看门狗在关开关之前 park 的）。只喊一句"保持正常显示"是骗自己。
+     */
+    try {
+      const { restoreEnvWindow } = await import('./fox-window.js');
+      if (restoreEnvWindow(name)) console.log(`  🪟 ${name} 的窗口已拉回屏幕（后台模式已关闭）`);
+      else console.log(`  🪟 ${name} 的窗口保持正常显示（后台模式已关闭）`);
+    } catch (_) {
+      console.log(`  🪟 ${name} 的窗口保持正常显示（后台模式已关闭）`);
+    }
+  } else if (opts.minimize) {
     try {
       const { minimizeEnvWindow } = await import('./fox-window.js');
       if (minimizeEnvWindow(name)) console.log(`  🗕 已把 ${name} 的窗口缩到任务栏（只读任务，不挡屏幕）`);
     } catch (_) { /* 缩不了不影响任务 */ }
+  } else {
+    try {
+      // ensureParked：park 完复查再 park（Firefox 启动后会把窗口摆回屏幕中间，盖掉刚 park 的位置）
+      const { ensureParked } = await import('./fox-window.js');
+      if (await ensureParked(name)) console.log(`  🅿️ 已把 ${name} 的窗口停到屏幕外（不挡你操作，点击照常）`);
+      else console.log(`  ⚠️ ${name} 窗口没能停到屏幕外（可能已被关闭），任务继续`);
+    } catch (_) { /* 停不了不影响任务 */ }
   }
   return { page, name, context: null, browser: null };
 }

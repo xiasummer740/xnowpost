@@ -38,6 +38,65 @@ export function formatDuration(ms) {
   return `${h} 小时 ${m % 60} 分`;
 }
 
+/*
+ * 下面几个是「给普通人看」的展示层（2026-11-29 用户口径：
+ * 「作为小白普通人来讲，我看不懂」）。formatDuration 保持秒级精度不改
+ * （排障、单测还在用它），人话版单独一层，只影响界面文字，日志原文一个字不动。
+ */
+
+/** 耗时说人话：`2 分 36 秒` → `3 分钟`（精确到秒只会让人自己换算） */
+export function humanDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const s = Math.round(ms / 1000);
+  if (s < 10) return '几秒';
+  if (s < 60) return `${s} 秒`;
+  const m = s / 60;
+  if (m < 60) return `${Math.round(m)} 分钟`;
+  const h = Math.floor(m / 60);
+  const r = Math.round(m % 60);
+  return r ? `${h} 小时 ${r} 分` : `${h} 小时`;
+}
+
+/**
+ * 把调度器打的机器味标题翻成人话。
+ * `批量 · 账号 INS10（3/3）` → `批量生成 · INS10（3 个号的第 3 个）`
+ * `启动 / 配置（不属于任何一轮任务）` → `应用启动 · 开机配置`
+ */
+export function friendlyTitle(title) {
+  const t = String(title || '').trim();
+  const m = t.match(/^批量\s*·\s*账号\s*(\S+?)\s*[（(]\s*(\d+)\s*\/\s*(\d+)\s*[）)]$/);
+  if (m) return `批量生成 · ${m[1]}（${m[3]} 个号的第 ${m[2]} 个）`;
+  const one = t.match(/^批量\s*·\s*账号\s*(\S+)$/);
+  if (one) return `批量生成 · ${one[1]}`;
+  if (/^启动\s*\/\s*配置/.test(t)) return '应用启动 · 开机配置';
+  return t;
+}
+
+/** 花费说人话：`¥0.0324` 没人读得下去 */
+export function costText(cost) {
+  const n = Number(cost) || 0;
+  if (!n) return '';
+  if (n < 0.01) return '不到 1 分钱';
+  return `¥${n.toFixed(2)}`;
+}
+
+/**
+ * 顶部那一条「今天到底怎么样」：跑了几轮、几成几败。
+ * `pre`（启动/配置组）不算任务，单独计成 misc。
+ */
+export function summarizeRuns(runs) {
+  const all = Array.isArray(runs) ? runs : [];
+  const tasks = all.filter((r) => !r.pre);
+  const count = (k) => tasks.filter((r) => r.result === k).length;
+  return {
+    total: tasks.length,
+    success: count('success'),
+    error: count('error'),
+    unknown: count('unknown'),
+    misc: all.length - tasks.length,
+  };
+}
+
 /** 从一轮的日志行里抽出摘要 */
 function summarize(run) {
   const lines = run.lines;

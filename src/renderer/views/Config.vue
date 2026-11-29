@@ -285,6 +285,8 @@
         <div class="x-spacer"></div>
       </div>
       <div class="x-card-body">
+        <!-- 后台模式开关已移到**首页顶栏**（2026-11-15 祥哥「放到首页这里来」）——
+             同一个动作只留一个入口。配置字段 backgroundMode 由首页那个开关维护。 -->
         <div class="x-field">
           <span class="x-label"><b>开场镜</b></span>
           <div class="switch-line">
@@ -421,11 +423,27 @@
         <h2>网络节点</h2>
         <span class="x-hint">内置代理内核，粘一条链接就行</span>
         <div class="x-spacer"></div>
+        <span v-if="proxy.sk5Count" class="x-tag warn">SK5 接管中</span>
         <span v-if="proxy.running" class="x-tag ok">内核运行中</span>
         <span v-else-if="proxy.configured" class="x-tag warn">内核未启动</span>
         <span v-else class="x-tag danger">未配置</span>
       </div>
       <div class="x-card-body">
+        <!-- 2026-11-20：SK5 清单非空时内核走多节点，这张卡存的单节点根本不进配置。
+             以前这里照样显示「已保存并生效 + 出口 IP」（其实是 SK5 台账的 IP），会骗人。 -->
+        <div v-if="proxy.sk5Count" class="x-tip warn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4l9 16H3z" />
+            <path d="M12 10v4.5" />
+            <path d="M12 17.6h.01" />
+          </svg>
+          <span>
+            现在由 <b>SK5 接管出口</b>：清单 {{ proxy.sk5Count }} 条、已分配 {{ proxy.sk5Assigned }} 个环境，一个环境走一条 SK5。
+            <b>这张卡上保存的单节点不会生效</b>，也不会被拿去测出口（下面那些 IP 都是 SK5 台账的）。
+            要用单节点：先去「SK5 分配」页点「清空清单与台账」，再回来保存并测试。
+            <button class="x-mini" type="button" @click="gotoSk5">去 SK5 分配</button>
+          </span>
+        </div>
         <div class="x-field wide-act">
           <span class="x-label"><b>节点链接</b></span>
           <textarea
@@ -445,13 +463,13 @@
         <div class="x-field wide-act">
           <span class="x-label">
             <b>当前状态</b>
-            <span v-if="proxy.exitIp" class="x-tag ok">出口正常</span>
+            <span v-if="proxy.exitIp" class="x-tag ok">{{ proxy.sk5Count ? 'SK5 出口在跑' : '出口正常' }}</span>
             <span v-else-if="proxy.configured" class="x-tag warn">出口未测通</span>
             <span v-else class="x-tag mute">还没节点</span>
           </span>
           <div class="stack">
             <span class="res-line">{{ proxy.describe }}</span>
-            <span v-if="proxy.exitIp" class="res-line ok">出口 IP：{{ proxy.exitIp }}</span>
+            <span v-if="proxy.exitIp" class="res-line ok">出口 IP：{{ proxy.exitIp }}<span v-if="proxy.sk5Count" class="x-hint">（SK5 台账的出口，不是这张卡上那条链接的）</span></span>
             <span v-if="proxyMsg" class="res-line" :class="proxyMsgKind">{{ proxyMsg }}</span>
           </div>
           <div class="x-actions">
@@ -567,6 +585,66 @@
       </div>
     </section>
 
+    <!-- ===== 定时与启动（2026-11-15 审计 P0-1） ===== -->
+    <section class="x-card">
+      <div class="x-card-head">
+        <span class="x-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="13" r="8" />
+            <path d="M12 9v4l2.5 1.5" />
+            <path d="M9 2.5h6" />
+          </svg>
+        </span>
+        <h2>定时与启动</h2>
+        <span class="x-hint">应用没开 = 定时不跑</span>
+        <div class="x-spacer"></div>
+      </div>
+      <div class="x-card-body">
+        <div class="x-field">
+          <span class="x-label"><b>开机自启</b></span>
+          <div class="switch-line">
+            <div
+              class="x-switch"
+              :class="{ on: form.autoStart !== false }"
+              role="switch"
+              :aria-checked="form.autoStart !== false"
+              @click="form.autoStart = form.autoStart === false"
+            ><i></i></div>
+            <span class="switch-text">{{ form.autoStart !== false ? '登录后自动在托盘启动（不弹窗口）' : '不自动启动 —— 关机/重启后定时任务不会跑' }}</span>
+          </div>
+        </div>
+
+        <div class="x-field">
+          <span class="x-label">
+            <b>补跑错过</b>
+            <span class="x-tag mute">可选</span>
+          </span>
+          <div class="switch-line">
+            <div
+              class="x-switch"
+              :class="{ on: form.catchUpMissed === true }"
+              role="switch"
+              :aria-checked="form.catchUpMissed === true"
+              @click="form.catchUpMissed = form.catchUpMissed !== true"
+            ><i></i></div>
+            <span class="switch-text">{{ form.catchUpMissed === true ? '启动时补跑今天错过（过点 5 分钟以上、12 小时内）的任务' : '不补跑（错过的就跳过）' }}</span>
+          </div>
+        </div>
+
+        <div class="x-tip">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 11v5.5" />
+            <path d="M12 7.6h.01" />
+          </svg>
+          <span>
+            调度器是应用的一部分：应用关掉，定时任务就不跑。开机自启让它随登录自动起来（托盘里待着，不弹窗口）；
+            补跑只补「今天已过点、且当天没有任何记录」的任务，半夜的任务拖太久（超过 12 小时）不会补。
+          </span>
+        </div>
+      </div>
+    </section>
+
     <!-- ===== 采集账号 ===== -->
     <section class="x-card">
       <div class="x-card-head">
@@ -595,6 +673,14 @@
               <option value="youtube">YouTube</option>
               <option value="x">X (Twitter)</option>
             </select>
+            <!-- 用户名：Instagram / 小红书 这类平台**必须靠它**打开你的主页（分析页不给 handle）。
+                 TikTok 有它更稳（Studio 分析页也不显示 @handle，靠登录后自动写回）。 -->
+            <input
+              v-model="acc.username"
+              :placeholder="acc.platform === 'tiktok' ? '用户名（可留空，登录后自动填）' : '用户名（必填，如 xnow.official）'"
+              class="x-input acc-user"
+              :class="{ need: needUsername(acc) }"
+            />
             <select v-model="acc.bitEnvId" class="x-select acc-env">
               <option value="">未指定环境</option>
               <option v-for="p in foxProfiles" :key="p.name" :value="p.name">
@@ -707,10 +793,17 @@
 
 <script setup>
 import { reactive, ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useAppStore } from '../stores/app.js'
 
 const store = useAppStore()
 const form = reactive({
+  // 后台模式：跑任务时把浏览器窗口停到屏幕外，不影响电脑使用（2026-11-14 用户要求）
+  backgroundMode: true,
+  // 开机自启（默认开：应用没开 = 定时不跑；2026-11-15 审计 P0-1）
+  autoStart: true,
+  // 启动时补跑今天错过的任务（默认关，用户明确打开才补）
+  catchUpMissed: false,
   deepseekApiKey: '',
   // 文案模型 / 输出上限（空 / 0 = 用代码里的默认 deepseek-chat、4096）
   deepseekModel: '',
@@ -742,11 +835,16 @@ const foxLoadError = ref('')
 // ── 网络节点（内置 xray 内核，2026-10-28）──────────────────────────────
 // 用户口径：「软件要给到其它用户使用，用户都是小白……用户只有一个 vless:// 节点」
 // 所以这一块只有一个动作：粘链接 → 保存并测试 → 看到绿色出口 IP 就算配好了。
-const proxy = reactive({ configured: false, running: false, describe: '未配置', exitIp: '' })
+const proxy = reactive({ configured: false, running: false, describe: '未配置', exitIp: '', sk5Count: 0, sk5Assigned: 0 })
 const proxyInput = ref('')
 const proxyBusy = ref(false)
 const proxyMsg = ref('')
 const proxyMsgKind = ref('mute')
+
+const router = useRouter()
+function gotoSk5() {
+  router.push('/sk5')
+}
 
 async function loadProxyStatus() {
   try {
@@ -756,6 +854,9 @@ async function loadProxyStatus() {
     proxy.running = !!s.running
     proxy.describe = s.describe || '未配置'
     proxy.exitIp = s.exitIp || ''
+    // SK5 清单非空 = 内核走多节点，这张卡的单节点不生效（engine.js 的 useMulti 同判据）
+    proxy.sk5Count = Number(s?.sk5?.count) || 0
+    proxy.sk5Assigned = Array.isArray(s?.sk5?.slots) ? s.sk5.slots.length : 0
     // 节点已配置但输入框还空着 → 回填（方便用户改了再存，不用去翻原链接文件）
     if (s.url && !proxyInput.value) proxyInput.value = s.url
   } catch (e) {
@@ -785,6 +886,15 @@ async function saveProxyNode() {
     proxy.running = true
     proxy.describe = r.describe || proxy.describe
     proxy.exitIp = r.exitIp || ''
+    if (r.takeover?.active) {
+      // 内核实际走 SK5，这条单节点没进配置 —— 不许报"已生效"
+      proxy.sk5Count = r.takeover.count
+      proxy.sk5Assigned = r.takeover.assigned
+      proxyMsg.value = '⚠️ ' + (r.warning || r.takeover.message || '单节点没生效：SK5 清单正在接管出口')
+      proxyMsgKind.value = 'warn'
+      loadProxyStatus()
+      return
+    }
     proxyMsg.value = r.exitIp
       ? `✅ 已保存并生效，出口 IP：${r.exitIp}`
       : `⚠️ 已保存，但没测到出口 IP：${r.probeError || '未知原因'}（点「重启内核」再试）`
@@ -964,7 +1074,9 @@ function validate() {
   if (form.siliconflowApiKey && !isMaskValue('siliconflow', form.siliconflowApiKey) && form.siliconflowApiKey.length < 8) {
     validationErrors.siliconflowApiKey = 'API Key 长度不足，请检查'
   }
-  if (form.tgBotToken && !/^\d+:[\w-]+$/.test(form.tgBotToken)) {
+  // 掩码值（123456******abcd）不是真 Token，必须跳过格式校验，
+  // 否则「已配置」的号每次保存都被这条拦住 → token 永远存不进去（2026-11-29 修）
+  if (form.tgBotToken && !isMaskValue('tgBotToken', form.tgBotToken) && !/^\d+:[\w-]+$/.test(form.tgBotToken)) {
     validationErrors.tgBotToken = 'Token 格式应为 123456:ABC-DEF...'
   }
   if (form.pexelsApiKey && form.pexelsApiKey.length < 10) {
@@ -1032,7 +1144,18 @@ async function pickMaterials() {
 }
 
 function addAccount() {
-  form.accounts.push({ name: '', platform: 'tiktok', bitEnvId: '' })
+  form.accounts.push({ name: '', platform: 'tiktok', bitEnvId: '', username: '' })
+}
+
+/**
+ * 这个平台的账号是不是"必须填用户名"。
+ * Instagram / 小红书 / X 的采集器要靠 handle 打开账号主页；
+ * TikTok 有登录后自动写回的兜底，留空也能跑。
+ */
+function needUsername(acc) {
+  if (!acc) return false
+  const p = String(acc.platform || 'tiktok')
+  return p !== 'tiktok' && !String(acc.username || '').trim()
 }
 
 function removeAccount(i) {
@@ -1225,6 +1348,9 @@ function restartApp() {
 }
 .acc-name { flex: 2 1 0; min-width: 88px; }
 .acc-platform { flex: 1 1 0; min-width: 96px; }
+.acc-user { flex: 1.5 1 0; min-width: 96px; }
+/* 该填没填：只加一圈警告色描边，不报红（红只表示失败） */
+.acc-user.need { border-color: rgba(245, 165, 36, .55); }
 .acc-env { flex: 1.4 1 0; min-width: 92px; }
 .acc-foot { padding: 10px 0 2px; }
 .x-mini.del { color: var(--text-3); }

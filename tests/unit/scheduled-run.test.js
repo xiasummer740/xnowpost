@@ -146,6 +146,22 @@ test('buildRunRecord：逐号结论落进 accounts，脏数据被清洗（首页
   assert.deepEqual(buildRunRecord({}).accounts, [], '没传就是空数组，不要 undefined');
 });
 
+// 用户 2026-11-03：「还有其它账号呢，什么状态也没说呀」——只存 accounts 时，
+// 「01/02/03 是没让它跑，还是跑了记录丢了」在界面上无法区分。所以记录要存 planned。
+test('buildRunRecord：planned 落进记录（去重、去空、截断），界面靠它把缺的号灰着列出来', () => {
+  const rec = buildRunRecord({
+    job: { id: 26, label: '养号', mode: 'warmup' },
+    accounts: [{ env: 'TK04', level: 'ok', text: '✅ TK04 看了 40 条' }],
+    planned: ['TK01', 'TK02', ' TK01 ', '', null, 'TK03'],
+    date: '2026-11-03',
+  });
+  assert.deepEqual(rec.planned, ['TK01', 'TK02', 'TK03']);
+  assert.equal(rec.accounts.length, 1);
+  assert.deepEqual(buildRunRecord({}).planned, [], '没传就是空数组');
+  // 超长环境名截断，别让一个脏字段把记录撑大
+  assert.deepEqual(buildRunRecord({ planned: ['T'.repeat(40)] }).planned, ['T'.repeat(12)]);
+});
+
 test('runRecordFileName：按名字排序 = 按时间排序，且带任务 id', () => {
   const mk = (ms) => buildRunRecord({ job: { id: 7 }, startedAtMs: ms, date: '2026-10-19' });
   const a = runRecordFileName(mk(Date.parse('2026-10-19T00:30:00+08:00')));

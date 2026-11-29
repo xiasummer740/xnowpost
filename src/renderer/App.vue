@@ -32,52 +32,87 @@
       </div>
 
       <nav>
-        <router-link to="/" class="nav-item" :class="{ active: $route.path === '/' }">
-          <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5" /><path d="M5 10v10h14V10" /></svg>
-          首页
-        </router-link>
-        <router-link to="/accounts" class="nav-item" :class="{ active: $route.path === '/accounts' }">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>
-          账号
-        </router-link>
-        <router-link to="/envs" class="nav-item" :class="{ active: $route.path === '/envs' }">
-          <svg viewBox="0 0 24 24">
-            <rect x="3" y="4" width="18" height="16" rx="2" />
-            <path d="M3 9h18M7.5 6.5h.01M10.5 6.5h.01" />
-          </svg>
-          环境
-        </router-link>
-        <router-link to="/config" class="nav-item" :class="{ active: $route.path === '/config' }">
-          <svg viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1 2 2 0 1 1-4 0 1.6 1.6 0 0 0-2.7-1.1l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15a2 2 0 1 1 0-4 1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6a2 2 0 1 1 4 0 1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 11a2 2 0 1 1 0 4z" />
-          </svg>
-          配置
-        </router-link>
-        <router-link to="/history" class="nav-item" :class="{ active: $route.path === '/history' }">
-          <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg>
-          历史
-        </router-link>
-        <router-link to="/report" class="nav-item" :class="{ active: $route.path === '/report' }">
-          <svg viewBox="0 0 24 24"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2" /></svg>
-          日报
-        </router-link>
-        <router-link to="/schedule" class="nav-item" :class="{ active: $route.path === '/schedule' }">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></svg>
-          定时
-        </router-link>
-        <router-link to="/logs" class="nav-item" :class="{ active: $route.path === '/logs' }">
-          <svg viewBox="0 0 24 24"><path d="M6 3h9l3 3v15H6z" /><path d="M9 9h6M9 13h6M9 17h4" /></svg>
-          日志
-        </router-link>
-        <router-link to="/assistant" class="nav-item" :class="{ active: $route.path === '/assistant' }">
-          <svg viewBox="0 0 24 24">
-            <path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9z" />
-            <path d="M18 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z" />
-          </svg>
-          AI 助手
-        </router-link>
+        <!-- 三组：每天要用的 / 看结果的 / 一次性设置完的。11 项平铺时找东西靠扫，分组后一眼定位 -->
+        <div class="nav-group">
+          <span class="nav-group-title">工作台</span>
+          <router-link to="/" class="nav-item" :class="{ active: $route.path === '/' }">
+            <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5" /><path d="M5 10v10h14V10" /></svg>
+            首页
+          </router-link>
+          <router-link to="/accounts" class="nav-item" :class="{ active: $route.path === '/accounts' }">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>
+            账号
+          </router-link>
+          <router-link to="/schedule" class="nav-item" :class="{ active: $route.path === '/schedule' }">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></svg>
+            定时
+          </router-link>
+        </div>
+
+        <div class="nav-group">
+          <span class="nav-group-title">数据</span>
+          <router-link to="/report" class="nav-item" :class="{ active: $route.path === '/report' }">
+            <svg viewBox="0 0 24 24"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2" /></svg>
+            日报
+          </router-link>
+          <router-link to="/history" class="nav-item" :class="{ active: $route.path === '/history' }">
+            <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg>
+            历史
+          </router-link>
+          <router-link to="/logs" class="nav-item" :class="{ active: $route.path === '/logs' }">
+            <svg viewBox="0 0 24 24"><path d="M6 3h9l3 3v15H6z" /><path d="M9 9h6M9 13h6M9 17h4" /></svg>
+            日志
+          </router-link>
+        </div>
+
+        <div class="nav-group">
+          <span class="nav-group-title">基础</span>
+          <!-- 「环境」同时管着 /sk5（页内第二个 tab），所以两条路径都算选中 -->
+          <router-link
+            to="/envs"
+            class="nav-item"
+            :class="{ active: $route.path === '/envs' || $route.path === '/sk5' }"
+          >
+            <svg viewBox="0 0 24 24">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M3 9h18M7.5 6.5h.01M10.5 6.5h.01" />
+            </svg>
+            环境
+          </router-link>
+          <router-link to="/platforms" class="nav-item" :class="{ active: $route.path === '/platforms' }">
+            <svg viewBox="0 0 24 24">
+              <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+              <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+              <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
+              <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
+            </svg>
+            平台
+          </router-link>
+          <router-link to="/config" class="nav-item" :class="{ active: $route.path === '/config' }">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1 2 2 0 1 1-4 0 1.6 1.6 0 0 0-2.7-1.1l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15a2 2 0 1 1 0-4 1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6a2 2 0 1 1 4 0 1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 11a2 2 0 1 1 0 4z" />
+            </svg>
+            配置
+          </router-link>
+          <router-link to="/assistant" class="nav-item" :class="{ active: $route.path === '/assistant' }">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9z" />
+              <path d="M18 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z" />
+            </svg>
+            AI 助手
+          </router-link>
+        </div>
       </nav>
+
+      <button class="jump-btn" type="button" @click="openPalette">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="m16 16 4.5 4.5" />
+        </svg>
+        快速跳转
+        <kbd>Ctrl K</kbd>
+      </button>
 
       <div class="sidebar-footer">
         <span class="status-dot" :class="store.status.configured ? 'online' : 'offline'"></span>
@@ -92,6 +127,9 @@
     <main class="content">
       <router-view />
     </main>
+
+    <!-- 全局命令面板（Ctrl+K）：12 个页面一搜就到，不用在侧栏里找 -->
+    <CommandPalette ref="palette" />
 
     <!-- 新手指引 -->
     <div v-if="showGuide" class="modal-overlay" @click.self="closeGuide">
@@ -165,10 +203,23 @@
 
 <script setup>
 import { useAppStore } from './stores/app.js';
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { version as pkgVersion } from '../../package.json';
+import CommandPalette from './components/CommandPalette.vue';
 
 const store = useAppStore();
+
+// 命令面板：侧栏那个「快速跳转」按钮和 Ctrl+K 都走这里
+const palette = ref(null);
+function openPalette() {
+  palette.value?.toggle?.();
+}
+function onGlobalKey(e) {
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+    e.preventDefault();
+    openPalette();
+  }
+}
 // 版本号：pkgVersion 是 Vite **构建时内联**的常量，一旦打包时忘了重建前端，
 // 界面就会一直显示上一次构建的旧号（实际发生过：装的是 1.3.2，侧边栏写着 1.3.1）。
 // 所以优先用主进程运行时真实版本 app.getVersion()，它永远等于安装包版本。
@@ -179,6 +230,9 @@ onMounted(async () => {
     if (c && c.appVersion) version.value = c.appVersion;
   } catch (_) { /* 拿不到就用构建期版本兜底 */ }
 });
+onMounted(() => window.addEventListener('keydown', onGlobalKey, true));
+onUnmounted(() => window.removeEventListener('keydown', onGlobalKey, true));
+
 const isElectron = ref(!!window.xnowpost);
 const isDev = ref(window.xnowpost?.isDev ?? false);
 function retryCheck() {
@@ -339,16 +393,25 @@ onMounted(async () => {
   border-radius: 4px;
   letter-spacing: 0.4px;
 }
-nav { display: flex; flex-direction: column; gap: 2px; }
+/* 三组导航：组之间留 14px、组内 2px，靠留白分组不靠分割线 */
+nav { display: flex; flex-direction: column; gap: 14px; }
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  color: var(--text-3);
+  padding: 0 10px 3px;
+}
 .nav-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
+  padding: 7px 10px;
   border-radius: var(--r-sm);
   color: var(--text-2);
   text-decoration: none;
-  font-size: 13.5px;
+  font-size: 13px;
   position: relative;
   transition: background 0.16s, color 0.16s;
 }
@@ -378,8 +441,35 @@ nav { display: flex; flex-direction: column; gap: 2px; }
   border-radius: 0 3px 3px 0;
   background: var(--brand-grad);
 }
-.sidebar-footer {
+/* 「快速跳转」钉在侧栏底部（替代原来 11 项里找东西的做法） */
+.jump-btn {
   margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--stroke-2);
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.16s, color 0.16s;
+}
+.jump-btn:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); }
+.jump-btn svg { width: 15px; height: 15px; flex: 0 0 15px; }
+.jump-btn kbd {
+  margin-left: auto;
+  font-family: inherit;
+  font-size: 10.5px;
+  border: 1px solid var(--stroke-2);
+  border-radius: 4px;
+  padding: 0 4px;
+  color: var(--text-3);
+}
+.sidebar-footer {
+  margin-top: 10px;
   padding: 10px 8px;
   border-top: 1px solid var(--stroke);
   font-size: 12px;

@@ -46,6 +46,10 @@ export function classifyLevel(level, message) {
   // 没有表情前缀时，只认明确表示失败的写法（`失败：`/`Error:`/`FAILED`…），
   // 别用裸「失败」「超时」——它们经常出现在正常行的括号/从句里。
   if (/失败[:：]|FAILED|FATAL|Error:|Exception:|timed out/i.test(m)) return 'error';
+  // 调度器日志没有级别标签，失败只体现在用词上（⏱️ 超时 / ⏱️ … 未确认 / 按失败处理）。
+  // 注意 ⏱️ 本身**不是**失败标记：它同时用于「闹钟触发」「补跑开始」这类正常行（2026-11-29 修）。
+  // `超时预算 1800s` 是任务开始行里的配额说明，不是超时 —— 用负向前瞻排除掉。
+  if (/超时(?!预算)|未确认|按失败处理/.test(m)) return 'error';
   if (/警告|重试|未配置|未确认/.test(m)) return 'warning';
   if (/完成！|已发布|已公开/.test(m)) return 'success';
   return 'info';

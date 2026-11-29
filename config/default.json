@@ -7,7 +7,7 @@
   "image": {
     "width": 1080,
     "height": 1920,
-    "model": "flux",
+    "model": "Kwai-Kolors/Kolors",
     "retries": 3,
     "retryDelay": 2000
   },
@@ -61,3 +61,4 @@
     "maskPromoCode": true
   }
 }
+

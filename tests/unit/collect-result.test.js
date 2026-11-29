@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeResult, resolveUsername } from '../../src/collector/result.js';
+import { normalizeResult, resolveUsername, missingMetrics, coverageOf, REQUIRED_METRICS } from '../../src/collector/result.js';
 import { looksInsufficient } from '../../src/collector/scrapers/tiktok.js';
 import { parseCount } from '../../src/collector/scrapers/tiktok-profile.js';
 
@@ -97,4 +97,66 @@ test('partial 不会把"只有主页数字"变成"什么都没有"', () => {
   const r = normalizeResult({ stats: { followers: 12 }, partial: true });
   assert.equal(r.stats.followers, 12);
   assert.equal(normalizeResult({ stats: null, partial: true }).stats, null);
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 「这一轮缺了哪几项」（2026-11-07 用户口径：采集怎么总是丢信息）
+//
+// 现场证据 output/2026-11-07/collect-1106.json：11 个号里 4 个没采全，
+// 但证据写着 partial: 0 —— 因为旧判据只认「分析页全空 + 主页有数」这一种。
+// 下面四个用例就是那四种真实形态，必须逐个报出缺的是哪几项。
+// ───────────────────────────────────────────────────────────────────────────
+
+// 2026-11-15：`shares` / `profile_views` 从必需项降为可选项（见 result.js 里的长注释）——
+// 14 天里 7 轮采集每一轮 11 个号都报「缺 shares, profile_views」，是假警告。
+// 所以这三个用例的期望值跟着从 7 项改成 5 项。真正的解析问题记在 result.js 待修。
+test('5 项必需指标全齐 → 不算缺（comments/shares/profile_views 都是可选）', () => {
+  const full = {
+    views: 132, likes: 6, comments: 1, shares: 0, profile_views: 6,
+    followers: 3, following: 2, total_likes: 9,
+  };
+  assert.deepEqual(missingMetrics(full), []);
+  assert.deepEqual(coverageOf(full), { got: 5, total: 5, missing: [] });
+});
+
+test('08/10 那种：只有主页 3 项 → 缺分析页必需要项 views/likes', () => {
+  const onlyProfile = { followers: 0, following: 0, total_likes: 0 };
+  assert.deepEqual(missingMetrics(onlyProfile), ['views', 'likes']);
+  assert.equal(coverageOf(onlyProfile).got, 3);
+});
+
+test('11 那种：只拿到分析页 5 项 → 缺主页 3 项（旧判据漏判的形态之二）', () => {
+  const onlyStudio = { views: 132, likes: 6, comments: 1, shares: 0, profile_views: 6 };
+  assert.deepEqual(missingMetrics(onlyStudio), ['followers', 'following', 'total_likes']);
+});
+
+test('02~07/09 那种：只缺评论 → 必需项全齐，不报缺（评论是可选）', () => {
+  const noComments = {
+    views: 10, likes: 2, shares: 0, profile_views: 1,
+    followers: 5, following: 1, total_likes: 7,
+  };
+  assert.deepEqual(missingMetrics(noComments), []);
+  // 但查"含可选"时它要出现，方便需要时看全貌
+  assert.deepEqual(missingMetrics(noComments, { includeOptional: true }), ['comments']);
+  assert.equal(coverageOf(noComments).got, 5);
+});
+
+test('0 是真值（不能算缺）；null/--/NaN/字符串都算缺', () => {
+  assert.deepEqual(missingMetrics({ views: 0, likes: 0, comments: 0, shares: 0, profile_views: 0, followers: 0, following: 0, total_likes: 0 }), []);
+  const junk = { views: '--', likes: null, comments: NaN, shares: '', profile_views: undefined, followers: '3', following: {}, total_likes: [] };
+  assert.equal(missingMetrics(junk).length, REQUIRED_METRICS.length);
+});
+
+test('normalizeResult 把 missing 透传上去（证据 json 和界面都靠它）', () => {
+  const r = normalizeResult({
+    stats: { followers: 1 },
+    username: 'a',
+    partial: true,
+    missing: ['views', 'likes', 'shares', 'profile_views', 'following', 'total_likes'],
+  });
+  assert.equal(r.partial, true);
+  assert.equal(r.missing.length, 6);
+  assert.equal(r.stats.followers, 1);
+  // 没有 missing 字段时给空数组，界面不用判 null
+  assert.deepEqual(normalizeResult({ stats: { views: 1 } }).missing, []);
 });

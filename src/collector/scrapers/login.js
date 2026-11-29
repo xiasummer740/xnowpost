@@ -61,14 +61,67 @@ export function readPageText() {
   };
 }
 
+// evaluate 空结果的重试策略：页面正在跳转 / 控制通道刚就绪时，一次空读很常见，
+// 立刻重试一次（1.5 秒后）基本都能拿到，比整轮白跑一个号便宜得多。
+const READ_RETRY_TIMES = 1;
+const READ_RETRY_DELAY_MS = 1500;
+
+/** evaluate 的结果是不是一份可用的页面快照（FoxProfile 偶尔回空对象/undefined） */
+export function isUsableSnapshot(raw) {
+  return Boolean(raw) && typeof raw === 'object' && Array.isArray(raw.lines);
+}
+
+async function pausePage(page, ms) {
+  try {
+    if (page && typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(ms);
+      return;
+    }
+  } catch (_) { /* 等待失败不影响重试本身 */ }
+  await new Promise((r) => setTimeout(r, ms));
+}
+
 /**
  * 读取仪表盘页面并做登录/加载检查
  * @param {import('playwright').Page} page
  * @param {string} platform 平台名，用于报错信息
+ * @param {{retries?: number, retryDelayMs?: number}} [opts]
  */
-export async function readDashboard(page, platform) {
-  const raw = await page.evaluate(readPageText);
-  const state = detectLoginState({ url: raw.url, title: raw.title, text: raw.lines.join('\n') });
+export async function readDashboard(page, platform, opts = {}) {
+  const tag = platform || '页面';
+  const retries = Number.isInteger(opts.retries) ? Math.max(0, opts.retries) : READ_RETRY_TIMES;
+  const delay = Number.isFinite(opts.retryDelayMs) ? Math.max(0, opts.retryDelayMs) : READ_RETRY_DELAY_MS;
+
+  // 2026-11-03 事故：foxpw.evaluate() 是 `d?.result`，FoxProfile 的 /page/evaluate
+  // 只要响应里没有 result（页面正在跳转 / 控制通道刚就绪 / 脚本内部抛错被吞）就返回 undefined，
+  // 于是下一行 raw.url 直接炸成 `Cannot read properties of undefined (reading 'url')`，
+  // 日志里完全看不出是"读页面失败"还是"页面结构变了"。这里判空 → 重试 → 仍空则说人话。
+  let raw = null;
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      console.log(`  ⚠️ ${tag} 页面读取为空，${Math.round(delay / 100) / 10} 秒后重试第 ${attempt} 次（页面可能正在跳转）...`);
+      await pausePage(page, delay);
+    }
+    try {
+      const snapshot = await page.evaluate(readPageText);
+      lastError = null;
+      if (isUsableSnapshot(snapshot)) {
+        raw = snapshot;
+        break;
+      }
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  if (!raw) {
+    const why = lastError
+      ? `evaluate 报错：${lastError.message || lastError}`
+      : 'evaluate 没返回结果（页面正在跳转或控制通道刚就绪）';
+    throw new Error(`${tag} 页面读取为空：${why}。这不是页面结构变化，本账号本次不返回任何指标`);
+  }
+
+  const state = detectLoginState({ url: raw.url, title: raw.title, text: (raw.lines || []).join('\n') });
   if (state.loggedOut) {
     throw new Error(`${platform} 未登录：${state.reason}。为避免编造数据，本次不返回任何指标，请先在该比特环境中登录账号`);
   }

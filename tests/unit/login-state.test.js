@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'fs-extra';
 import path from 'path';
 import os from 'os';
-import { checkLogin, checkLogins, cookieDbFor, resolveEnvs, allConfigEnvs, describeLogin, SESSION_COOKIES } from '../../src/login-state.js';
+import { checkLogin, checkLogins, cookieDbFor, resolveEnvs, allConfigEnvs, describeLogin, SESSION_COOKIES, PLATFORM_COOKIES, platformFromEnvName, dropMissingAccounts } from '../../src/login-state.js';
 
 let TMP;
 before(async () => {
@@ -15,7 +15,7 @@ after(async () => {
 });
 
 /** 造一个 moz_cookies 表只有一个 name 列的假库（够 precheck 用） */
-async function fakeDb(env, cookieNames) {
+async function fakeDb(env, cookieNames, host = '.tiktok.com') {
   const { DatabaseSync } = await import('node:sqlite');
   const dir = path.join(TMP, env);
   await fs.ensureDir(dir);
@@ -24,7 +24,7 @@ async function fakeDb(env, cookieNames) {
   const db = new DatabaseSync(file);
   db.exec('CREATE TABLE moz_cookies (name TEXT, host TEXT)');
   const ins = db.prepare('INSERT INTO moz_cookies (name, host) VALUES (?, ?)');
-  for (const n of cookieNames) ins.run(n, '.tiktok.com');
+  for (const n of cookieNames) ins.run(n, host);
   db.close();
   return file;
 }
@@ -49,7 +49,7 @@ describe('登录态预检', () => {
     const r = await checkLogin('TK02', { dir: path.join(TMP, 'TK02') });
     assert.equal(r.state, 'out');
     assert.equal(r.session, 0);
-    assert.match(r.note, /没有 sessionid/);
+    assert.match(r.note, /没有登录 session/);
   });
 
   test('库不存在 → unknown（不能误判成未登录，会误杀任务）', async () => {
@@ -93,6 +93,50 @@ describe('登录态预检', () => {
     assert.match(describeLogin({ env: 'TK02', state: 'out', note: 'x' }), /未登录/);
     assert.match(describeLogin({ env: 'TK03', state: 'unknown', note: '占用' }), /未知/);
   });
+
+  /**
+   * YouTube（2026-11-15 加）：cookie 在 `.youtube.com` / `.google.com`，
+   * 登录态看 SID / __Secure-1PSID 那一套。
+   * 以前预检只查 `%tiktok%` → YT01 已登录也会被判「没有任何 TikTok cookie」→ 定时发布整轮跳过。
+   */
+  test('YouTube 环境：按 .youtube.com 的 SID 判已登录（不能再拿 TikTok 的 sessionid 找）', async () => {
+    await fakeDb('YT01', ['SID', '__Secure-1PSID', 'PREF'], '.youtube.com');
+    const r = await checkLogin('YT01', { dir: path.join(TMP, 'YT01') });
+    assert.equal(r.state, 'in');
+    assert.equal(r.platform, 'youtube');
+    assert.equal(r.cookies, 3);
+  });
+
+  test('YouTube 环境：只有无关 google cookie → 未登录，且文案说 YouTube', async () => {
+    await fakeDb('YT02', ['NID', 'PREF'], '.google.com');
+    const r = await checkLogin('YT02', { dir: path.join(TMP, 'YT02') });
+    assert.equal(r.state, 'out');
+    assert.match(r.note, /YouTube/);
+  });
+
+  test('平台规则覆盖 6 个平台，且 YouTube 的登录 cookie 名不含 sessionid', () => {
+    assert.deepEqual(Object.keys(PLATFORM_COOKIES).sort(), ['facebook', 'instagram', 'tiktok', 'x', 'xiaohongshu', 'youtube']);
+    assert.equal(PLATFORM_COOKIES.youtube.session.includes('sessionid'), false);
+    assert.ok(PLATFORM_COOKIES.youtube.session.includes('SID'));
+    // host 必须覆盖 google.com —— YouTube 的部分 cookie 就落在那个域上
+    assert.ok(PLATFORM_COOKIES.youtube.hosts.some((h) => h.includes('google')));
+  });
+
+  test('platformFromEnvName：按前缀猜平台（纯数字 = TikTok 历史默认）', () => {
+    assert.equal(platformFromEnvName('YT01'), 'youtube');
+    assert.equal(platformFromEnvName('INS03'), 'instagram');
+    assert.equal(platformFromEnvName('TK07'), 'tiktok');
+    assert.equal(platformFromEnvName('01'), 'tiktok');
+    assert.equal(platformFromEnvName('XHS02'), 'xiaohongshu');
+    assert.equal(platformFromEnvName('FB01'), 'facebook');
+  });
+
+  test('环境名不规范（其实是 YouTube 的库）→ 换其它平台规则也能认出来', async () => {
+    await fakeDb('ACC01', ['SID', 'SAPISID'], '.youtube.com');
+    const r = await checkLogin('ACC01', { dir: path.join(TMP, 'ACC01') });
+    assert.equal(r.state, 'in');
+    assert.equal(r.platform, 'youtube');
+  });
 });
 
 describe('定时任务的账号 → 环境解析', () => {
@@ -130,4 +174,29 @@ describe('定时任务的账号 → 环境解析', () => {
     const envs = allConfigEnvs({ accounts: [{ name: '01', bitEnvId: 'TK01' }, { name: 'helper', bitEnvId: 'x' }] });
     assert.deepEqual(envs, ['TK01']);
   });
+});
+
+/**
+ * 2026-11-15 真机：祥哥删了 INS03/INS04/INS06（被平台要求验证），但定时里那条 18:10 养号
+ * 还写着这三个号 —— 下一轮会去开三个不存在环境、各失败一次白耗几分钟。
+ * 这里钉住"删掉的号要显式剔掉、并告诉调用方剔了谁"。
+ */
+test('dropMissingAccounts：配置里没有的账号剔掉，其余保留', () => {
+  const cfg = {
+    accounts: [
+      { name: '01', bitEnvId: 'TK01' },
+      { name: 'INS01', bitEnvId: 'INS01' },
+      { name: 'INS08', bitEnvId: 'INS08' },
+    ],
+  };
+  const r = dropMissingAccounts(['01', 'INS01', 'INS03', 'INS08'], cfg);
+  assert.deepEqual(r.kept, ['01', 'INS01', 'INS08']);
+  assert.deepEqual(r.dropped, ['INS03'], '删掉的号必须单独报出来，不能静默');
+});
+
+test('dropMissingAccounts：纯数字/大小写/空值都要兼容', () => {
+  const cfg = { accounts: [{ name: '02', bitEnvId: 'TK02' }, { name: 'INS09', bitEnvId: 'INS09' }] };
+  assert.deepEqual(dropMissingAccounts(['2', 'ins09', '', '  '], cfg).kept, ['2', 'ins09']);
+  assert.deepEqual(dropMissingAccounts([], cfg), { kept: [], dropped: [] });
+  assert.deepEqual(dropMissingAccounts(['INS02'], { accounts: [] }), { kept: [], dropped: ['INS02'] });
 });

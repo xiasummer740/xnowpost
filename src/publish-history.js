@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { markerFileFor, KNOWN_PLATFORMS } from './publish-marker.js';
 
 const ENV_IN_LOG = /打开指纹环境\s*(TK\d{2})/;
 const DATE_DIR = /^\d{4}-\d{2}-\d{2}$/;
@@ -68,16 +69,31 @@ export function scanPublishHistory(outputDir, opts = {}) {
 
     for (const session of sessions) {
       const dir = path.join(datePath, session);
-      const marker = path.join(dir, '.published');
-      if (!fs.existsSync(marker)) continue;
-
-      const meta = readJsonQuiet(marker) || {};
-      let at = meta.publishedAt || '';
-      if (!at) {
-        try { at = fs.statSync(marker).mtime.toISOString(); } catch { at = ''; }
+      /**
+       * 每条会话可能被**多个平台**发过，每个平台的标记是独立文件
+       * （`.published` / `.published-instagram.json`，见 `publish-marker.js`）。
+       *
+       * 老代码只读 `.published` → **Ins 发过的那条在这个历史列表里根本不出现**，
+       * 用户看到的就是"Ins 发布了但发布历史里没有"（2026-11-15 修平台隔离时发现）。
+       * 现在逐个平台收集，同一条会话发了两个平台就出两行。
+       */
+      const markers = [];
+      for (const p of KNOWN_PLATFORMS) {
+        const f = path.join(dir, markerFileFor(p));
+        if (fs.existsSync(f)) markers.push({ platform: p, file: f });
       }
-      out.push({
-        env: meta.env || envFromPublishLog(dir),
+      if (!markers.length) continue;
+
+      for (const mk of markers) {
+        const marker = mk.file;
+        const meta = readJsonQuiet(marker) || {};
+        let at = meta.publishedAt || '';
+        if (!at) {
+          try { at = fs.statSync(marker).mtime.toISOString(); } catch { at = ''; }
+        }
+        out.push({
+          platform: meta.platform || mk.platform,
+          env: meta.env || envFromPublishLog(dir),
         date,
         session,
         at,
@@ -86,7 +102,8 @@ export function scanPublishHistory(outputDir, opts = {}) {
         title: meta.title || titleFromSession(dir),
         dir,
       });
-      if (out.length >= limit) return out;
+        if (out.length >= limit) return out;
+      }
     }
   }
   return out;
@@ -128,6 +145,12 @@ export function appendLedger(dataDir, entry) {
   try {
     const file = path.join(dataDir, LEDGER_REL);
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    /**
+     * ⚠️ 这里是**白名单**：没列出来的字段会被静默丢掉。
+     * 2026-11-13 真机发现：Ins 发布成功后账本里 `platform` 和 `confirmed` 都是 null ——
+     * 因为这两个字段原来不在白名单里。后果：历史页/账号页「最后发布」分不清是哪个平台发的，
+     * 调度器做发布证据合并时也没法按平台筛。加字段时**必须同时加到这里**。
+     */
     const line = JSON.stringify({
       env: entry.env || '',
       account: entry.account || '',
@@ -137,6 +160,9 @@ export function appendLedger(dataDir, entry) {
       title: (entry.title || '').slice(0, 120),
       url: entry.url || '',
       source: entry.source || 'publisher',
+      platform: String(entry.platform || '').toLowerCase(),
+      // 三态：true = 确认发成功；false = 点过按钮但没确认；undefined/其它 = 老记录不知道
+      confirmed: entry.confirmed === true ? true : (entry.confirmed === false ? false : null),
     });
     fs.appendFileSync(file, line + '\n', 'utf8');
     return true;
@@ -161,15 +187,35 @@ export function readLedger(dataDir) {
 /**
  * 账本 + `.published` 标记合并，得到每个环境最后成功发布时间。
  * 账本优先（它有精确的 env），标记兜底（老版本没账本）。
+ *
+ * 平台隔离（2026-11-13）：传了 platform 就只算该平台的记录。
+ * 一个环境只会绑一个平台的账号，所以 map 的 key 仍是环境名；
+ * 但**同一条内容被两个平台各发一次**时，不按平台筛会把对方的时间覆盖过来。
  */
-export function latestPublishByEnv(dataDir) {
+export function latestPublishByEnv(dataDir, { platform = '' } = {}) {
+  const wantPlat = String(platform || '').toLowerCase();
   const outputDir = path.join(dataDir, 'output');
   const map = latestByEnv(outputDir);
 
   for (const rec of readLedger(dataDir)) {
     if (!rec.env || !rec.at) continue;
+    if (wantPlat && String(rec.platform || '').toLowerCase() !== wantPlat) continue;
     const prev = map[rec.env];
-    if (!prev || new Date(rec.at).getTime() > new Date(prev.at).getTime()) {
+    const curT = new Date(rec.at).getTime();
+    const prevT = prev ? new Date(prev.at).getTime() : -1;
+    /**
+     * 同一次发布在账本里有**两行**（`tiktok.js` 的设计）：
+     *   · 点击瞬间 `markPublishedNow()` → confirmed:false，url 是 .../upload
+     *   · 确认公开后 `markConfirmed()`  → confirmed:true， url 是 .../content
+     * 两行的 `at` **完全相等**（都取 `prev.publishedAt`，2026-11-21 实测
+     * `04:12:21.129Z` 两行一模一样）。原来只写 `curT > prevT`，等号进不来 →
+     * 账号页「最后发布」永远停在 confirmed:false 那一行，明明发成功了却显示"未确认"。
+     * 所以时间相等时按"确认度"补一刀：true 覆盖 false / null，false 不覆盖 true。
+     */
+    const take = !prev
+      || curT > prevT
+      || (curT === prevT && rec.confirmed === true && prev.confirmed !== true);
+    if (take) {
       map[rec.env] = {
         at: rec.at,
         date: rec.date || (rec.at || '').slice(0, 10),
@@ -177,6 +223,8 @@ export function latestPublishByEnv(dataDir) {
         title: rec.title || '',
         url: rec.url || '',
         source: rec.source || 'ledger',
+        platform: rec.platform || '',
+        confirmed: rec.confirmed === true ? true : (rec.confirmed === false ? false : null),
       };
     }
   }

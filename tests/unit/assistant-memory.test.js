@@ -166,9 +166,17 @@ test('run_engine 现在支持 account（旧结论已推翻：引擎本来就吃 
   // 现在 account 是合法参数（传了就生成完直发该号），不传才按配置。
   const { getToolDef, validateArgs } = await import('../../electron/lib/assistant-tools.js');
   const def = getToolDef('run_engine');
-  assert.deepEqual(Object.keys(def.parameters.properties), ['mode', 'topic', 'account', 'autoPublish']);
+  // 2026-11-04 增补 strategy（业务方向）—— 参数表变了这里就要跟着改，这是故意的契约断言。
+  assert.deepEqual(Object.keys(def.parameters.properties), ['mode', 'topic', 'strategy', 'account', 'autoPublish']);
   assert.equal(def.parameters.required.includes('account'), false, 'account 是可选的');
+  assert.equal(def.parameters.required.includes('strategy'), false, 'strategy 是可选的');
   const r = validateArgs('run_engine', JSON.stringify({ mode: 'video', account: '02' }));
   assert.equal(r.ok, true);
   assert.equal(r.args.account, '02');
+  // 业务方向能透传（ad_delivery = 投放服务），拼错的 key 要被 schema 挡掉
+  const s = validateArgs('run_engine', JSON.stringify({ mode: 'text', strategy: 'ad_delivery' }));
+  assert.equal(s.ok, true);
+  assert.equal(s.args.strategy, 'ad_delivery');
+  const bad = validateArgs('run_engine', JSON.stringify({ mode: 'text', strategy: 'ad-delivery' }));
+  assert.equal(bad.ok, false, '拼错的业务线必须被挡在确认卡之前');
 });

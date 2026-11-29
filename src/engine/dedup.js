@@ -117,17 +117,32 @@ export function saveContent(content, strategy) {
 
 // ============ 双重去重检查 ============
 
-export function isDuplicate(title, threshold = 0.45) {
+/**
+ * 找最近窗口里**最像**的历史标题，连"像的那条原文"一起交出去。
+ *
+ * 为什么不能只回 true/false（2026-11-21 事故）：调用方拿到 true 只会"换策略重试"，
+ * 但同市场策略池有限、模型对同一策略的输出高度收敛 → 5 次重试全被判重复，
+ * 最后一次 `attempt < MAX-1` 不成立就**硬放行**。11-21 12:13 那轮就是这样：
+ * 4 次判重后放行，发出去的标题「同样是100粉，为什么别人能接品牌合作？」
+ * 和 11-20 那条**一字不差**（similarity 1.000），平台侧等于重复上传。
+ *
+ * 另外旧实现遇到第一个过阈值的就 return，日志打出来的是"第一个"而不是"最像的"：
+ * 11-21 那条日志写 70%，真实最高是 100%，排查时被这份日志带偏了半小时。
+ */
+export function findDuplicate(title, threshold = 0.45, window = 30) {
   const h = loadHistory();
-  const recent = h.titles.slice(-30);
+  const recent = h.titles.slice(-window);
+  let best = { dup: false, sim: 0, title: '' };
   for (const item of recent) {
     const sim = similarity(title, item.title);
-    if (sim > threshold) {
-      console.log(`  🔄 标题相似度 ${(sim*100).toFixed(0)}%: "${item.title}"`);
-      return true;
-    }
+    if (sim > best.sim) best = { dup: sim > threshold, sim, title: item.title };
   }
-  return false;
+  if (best.dup) console.log(`  🔄 标题相似度 ${(best.sim*100).toFixed(0)}%: "${best.title}"`);
+  return best;
+}
+
+export function isDuplicate(title, threshold = 0.45) {
+  return findDuplicate(title, threshold).dup;
 }
 
 // 内容级去重（更深层，用于已有完整内容时的校验）

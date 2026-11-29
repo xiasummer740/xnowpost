@@ -13,8 +13,10 @@
  */
 import axios from 'axios';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { captureLaunchFailure, truncateValue } from './launch-diagnostics.js';
 
 const DEFAULT_BASE = 'http://127.0.0.1:8000/api/v1';
 const NAME_SEG = (name) => encodeURIComponent(String(name || ''));
@@ -256,6 +258,78 @@ function brief(msg, max = 60) {
 }
 
 /**
+ * 这次失败是不是"代理不可达"？
+ *
+ * ⚠️ 2026-11-21 实测（12:10 那轮，TK03）：FoxProfile 返回
+ * `Launch failed: ProxyUnreachable: no internet connection through proxy 127.0.0.1:1082`
+ * —— 代理内核抖了三十秒，浏览器就起不来。旧代码把它归进「其它真失败」立刻返回，
+ * 一个号白丢（11 个号里 1 个 = 一轮少发 1 条，还占掉预算）。
+ * 代理抖动是**暂时的**，等它就绪再重开基本都能成，所以单独认这一类。
+ */
+export function isProxyUnreachable(d) {
+  if (!d || d.success !== false) return false;
+  const m = String(d.message || d.detail || '');
+  return /ProxyUnreachable|no internet connection through proxy|proxy.*not reachable/i.test(m);
+}
+
+/**
+ * 从错误文本里抠出代理端口。
+ * 实测格式：`no internet connection through proxy 127.0.0.1:1082`
+ * 抠不到就用 `XNOWPOST_PROXY_PORT`，再不行用 1082（本机默认）。
+ */
+export function proxyPortFromMessage(msg, fallback = 1082) {
+  const m = String(msg || '').match(/proxy\s+[\d.]*:(\d{2,5})/i);
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+  }
+  const env = Number(process.env.XNOWPOST_PROXY_PORT);
+  if (Number.isInteger(env) && env > 0 && env < 65536) return env;
+  return fallback;
+}
+
+/** 代理端口开着没（TCP 连一下，不依赖 electron 的 net 模块） */
+export function proxyPortOpen(port, { host = '127.0.0.1', timeoutMs = 1500 } = {}) {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch (_) { /* 关不掉就算了 */ }
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+    try { sock.connect(port, host); } catch (_) { finish(false); }
+  });
+}
+
+/**
+ * 等代理端口就绪。返回 { ok, waitedMs, probes }。
+ *
+ * 只探 TCP 端口（毫秒级），不在这里发真实 HTTP —— 拉环境本身会验证连通性，
+ * 多打一次外网只是多花时间。
+ */
+export async function waitProxyReady(port, { maxMs = 120000, pollMs = 5000, host = '127.0.0.1' } = {}) {
+  const t0 = Date.now();
+  let probes = 0;
+  for (;;) {
+    probes += 1;
+    if (await proxyPortOpen(port, { host })) {
+      return { ok: true, waitedMs: Date.now() - t0, probes };
+    }
+    if (Date.now() - t0 >= maxMs) {
+      return { ok: false, waitedMs: Date.now() - t0, probes };
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+
+/**
  * 启动环境，等它**真的能用**（不是"进程起来了"）。
  *
  * ⚠️ 2026-10-20 23:31 实测：`launch?wait=true` 仍可能立刻返回
@@ -284,8 +358,27 @@ export async function launchAndWait(name, base, { focus = false, readySeconds = 
       + `${r && r.lockRemoved ? '、删掉 parent.lock' : ''}，重新启动`);
     d = await foxLaunch(name, base, { focus }).catch((e) => ({ success: false, message: e.message }));
   }
+  // 「代理不可达」是暂时性的（代理内核抖了一下），别把它当环境坏了：
+  // 先等端口就绪（最多 120 秒），通了再重开一次。2026-11-21 TK03 就是这么白丢的。
+  if (isProxyUnreachable(d)) {
+    const port = proxyPortFromMessage(d.message);
+    const waitMs = Number(process.env.XNOWPOST_PROXY_WAIT_MS) || 120000;
+    console.log(`  🔌 ${name} 启动失败：代理 ${port} 不通（${brief(d.message)}）`
+      + ` —— 等代理就绪（最多 ${Math.round(waitMs / 1000)} 秒）后重开一次`);
+    const w = await waitProxyReady(port, { maxMs: waitMs }).catch(() => ({ ok: false, waitedMs: 0, probes: 0 }));
+    if (w.ok) {
+      console.log(`  ✅ 代理 ${port} 已就绪（等了 ${Math.round(w.waitedMs / 1000)} 秒，探测 ${w.probes} 次），重新启动 ${name}`);
+      d = await foxLaunch(name, base, { focus }).catch((e) => ({ success: false, message: e.message }));
+    } else {
+      return {
+        success: false,
+        message: `代理 ${port} 不通（等了 ${Math.round(w.waitedMs / 1000)} 秒仍未就绪）：${brief(d.message, 80)}`
+          + ' —— 代理内核挂了，这一轮跳过它',
+      };
+    }
+  }
   // 其它真失败（端口/配置/环境不存在）立刻报，别拿 150 秒去等一个起不来的东西
-  if (d && d.success === false && !isLaunchTimeout(d)) return d;
+  if (d && d.success === false && !isLaunchTimeout(d) && !isProxyUnreachable(d)) return d;
   if (await foxPageReady(name, base)) return { success: true };
 
   // 就绪窗口从"启动动作返回之后"开始算：启动本身可能已经等了 180 秒
@@ -327,10 +420,22 @@ export async function launchAndWait(name, base, { focus = false, readySeconds = 
       }
     }
   }
+  // 2026-11-02 14:00 那轮 TK01/TK02 就死在这里，事后**一点证据都没有**（只有这一行文案）。
+  // 现在超时那一刻把 HTTP 原始响应、camoufox 进程、profile 锁、服务端日志尾部一起落盘。
+  const waitedMs = Date.now() - t0;
+  const diag = await captureLaunchFailure(name, base, {
+    waitedMs,
+    readySeconds,
+    phase: 'page-not-ready',
+    extra: { relaunched, hardResetDone, launch: truncateValue(d) },
+  });
+  if (diag.file) console.log(`  🗂️ 失败现场已落盘：${diag.file}`);
+  if (diag.summary) console.log(`  ${diag.summary}`);
   return {
     success: false,
     message: `环境 ${name} 的浏览器进程起来了，但页面 ${readySeconds} 秒都没就绪`
       + `（已清理残留进程并重开过一次；这一轮跳过它，下一轮会重新开）。`,
+    evidence: diag.file || '',
   };
 }
 
@@ -468,6 +573,25 @@ export async function openFoxProfile(name, base, opts = {}) {
     console.log(`  🧹 已关闭其它还在运行的环境: ${others.join(', ')}（同 IP 只跑一个）`);
   }
 
+  // 启动前清掉「上次没退干净」的实例：/browser 里没有它，但 camoufox 进程 / profile 锁还在。
+  // 不清就一定撞：新实例和残留实例抢同一个 profile → juggler 通道不注册 → /page/* 全 503
+  // → 白白等满 150 秒（2026-11-04 12:11–12:35 连续三次实测）。
+  try {
+    const runningNow = await foxRunning(base).catch(() => []);
+    if (!runningNow.includes(envName)) {
+      const stale = await countCamoufoxFor(envName);
+      const lockFile = path.join(foxDataDir(), envName, 'parent.lock');
+      const hasLock = fs.existsSync(lockFile);
+      if (stale || hasLock) {
+        console.log(`  🧹 ${envName} 有上次没退干净的残留（浏览器进程 ${stale} 个${hasLock ? '、profile 锁还在' : ''}），先清再启动`);
+        const r = await foxHardReset(envName, base).catch(() => null);
+        if (r && (r.killed || r.lockRemoved)) {
+          console.log(`  🧹 已清理${r.killed ? `、杀掉 ${r.killed} 个残留进程` : ''}${r.lockRemoved ? '、删掉 parent.lock' : ''}`);
+        }
+      }
+    }
+  } catch (_) { /* 清理失败就照原样试一次，不阻断启动 */ }
+
   let d = await launchAndWait(envName, base);
   if (d && d.success === false) {
     throw new Error(d.message || `环境 ${envName} 启动失败`);
@@ -487,6 +611,59 @@ export async function openFoxProfile(name, base, opts = {}) {
 }
 
 /** 关闭一个环境 */
+/** 数一下这个环境还有几个 camoufox 进程（不动它们） */
+async function countCamoufoxFor(name) {
+  if (process.platform !== 'win32') return 0;
+  const seg = String(name).replace(/['"]/g, '');
+  const ps = [
+    `$n='${seg}';`,
+    "$p = @(Get-CimInstance Win32_Process -Filter \"Name='camoufox.exe'\" |",
+    "  Where-Object { $_.CommandLine -and $_.CommandLine -match [regex]::Escape(\"camoufox_data\\\" + $n) });",
+    'Write-Output $p.Count',
+  ].join(' ');
+  return await new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { windowsHide: true, timeout: 20000 },
+      (err, stdout) => resolve(err ? 0 : (Number(String(stdout).trim()) || 0)));
+  });
+}
+
+/**
+ * 关闭后的兜底清理（2026-11-04 实测出来的坑）
+ *
+ * `foxStop` 回成功 ≠ 进程真的退了：camoufox 主进程还要几秒。紧接着的下一次启动
+ * 会和"正在退场的旧实例"抢同一个 profile → juggler 通道永远不注册 →
+ * `/browser/<env>/page/*` 全 503、启动硬等 150 秒才判失败。
+ * 11-01 / 11-02 那两次「养号页面 150 秒没就绪」就是这个形态；2026-11-04 12:11–12:35
+ * 连续三次复现：每次都是"上一步刚关过 TK02"。
+ *
+ * 所以关闭动作必须做到位：等它从 `/browser` 里消失，仍有残留就强杀 + 清 profile 锁。
+ */
+async function settleAfterClose(envName, base) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    let running = [];
+    try { running = await foxRunning(base); } catch (_) { break; }
+    if (!running.includes(envName)) break;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  let stillRunning = false;
+  try { stillRunning = (await foxRunning(base)).includes(envName); } catch (_) { /* 查不到就当没在跑 */ }
+  const pids = await countCamoufoxFor(envName);
+  if (stillRunning || pids) {
+    const killed = await killCamoufoxFor(envName);
+    if (killed) console.log(`  🧹 ${envName} 关闭后仍有 ${killed} 个残留浏览器进程，已清理`);
+  }
+  try {
+    const lock = path.join(foxDataDir(), envName, 'parent.lock');
+    if (fs.existsSync(lock)) {
+      fs.rmSync(lock, { force: true });
+      console.log(`  🧹 ${envName} 的 profile 锁（parent.lock）已清`);
+    }
+  } catch (_) { /* 删不掉就交给下一次启动前清理 */ }
+}
+
+/** 关闭环境：stop → **等它真退干净**（否则下一次启动会撞上还在退场的旧实例） */
 export async function closeFoxProfile(name, base) {
   const envName = String(name || '').trim();
   if (!envName) return;
@@ -497,6 +674,7 @@ export async function closeFoxProfile(name, base) {
   } catch (e) {
     console.warn(`  ⚠️ 关闭指纹环境 ${envName} 失败: ${e.message}`);
   }
+  await settleAfterClose(envName, base);
 }
 
 /** 采集前清理所有残留窗口，防止累积占内存 */

@@ -1,12 +1,12 @@
 {
   "name": "xnowpost",
-  "version": "1.9.12",
+  "version": "1.11.15",
   "type": "module",
   "description": "XNOWPost 内容营销自动化引擎",
   "author": "xiasummer740",
   "main": "electron/main.js",
   "scripts": {
-    "verify": "node scripts/check-leaks.mjs && node scripts/check-windows-hide.mjs && node scripts/check-log-levels.mjs && node --test tests/unit/*.test.js && vite build",
+    "verify": "node scripts/check-leaks.mjs && node scripts/check-windows-hide.mjs && node scripts/check-log-levels.mjs && node scripts/check-script-files.mjs && node --test tests/unit/*.test.js && vite build && node scripts/verify-delivery.mjs --skip-tests",
     "verify:leaks": "node scripts/check-leaks.mjs",
     "verify:windows-hide": "node scripts/check-windows-hide.mjs",
     "dev": "node ./node_modules/electron/cli.js . --use-gl=swiftshader --no-sandbox",
@@ -14,7 +14,7 @@
     "dev:engine:video": "node src/index.js --video-only",
     "dev:engine:post": "node src/index.js --post-only",
     "build": "vite build",
-    "package": "node scripts/package.mjs",
+    "package": "npm run verify && node scripts/package.mjs",
     "collect": "node src/collector/index.js",
     "report": "node src/analyzer/daily.js",
     "test": "node --test tests/unit/*.test.js",

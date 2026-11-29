@@ -109,6 +109,7 @@
               <th style="width: 92px">平台</th>
               <th>用户名</th>
               <th v-for="m in tableMetrics" :key="m" class="num">{{ metricLabels[m] || m }}</th>
+              <th style="width: 104px">这一轮</th>
             </tr>
           </thead>
           <tbody>
@@ -128,14 +129,29 @@
                     {{ diffStr(row.pd.stats[m], row.pd.yesterday[m]) }}
                   </span>
                 </template>
-                <span v-else class="muted" :title="row.pd ? '这天没采到这项' : emptyReason(row.accName)">—</span>
+                <span v-else class="muted" :title="emptyTitle(row, m)">—</span>
+              </td>
+              <!-- 单号重采：只采这一行对应账号，不用等全部 10 个号跑完 -->
+              <td class="ac-ops">
+                <div class="ops-in">
+                  <span v-if="missOf(row.accName).length" class="miss-tag"
+                        :title="'这一轮没采到：' + missOf(row.accName).map(m => metricLabels[m] || m).join('、')">
+                    缺 {{ missOf(row.accName).length }} 项
+                  </span>
+                  <button class="x-mini" :disabled="!!recollecting" @click="recollect(row.accName)"
+                          :title="'只重采 ' + displayName(row.accName) + ' 这一个号（约 30–60 秒）'">
+                    {{ recollecting === row.accName ? '采集中…' : '🔄 重采' }}
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
         </table>
+        <p v-if="recollectMsg" class="recollect-msg" :class="recollectKind">{{ recollectMsg }}</p>
         <p class="kpi-note">
           「—」= 这天没采到这项（不是 0）。粉丝/关注/获赞来自账号主页，播放/点赞/评论来自 TikTok 分析页；
-          没采到数据的账号也列在这里，并写明原因。
+          没采到数据的账号也列在这里，并写明原因。标了「缺 N 项」的是**采到了但没采全**，
+          鼠标停上去能看到缺哪几项，点「重采」只跑这一个号。
         </p>
       </div>
 
@@ -244,8 +260,98 @@ const accountNames = computed(() => {
 function emptyReason(acc) {
   const e = data.value?.collect || data.value?.collectToday
   if (!e) return '这天没有这个账号的采集记录（可能那天没跑采集）。'
+  // 逐号原因优先：以前只有一个"第一条失败原因"，10 个号共用一句话，
+  // 谁都看不出自己那个号到底怎么了（2026-11-07）。
+  const f = (e.failures || []).find((x) => String(x.account) === String(acc))
+  if (f && f.reason) {
+    return f.insufficient
+      ? `这个号数据不足：${f.reason}`
+      : `这个号这一轮没采到：${f.reason}`
+  }
   if (e.insufficient) return '这天这个账号没采到数据：TikTok 分析页只返回「--」占位（还没有可统计的播放/粉丝）。'
   return `这天这个账号没采到数据（${e.reason || '未解析到指标'}）。`
+}
+
+/** 某格「—」的 tooltip：能分清"整号没采到"和"这个号采到了、只是这一项缺" */
+function emptyTitle(row, metric) {
+  const miss = missOf(row.accName)
+  if (miss.includes(metric)) {
+    return `这一轮这个号缺「${metricLabels[metric] || metric}」（其余项采到了，点右边「重采」可以单独补）`
+  }
+  return row.pd ? '这天没采到这项' : emptyReason(row.accName)
+}
+
+// --- 逐号缺失项 ---
+// 两个来源，缺一不可：
+//  ① 采集证据 collect-*.json 的 accounts[].missing —— 最新一轮采集自己算的（最准）；
+//  ② 退回按库里这天的 stats 反推 —— 老证据（v1.9.19 及以前）没有 missing 字段，
+//     不退回的话 10 号那种"只拿到主页 3 项"的号在界面上就只是空白「—」，看不出缺了什么。
+// 只在这行**有数据**时才反推：整号没采到（stats 空）不该说"缺 7 项"，那是另一码事（红条会说）。
+const REQUIRED_METRICS = ['views', 'likes', 'shares', 'profile_views', 'followers', 'following', 'total_likes']
+
+const missingByAcc = computed(() => {
+  const e = data.value?.collect || data.value?.collectToday
+  const map = {}
+  for (const a of (e?.accounts || [])) {
+    if (a && a.account) map[String(a.account)] = Array.isArray(a.missing) ? a.missing : []
+  }
+  return map
+})
+function missOf(acc) {
+  const key = String(acc)
+  // 优先按库里这天的数据算 —— 表格显示的数字就是库里的，缺哪列一眼可推，界面自洽。
+  // （证据 collect-*.json 里 v1.9.19 以前没有 missing 字段，只信证据的话
+  //   10 号那种"只拿到主页 3 项"的号永远标不出缺口，2026-11-07 实测踩到。）
+  const platforms = data.value?.accounts?.[key] || {}
+  for (const pd of Object.values(platforms)) {
+    const stats = pd && pd.stats
+    if (!stats || !Object.keys(stats).length) continue   // 整号没采到 ≠ 缺几项，交给红条解释
+    const miss = REQUIRED_METRICS.filter((m) => typeof stats[m] !== 'number')
+    if (miss.length) return miss
+    break
+  }
+  // 库里这行是齐的（或没数据）→ 再看证据：当天更晚一次重采的结论比库里更即时
+  const fromEvidence = missingByAcc.value[key]
+  return Array.isArray(fromEvidence) ? fromEvidence : []
+}
+
+// --- 单号重采 ---
+// 为什么放在这一页：用户看的就是这张表，"哪个号缺了什么"只有在这能直接看见。
+// 以前要补一个号得去「定时 → 采集面板 → 展开 → 勾一个号 → 开始采集」，
+// 而那一页同时被 10 个号的全量采集占着 —— 等于为了补一列要去排一次全量。
+const recollecting = ref('')
+const recollectMsg = ref('')
+const recollectKind = ref('info')
+
+async function recollect(acc) {
+  if (recollecting.value) return
+  if (typeof window.xnowpost?.runCollect !== 'function') {
+    recollectKind.value = 'err'
+    recollectMsg.value = '❌ 当前版本没有接上采集接口（preload 里缺 runCollect），请重新安装'
+    return
+  }
+  const name = String(acc)
+  recollecting.value = name
+  recollectKind.value = 'info'
+  recollectMsg.value = `正在重采 ${displayName(name)}…（只开这一个号的环境，约 30–60 秒）`
+  try {
+    // 必须传纯数组（Vue 响应式代理直接送 IPC 会抛 could not be cloned）
+    const r = await window.xnowpost.runCollect([name])
+    if (r && r.ok) {
+      recollectKind.value = 'ok'
+      recollectMsg.value = `✅ ${displayName(name)} 重采完成，正在刷新表格…`
+      await load(data.value?.date, true)
+      recollectMsg.value = `✅ ${displayName(name)} 重采完成`
+    } else {
+      recollectKind.value = 'err'
+      recollectMsg.value = `❌ ${displayName(name)} 重采失败：${(r && r.message) || '未知原因'}（详见「日志」页）`
+    }
+  } catch (e) {
+    recollectKind.value = 'err'
+    recollectMsg.value = `❌ 重采没能启动：${e && e.message ? e.message : e}`
+  } finally {
+    recollecting.value = ''
+  }
 }
 
 function accountMeta(acc) {
@@ -310,7 +416,7 @@ const collectWarn = computed(() => {
       return {
         tone: 'bad',
         title: `${day} 采集没拿到数据（${none}）`,
-        hint: c.insufficient
+        hint: (c.notFull ?? c.insufficient)
           ? 'TikTok 分析页只返回「--」占位：这些账号还没有可统计的播放/粉丝数据，不是采集器坏了。下方展示的是这天已有的记录。'
           : `原因：${c.reason || '未解析到指标'}。下方展示的是这天已有的记录。`,
       }
@@ -318,16 +424,18 @@ const collectWarn = computed(() => {
     if (c.total && c.collected < c.total) {
       return {
         tone: 'info',
-        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.at ? `（${c.at}）` : ''}`,
+        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
         hint: `没采到的：${c.reason || '部分账号无数据'}`,
       }
     }
     // 全部入库了，但只有主页数字（分析页仍是「--」）也要说，否则用户以为播放/点赞真的是 0
-    if (c.insufficient > 0) {
+    // notFull = 数据不足 + 只拿到主页数字（老证据没有这个字段就退回 insufficient）
+    const notFull = c.notFull ?? c.insufficient
+    if (notFull > 0) {
       return {
         tone: 'info',
-        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.at ? `（${c.at}）` : ''}`,
-        hint: `其中 ${c.insufficient} 个号只拿到主页的粉丝/关注/获赞；播放、点赞、评论 TikTok 仍返回「--」（这些号还没有播放数据）。`,
+        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
+        hint: `其中 ${notFull} 个号只拿到主页的粉丝/关注/获赞；播放、点赞、评论 TikTok 仍返回「--」（这些号还没有播放数据）。`,
       }
     }
     return null
@@ -338,7 +446,7 @@ const collectWarn = computed(() => {
     return {
       tone: 'bad',
       title: `今天（${d.today || '今天'}）${today.at ? today.at.slice(-8) : ''} 的采集没拿到数据：${today.collected}/${today.total} 个账号有数据`,
-      hint: `所以这一页显示的是 ${day}（最近一次有数据的一天）的记录。${today.insufficient ? 'TikTok 分析页只返回「--」占位，这些账号还没有可统计的数据。' : `原因：${today.reason || '未解析到指标'}。`}`,
+      hint: `所以这一页显示的是 ${day}（最近一次有数据的一天）的记录。${(today.notFull ?? today.insufficient) ? 'TikTok 分析页只返回「--」占位，这些账号还没有可统计的数据。' : `原因：${today.reason || '未解析到指标'}。`}`,
     }
   }
   return null
@@ -603,6 +711,21 @@ onMounted(() => {
   background: var(--bg2); border: 1px solid var(--stroke);
   color: var(--text-2); font-size: 11.5px; white-space: nowrap;
 }
+/* 单号重采那一列：一行里既有「缺 N 项」的结论，也有只跑这一号的按钮。
+   ⚠️ 别把 flex 直接挂在 <td> 上：td 变成 flex 就脱离 table-cell，整列宽会塌。 */
+.ac-table td.ac-ops { text-align: right; white-space: nowrap; }
+.ops-in { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.miss-tag {
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; cursor: help;
+  color: var(--warn, #f59e0b); background: rgba(245, 158, 11, .12);
+  border: 1px solid rgba(245, 158, 11, .35);
+}
+.recollect-msg {
+  margin: 8px 0 4px; font-size: 12px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--stroke); background: var(--bg1); color: var(--text-2);
+}
+.recollect-msg.ok { color: var(--ok, #22c55e); border-color: rgba(34, 197, 94, .35); }
+.recollect-msg.err { color: var(--danger, #ef4444); border-color: rgba(239, 68, 68, .35); }
 .date-btn {
   background: none; border: none; color: var(--text-2); cursor: pointer;
   font-size: 13px; padding: 3px 5px; border-radius: 4px; transition: all .15s;

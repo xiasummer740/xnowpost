@@ -5,11 +5,43 @@ import { getTelegramConfig } from './engine/config.js';
 const TOKEN = process.env.TG_BOT_TOKEN;
 const CHANNEL_ID = process.env.TG_CHANNEL_ID;
 
-const BASE = TOKEN ? `https://api.telegram.org/bot${TOKEN}` : null;
+/**
+ * TG bot token 的形态校验：`<bot数字id>:<35+ 位 base64url>`，例如 `123456789:AAH...`（总长 40+）。
+ *
+ * 为什么必须校验（2026-11-13 实测）：仓库 `.env` 里那个 `TG_BOT_TOKEN` 只有 14 个字符，
+ * 属于模板占位残留。旧代码只看"有没有值" → 认为已配置 → 真去请求 → TG 回 404
+ * → 采集/日报结尾打一条 `❌ 日报推送失败: TG 推送失败 404 Not Found`。
+ * 这让人以为推送坏了、甚至让调度器把一轮采集判成有失败 —— 实际只是**根本没配**。
+ * 现在：格式不像 token 就当"未配置"，并且单独说明是格式问题。
+ */
+function tokenLooksReal(t) {
+  const s = String(t || '').trim();
+  if (!s) return false;
+  if (/^sk-your|placeholder|xxx|todo|changeme/i.test(s)) return false;
+  return /^\d{6,}:[A-Za-z0-9_-]{30,}$/.test(s);
+}
 
-/** 是否已配置 TG（调用方可据此区分"没配"与"发失败"） */
+const TOKEN_OK = tokenLooksReal(TOKEN);
+const BASE = TOKEN_OK ? `https://api.telegram.org/bot${TOKEN}` : null;
+
+/** 是否已配置（且 token 形态像真的）。调用方可据此区分"没配"与"发失败" */
 export function isTelegramConfigured() {
   return !!BASE;
+}
+
+/** 有没有填过（哪怕格式不对）—— 用来在日志里区分"没填"和"填了但不像真 token" */
+export function hasTelegramToken() {
+  return !!String(TOKEN || '').trim();
+}
+
+/** 一句话说明为什么没配（给日志用，不要带「失败」二字） */
+export function telegramStatus() {
+  if (BASE) return { configured: true, note: '' };
+  if (!String(TOKEN || '').trim()) return { configured: false, note: '缺 TG_BOT_TOKEN' };
+  return {
+    configured: false,
+    note: `TG_BOT_TOKEN 格式不像真 token（长度 ${String(TOKEN).trim().length}，真 token 形如 123456789:AAH… 40+ 位）`,
+  };
 }
 
 /**

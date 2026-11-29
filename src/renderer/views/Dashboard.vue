@@ -7,21 +7,47 @@
         {{ store.status.running ? '引擎运行中' : store.status.schedulerActive ? '调度器执行中' : '引擎空闲' }} · {{ store.status.configured ? '已配置' : '未配置' }}
       </span>
       <span class="x-spacer"></span>
+      <!--
+        后台模式即时开关（2026-11-15 祥哥：「放到首页这里来……我打开后就自动移到屏幕外，即时反应」）
+        · 开：立刻把所有**正在运行**的浏览器窗口移到屏幕外（不挡你，点击照常）
+        · 关：立刻把它们恢复回屏幕正常位置
+        同时写进 config/user.json，之后新开的窗口也用这个设定。
+        放最右边（x-spacer 之后），不挤标题。
+      -->
+      <!-- 整块都能点（2026-11-15 实测：@click 只挂在 .x-switch 上时，点文字/空白没反应） -->
+      <label
+        class="bgmode"
+        :title="bgMode ? '跑任务时浏览器窗口在屏幕外，不影响你用电脑' : '跑任务时浏览器窗口正常显示在屏幕上'"
+        @click.prevent="toggleBgMode()"
+      >
+        <span class="bgmode-label">后台模式</span>
+        <div
+          class="x-switch"
+          :class="{ on: bgMode }"
+          role="switch"
+          :aria-checked="bgMode"
+        ><i></i></div>
+        <span class="bgmode-hint">{{ bgBusy ? '切换中…' : (bgMode ? '窗口在屏幕外' : '窗口正常显示') }}</span>
+      </label>
     </div>
 
     <!-- ===== 状态条 ===== -->
-    <div class="x-tip status-strip" :class="{ warn: !store.status.configured }">
-      <span
-        class="x-dot"
-        :class="store.status.configured ? (store.status.running || store.status.schedulerActive ? 'warn' : 'ok') : 'off'"
-      ></span>
-      <span class="status-text">
-        {{ !store.status.configured ? '还需要配置 API Key 才能开始工作' : store.status.running ? '引擎运行中…' : store.status.schedulerActive ? '调度器执行中' : '一切就绪' }}
-      </span>
+    <div class="x-tip status-strip" :class="{ warn: !store.status.configured || !!planStreakWorst }">
+      <span class="x-dot" :class="statusTone"></span>
+      <span class="status-text">{{ statusText }}</span>
       <span class="status-badges">
         <span v-if="store.status.running" class="x-tag brand">引擎运行中</span>
         <span v-else-if="store.status.schedulerActive" class="x-tag warn">调度器执行中</span>
         <span v-else class="x-tag mute">空闲</span>
+        <!-- 连续失败：任务表每一行都会打标，页首这里是"有这件事"的总结；原因放 title -->
+        <!-- 2026-11-29：带上任务号/计划时间，并标出「已停用」—— 否则同名任务（#27 07:00 成功、
+             #34 18:00 连挂四轮）看着像同一条在自相矛盾 -->
+        <span v-if="planStreakWorst" class="x-tag danger"
+              :title="(planStreakWorst.streak.reason ? `最后一次失败：${planStreakWorst.streak.reason}` : '') + (planStreakWorst.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')">
+          连续失败 {{ planStreakWorst.streak.count }} 轮{{
+            planStreakWorst.streak.planTime ? ' · #' + planStreakWorst.id + ' ' + planStreakWorst.streak.planTime : ''
+          }}{{ planStreakWorst.streak.enabled === false ? ' · 已停用' : '' }}
+        </span>
         <span v-if="store.status.schedulerLastRun" class="x-tag mute">{{ store.status.schedulerLastRun }}</span>
       </span>
     </div>
@@ -63,6 +89,11 @@
             </td>
             <td class="c-task">
               {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span>
+              <span
+                v-if="r.streak && r.streak.count >= 2"
+                class="x-tag danger streak-tag"
+                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
             </td>
             <td class="c-acc" :title="r.accounts.join(',')">{{ r.accountsText }}</td>
             <td class="c-state"><span class="x-tag" :class="planTagClass(r)">{{ planTagText(r) }}</span></td>
@@ -76,6 +107,11 @@
               <td class="c-time"><b>{{ r.time }}</b></td>
               <td class="c-task">
                 {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span>
+              <span
+                v-if="r.streak && r.streak.count >= 2"
+                class="x-tag danger streak-tag"
+                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
               </td>
               <td class="c-acc" :title="r.accounts.join(',')">{{ r.accountsText }}</td>
               <td class="c-state">
@@ -166,7 +202,12 @@
         <tbody>
           <template v-for="g in runGroups" :key="g.date">
             <tr class="sep">
-              <td colspan="5">{{ g.title }} · {{ g.rows.length }} 轮</td>
+              <td colspan="5">
+                {{ g.title }} · {{ g.total }} 轮<span
+                  v-if="g.rows.length < g.total"
+                  class="dim"
+                >（折叠中，先显示最近 {{ g.rows.length }} 轮）</span>
+              </td>
             </tr>
             <!-- ⚠️ 明细行必须写在 r 的作用域里：以前它挂在 v-for 外面，
                  渲染时报 `Cannot read properties of undefined (reading 'file')`，整个首页白屏 -->
@@ -180,31 +221,41 @@
                   <b>{{ r.time }}</b>
                   <span v-if="r.durationMs" class="dim"> · {{ fmtTook(r.durationMs / 1000) }}</span>
                 </td>
-                <td class="c-task">{{ r.label || modeTextOf(r.mode) }}</td>
+                <td class="c-task">{{ r.label || modeTextOf(r.mode) }}<span
+                  v-if="r.streak && r.streak.count >= 2 && r.streakHead"
+                  class="x-tag danger streak-tag"
+                  :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一轮 ' + r.streak.at + ' 结束）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+                >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span></td>
                 <td class="c-acc">{{ runAccountsText(r) }}</td>
                 <td class="c-state">
                   <span class="x-tag" :class="runTagClass(r)">{{ runTagText(r) }}</span>
                 </td>
                 <td class="c-accs">
                   <span
-                    v-for="a in r.accounts || []"
+                    v-for="a in r.chips || []"
                     :key="a.env"
                     class="acc-chip"
                     :class="'lv-' + a.level"
                     :title="a.text"
-                  >{{ a.env.replace('TK', '') }}</span>
-                  <span v-if="!(r.accounts || []).length" class="dim">这轮没记逐号结论</span>
-                </td>
+                  >{{ String(a.env).replace('TK', '') }}</span>
+                  <span v-if="!(r.chips || []).length" class="dim">这轮没记逐号结论</span>                </td>
               </tr>
               <tr v-if="expandedRun === r.file" class="run-detail">
                 <td colspan="5">
-                  <div v-if="(r.accounts || []).length" class="rd-list">
-                    <div v-for="a in r.accounts" :key="a.env" class="rd-row">
-                      <span class="acc-chip" :class="'lv-' + a.level">{{ a.env }}</span>
+                  <div v-if="(r.chips || []).length" class="rd-list">
+                    <div v-for="a in r.chips" :key="a.env" class="rd-row">
+                      <span class="acc-chip" :class="'lv-' + a.level" :title="a.text">{{ a.env }}</span>
                       <span class="rd-text">{{ a.text }}</span>
                     </div>
                   </div>
-                  <div v-else class="rd-empty">这一轮没有逐号结论（升级前的旧记录）。</div>
+                  <div v-else class="rd-empty">
+                    {{ r.chipsEmpty
+                      ? `这一轮没有逐号结论（记录里没有逐号行）。计划覆盖 ${(r.planned || []).length} 个号——不是它们全失败，而是这一轮没记下来。`
+                      : '这一轮没有逐号结论（升级前的旧记录）。' }}
+                  </div>
+                  <div v-if="!r.chipsEmpty && (r.missing || []).length" class="rd-empty">
+                    这一轮计划覆盖 {{ (r.planned || []).length }} 个号，其中 {{ r.missing.length }} 个没有结论（{{ r.missing.join('、') }}）——记录里没落地，不代表它们失败。
+                  </div>
                   <div v-if="r.reason" class="rd-reason">本轮结论：{{ r.reason }}</div>
                 </td>
               </tr>
@@ -214,7 +265,15 @@
       </table>
       <div v-else class="plan-more">最近 7 天还没有跑完的轮次。</div>
       <div v-if="runsShown.length" class="runs-foot">
-        点任意一行看这一轮每个号的结论；只保留最近 7 天（7 天前的记录会自动清掉）。
+        <!-- 折叠/展开：默认只渲染最近 3 轮（最近 7 天常有 30+ 轮，全铺开就是好几屏）。
+             数量全是动态的，别写死；展开才渲染剩下的轮次。 -->
+        <button v-if="runsHiddenCount" class="x-mini" @click="showAllRuns = true">
+          展开全部 {{ runsShown.length }} 轮 ▾
+        </button>
+        <button v-else-if="showAllRuns && runsCollapsible" class="x-mini" @click="showAllRuns = false">
+          收起 ▴
+        </button>
+        <span>点任意一行看这一轮每个号的结论；只保留最近 7 天（7 天前的记录会自动清掉）。</span>
       </div>
     </div>
 
@@ -304,6 +363,29 @@
                 <span>批量</span>
               </button>
             </div>
+          </div>
+
+          <!-- 业务方向（2026-11-04 用户口径：海外业务和国内业务分开发，不混在一条视频里）。
+               分组就是市场：选组内任何一条 → 这条视频只讲这个市场，另一个市场的业务/
+               术语/付款方式一律不出现在成片里（模板里有硬约束，出稿后还有串台检测）。
+               留空 = 按权重抽签，抽到哪条就锁哪个市场。 -->
+          <div class="x-field gen-row">
+            <span class="x-label"><b>业务方向</b></span>
+            <select v-model="gen.strategy" class="x-select">
+              <option value="">自动（按权重轮换，每条只做一个市场）</option>
+              <optgroup label="海外市场（TikTok/IG/YT 涨粉 · VPN · 代理）">
+                <option value="growth_tips">涨粉服务 · 运营干货</option>
+                <option value="price_hook">涨粉服务 · 价格引爆</option>
+                <option value="social_proof">涨粉服务 · 信任背书</option>
+                <option value="agent_recruit">代理招募 · 海外分销</option>
+                <option value="multi_platform">矩阵攻略 · 多平台</option>
+                <option value="vpn_promo">VPN 网络服务</option>
+              </optgroup>
+              <optgroup label="国内市场（短视频投放 &amp; 互动数据）">
+                <option value="ad_delivery">投放服务 · 播放与互动数据</option>
+              </optgroup>
+            </select>
+            <div class="x-actions"></div>
           </div>
 
           <!-- 批量主题 -->
@@ -488,6 +570,7 @@ import { useAppStore } from '../stores/app.js';
 import { useRouter } from 'vue-router';
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue';
 import { buildPublishOpts, describePublishPlan, publishTargetLabel as targetLabelOf, publishTargetOptions } from '../lib/publish-request.js';
+import { mergePlannedAccounts } from '../../run-accounts.js';
 
 const store = useAppStore();
 const router = useRouter();
@@ -496,6 +579,7 @@ const router = useRouter();
 const gen = reactive({
   voiceLang: 'auto',   // 'auto' | 'zh' | 'en'
   images: [],          // 当场选的截图绝对路径
+  strategy: '',        // '': 按权重抽签；否则定向业务线（ad_delivery / vpn_promo …）
 });
 const dragging = ref(false);
 
@@ -504,7 +588,11 @@ const dragging = ref(false);
 // 克隆 Proxy 会直接抛 "An object could not be cloned"，请求根本发不出去 ——
 // 现象就是"点立即生成毫无反应"（已踩过，别再直接传 gen.images）。
 function genOptions() {
-  return { voiceLang: String(gen.voiceLang || 'auto'), images: Array.from(gen.images || [], String) };
+  return {
+    voiceLang: String(gen.voiceLang || 'auto'),
+    images: Array.from(gen.images || [], String),
+    strategy: String(gen.strategy || ''),
+  };
 }
 
 // 统一的加入入口：去重，避免同一张图重复用
@@ -587,6 +675,25 @@ const statusText = computed(() => {
   if (!store.status.configured) return '🔑 还需要配置 API Key 才能开始工作';
   if (store.status.running) return '⏳ 引擎运行中...';
   if (store.status.schedulerActive) return '⏰ 调度器执行中';
+  // 连续失败（≥2 轮）必须盖过「一切就绪」：2026-11-18 之前四轮批量全失败，页首还写着"就绪"
+  const w = planStreakWorst.value;
+  if (w) {
+    // 原因不长篇塞进状态条（真机 120 字，还夹着括号解释，把整行挤爆）：
+    // 状态条只回答"谁、几轮、最后一次是哪一轮"，原因看任务行 title / 已完成任务表。
+    /**
+     * 2026-11-29 用户报「上面一直显示报错，下面又是完成了」——
+     * 真机是两个**同名不同 id** 的任务：`#27`（07:00，启用中，天天 ok）和
+     * `#34`（18:00，已停用，11-22~25 连挂四轮）。页首按 id 取最差的那个，文案只印 label，
+     * 于是「批量生成+发布」既失败又成功；而且「最后一轮 18:00 起跑」其实是 11-25 的 18:00。
+     * 停用任务又不可能再跑出 ok 来断链 → 这条黄条会一直挂到记录被清理。
+     * 所以文案必须说清三件事：**哪个任务号 / 哪一天 / 还跑不跑**。
+     */
+    const day = w.streak.startDate ? w.streak.startDate + ' ' : '';
+    const when = w.streak.startAt ? `${day}${w.streak.startAt} 那轮起跑` : '最近几轮';
+    const which = `#${w.id}${w.streak.planTime ? ' · ' + w.streak.planTime : ''}`;
+    const off = w.streak.enabled === false ? '；该任务已停用，不会再自动跑' : '';
+    return `⚠️ 「${w.label}」${which} 已连续失败 ${w.streak.count} 轮（${when}${off}）`;
+  }
   return '🟢 一切就绪';
 });
 
@@ -788,13 +895,21 @@ function fmtTook(sec) {
   const n = Math.max(0, Math.round(sec));
   if (!n) return '';
   if (n < 60) return n + ' 秒';
+  // 2026-11-18：08:53 那轮养号跑了 5 小时，界面上写成「300 分 17 秒」—— 要心算才知道是 5 小时。
+  // 同 fmtIn：≥60 分钟就换成「N 小时 M 分」。
+  if (n >= 3600) {
+    const h = Math.floor(n / 3600);
+    const mm = Math.floor((n % 3600) / 60);
+    return mm ? h + ' 小时 ' + mm + ' 分' : h + ' 小时';
+  }
   const m = Math.floor(n / 60);
   const r = n % 60;
   return r ? m + ' 分 ' + r + ' 秒' : m + ' 分钟';
 }
 function planTagText(r) {
   switch (r.status) {
-    case 'running': return '执行中';
+    // 带上开始时间：老只写"执行中"，看不出这轮从几点开始跑的（2026-11-15）
+    case 'running': return r.startedAt ? '执行中 · ' + r.startedAt + ' 开始' : '执行中';
     case 'ok': return r.tookSec ? '已完成 · ' + fmtTook(r.tookSec) : '已完成';
     case 'partial': return '部分完成';
     case 'failed': return '失败';
@@ -802,6 +917,7 @@ function planTagText(r) {
     case 'unconfirmed': return '未确认';
     case 'timeout': return '超时';
     case 'skipped': return '已跳过';
+    case 'interrupted': return '被中断（应用重启）';
     default:
       if (r.day === '明天') return '明天 ' + fmtIn(r.minsFromNow);
       return '还有 ' + fmtIn(r.minsFromNow);
@@ -834,8 +950,39 @@ const planSummary = computed(() => {
   return '定时页还没有启用的闹钟';
 });
 
-async function refreshPlan() {
-  const api = window.xnowpost;
+/**
+ * 连续失败的任务（连续 ≥2 轮没成）—— 2026-11-18 加。
+ *
+ * 背景：同一个「批量生成+发布」连着四轮全失败，页首仍然写着「一切就绪」，
+ * 任务表照样列着下一次的时间，用户只能靠自己盯出来。连续失败必须是**页首**能看到的信号。
+ * 数据由主进程 `schedule:plan` 的 `streak` 字段算好（count / reason / at），界面不重复判断。
+ */
+const planStreakJobs = computed(() =>
+  /**
+   * ⚠️ 不能用 `plan.upcoming` 过滤（2026-11-18 修正）：连续失败四轮之后被停用的任务
+   * （真机就是 `#27 批量生成+发布`，01:00/01:48/02:30/17:37 四轮全红后被置 enabled=false）
+   * 一旦停用就从 upcoming 消失，告警跟着消失、页首又变回「一切就绪」——
+   * 恰恰是失败最严重的那个任务不再告警。所以取 `plan.streak` 全量（主进程按 data/runs 算的），
+   * 任务名一起带过来（`#27` 不在计划里也能说出名字）。
+   */
+  Object.entries(plan.value.streak || {})
+    .filter(([, s]) => s && Number(s.count) >= 2)
+    .map(([id, s]) => ({ id: Number(id), label: s.label || `任务 #${id}`, streak: s })),
+);
+const planStreakWorst = computed(() => {
+  const list = planStreakJobs.value;
+  if (!list.length) return null;
+  return list.reduce((a, b) => (Number(b.streak.count) > Number(a.streak.count) ? b : a));
+});
+const statusTone = computed(() => {
+  if (!store.status.configured) return 'off';
+  if (planStreakWorst.value) return 'warn';
+  return store.status.running || store.status.schedulerActive ? 'warn' : 'ok';
+});
+// ⚠️ 状态条的文字**不在这里再定义一份**：`statusText` 在文件上方（652 行附近）已有，
+// 里面加了连续失败分支。这里重复声明会让 vite build 直接报 "Identifier has already been declared"。
+
+async function refreshPlan() {  const api = window.xnowpost;
   if (!api || typeof api.getSchedulePlan !== 'function') return;
   try {
     const r = await api.getSchedulePlan();
@@ -856,7 +1003,13 @@ async function loadRuns() {
   if (!api || typeof api.getRecentRuns !== 'function') return;
   try {
     const list = await api.getRecentRuns({ days: 7, limit: 40 });
-    if (Array.isArray(list)) runs.value = list;
+    if (Array.isArray(list)) {
+      // 逐号 chip 在进表之前就算好：按记录的 planned 补位，缺的号灰着画（别让"其他账号"什么都不说）
+      runs.value = list.map((r) => {
+        const { rows, missing, empty } = mergePlannedAccounts(r.accounts || [], r.planned || []);
+        return { ...r, chips: rows, missing, chipsEmpty: empty };
+      });
+    }
   } catch (_) {
     /* 记录读不到就保持上一张表：轮次跑完会自己刷新 */
   }
@@ -867,6 +1020,9 @@ function runLevel(r) {
   const accs = r.accounts || [];
   const bad = accs.filter((a) => a.level === 'error').length;
   const warn = accs.filter((a) => a.level === 'warn').length;
+  // interrupted（2026-11-15）：应用被关/重启把这一轮打断了 —— 既不是成功，也不是任务失败，
+  // 不该染成红色吓人；归到 partial（黄色），文案单独说清楚。
+  if (r.result === 'interrupted') return 'partial';
   if (r.result === 'failed' || r.result === 'timeout' || r.result === 'unconfirmed') return 'bad';
   if (bad) return accs.length > bad ? 'partial' : 'bad';
   if (warn || r.result === 'partial' || r.result === 'insufficient') return 'partial';
@@ -876,6 +1032,14 @@ function runTagText(r) {
   const lv = runLevel(r);
   const accs = r.accounts || [];
   const bad = accs.filter((a) => a.level === 'error').length;
+  if (r.result === 'interrupted') return '被中断（应用重启）';
+  /**
+   * 一条逐号结论都没有时，不许说「全部成功」（2026-11-18）。
+   * 结果码是 ok 只证明**进程退得干净**，不证明每个号都成 —— 而同一行的「账号」列
+   * 会同时写着「N 个号 · 没记逐号结论」，用户只能二选一信一个。
+   * 没有证据就说没有证据，绿牌（lv=ok）保留。
+   */
+  if (lv === 'ok' && r.chipsEmpty) return '已完成 · 无逐号证据';
   if (lv === 'ok') return '全部成功';
   if (lv === 'partial') return bad ? `${bad} 个没成` : '部分完成';
   if (r.result === 'timeout') return '超时';
@@ -888,9 +1052,19 @@ function runTagClass(r) {
   return lv === 'ok' ? 'ok' : lv === 'partial' ? 'warn' : 'danger';
 }
 function runAccountsText(r) {
+  // 有 planned 就用它：这才是「这一轮该有几个号」，比"记录里凑到几个"诚实
+  const plan = Array.isArray(r.planned) ? r.planned.length : 0;
   const n = (r.accounts || []).length;
-  if (n) return n + ' 个号';
-  return r.label && /养号|批量/.test(r.label) ? '—' : '仅生成';
+  const total = plan || n;
+  if (!total) return r.label && /养号|批量/.test(r.label) ? '—' : '仅生成';
+  // 一条结论都没有：说「没有逐号结论」，别把 11 个号都标成"缺"（结果可能明明写着全部成功）
+  if (r.chipsEmpty) {
+    // 逐号才有意义的三种轮次（养号/批量/采集）才说"没记逐号结论"；单号生成轮本来就没有逐号
+    const perAccount = r.mode === 'warmup' || r.mode === 'batch' || r.mode === 'collect';
+    return perAccount ? `${total} 个号 · 没记逐号结论` : '仅生成';
+  }
+  const miss = Array.isArray(r.missing) ? r.missing.length : 0;
+  return miss ? `${total} 个号 · 缺 ${miss}` : `${total} 个号`;
 }
 function modeTextOf(mode) {
   return ({ warmup: '养号', batch: '批量生成+发布', collect: '数据采集', auto: '视频+图文', video: '仅视频', text: '仅图文', post: '发布' })[mode] || mode || '任务';
@@ -899,6 +1073,18 @@ function modeTextOf(mode) {
 const runsProblemCount = computed(() => runs.value.filter((r) => runLevel(r) !== 'ok').length);
 const runsHasProblem = computed(() => runsProblemCount.value > 0);
 const runsShown = computed(() => (runsFailedOnly.value ? runs.value.filter((r) => runLevel(r) !== 'ok') : runs.value));
+
+// ── 首屏只渲染最近 3 轮（2026-11-21）──
+// 最近 7 天常有 30~40 轮，一行一天也要铺好几屏，把「内容生成」顶到第二屏以后。
+// 默认折叠到 3 轮，底部一个按钮展开全部；数量全从 runsShown 算，不写死。
+const RUN_PREVIEW = 3;
+const showAllRuns = ref(false);
+// 折叠时取「最新 3 轮」（runs 本身新→旧），展开时全量
+const visibleRuns = computed(() =>
+  showAllRuns.value ? runsShown.value : runsShown.value.slice(0, RUN_PREVIEW),
+);
+const runsHiddenCount = computed(() => Math.max(0, runsShown.value.length - visibleRuns.value.length));
+const runsCollapsible = computed(() => runsShown.value.length > RUN_PREVIEW);
 const runsSummary = computed(() => {
   const all = runs.value;
   if (!all.length) return '最近 7 天还没有跑完的轮次';
@@ -908,12 +1094,13 @@ const runsSummary = computed(() => {
     ? `最近 7 天 ${all.length} 轮 · ${ok} 轮全成功 · ${bad} 轮有问题`
     : `最近 7 天 ${all.length} 轮 · 全部成功`;
 });
-// 按日期分组（今天 / 昨天 / 具体日期），组内新→旧
-const runGroups = computed(() => {
+// 按日期分组（今天 / 昨天 / 具体日期），组内新→旧。
+// total = 这一天总共几轮；rows = 折叠后实际渲染的行（展开时 rows.length === total）。
+function groupRunsByDate(list) {
   const today = new Date().toLocaleDateString('sv-SE');
   const yest = new Date(Date.now() - 86400000).toLocaleDateString('sv-SE');
   const map = new Map();
-  for (const r of runsShown.value) {
+  for (const r of list) {
     if (!map.has(r.date)) map.set(r.date, []);
     map.get(r.date).push(r);
   }
@@ -921,10 +1108,57 @@ const runGroups = computed(() => {
     date,
     title: date === today ? '今天' : date === yest ? '昨天' : date,
     rows,
+    total: rows.length,
   }));
+}
+const runGroups = computed(() => {
+  // 先从全量分组算出每组的 total，再按「最新 3 轮」截断：
+  // 这样同一天有多轮时日期小标题照旧出现（组不散），也还能说出这天一共几轮。
+  const full = groupRunsByDate(runsShown.value);
+  if (showAllRuns.value) return full;
+  const keep = new Set(visibleRuns.value);
+  return full
+    .map((g) => ({ ...g, rows: g.rows.filter((r) => keep.has(r)) }))
+    .filter((g) => g.rows.length);
 });
 
+/* ── 后台模式即时开关（2026-11-15）── */
+const bgMode = ref(true);      // 默认开（用户的期望就是"别打扰我"）
+const bgBusy = ref(false);
+
+/** 从配置读初值 */
+async function loadBgMode() {
+  try {
+    const cfg = await window.xnowpost.getConfig();
+    if (cfg && typeof cfg.backgroundMode === 'boolean') bgMode.value = cfg.backgroundMode;
+  } catch (_) { /* 读不到就按默认 true */ }
+}
+
+/**
+ * 切换：**立刻作用于已经开着的窗口**（这是祥哥要的"即时反应"）。
+ * IPC 内部会 ① 跑 scripts/park-env.ps1 -All（或 -All -Restore）② 把开关写进 user.json。
+ */
+async function toggleBgMode() {
+  if (bgBusy.value) return;
+  const next = !bgMode.value;
+  bgBusy.value = true;
+  try {
+    const r = await window.xnowpost.parkAllEnvs({ on: next });
+    if (r && r.ok) {
+      bgMode.value = next;
+      store.addLog('info', `后台模式${next ? '开启' : '关闭'}：${r.moved || 0} 个窗口已${next ? '移到屏幕外' : '移回屏幕'}`);
+    } else {
+      store.addLog('error', `后台模式切换失败：${r?.message || '未知原因'}`);
+    }
+  } catch (e) {
+    store.addLog('error', `后台模式切换异常：${String(e.message || e)}`);
+  } finally {
+    bgBusy.value = false;
+  }
+}
+
 onMounted(async () => {
+  loadBgMode();      // 后台模式开关初值（从配置读，读不到按"开"）
   refreshPlan();
   planTimer = setInterval(refreshPlan, 30000);
   // 轮次记录 30 秒刷一次：调度器跑完到写入记录最多差几十秒，用户切回首页就能看到
@@ -1046,7 +1280,7 @@ a.x-btn { text-decoration: none; }
 .status-strip .x-dot { flex: 0 0 7px; }
 .status-strip .x-dot.warn { animation: pulse 1.5s infinite; }
 .status-text { flex: 1; min-width: 0; }
-.status-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.status-badges { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; min-width: 0; }
 .status-badges .x-tag.mute { font-family: var(--font-mono); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -1444,6 +1678,9 @@ table.plan tr.sep td {
 .c-state { width: 190px; text-align: right; }
 .c-state .fin { margin-left: 6px; font-size: 10.5px; color: var(--text-3); }
 table.plan .dim { color: var(--text-3); }
+/* 连续失败标：紧跟任务名，别让它把「时间/账号」列挤窄 */
+table.plan .streak-tag,
+table.runs .streak-tag { margin-left: 6px; font-size: 10px; padding: 1px 5px; vertical-align: 1px; }
 .plan-more { padding: 8px 10px 0; font-size: 11.5px; color: var(--text-3); }
 
 /* ── 已完成任务（2026-11-01 替代「待发布内容」） ── */
@@ -1466,7 +1703,12 @@ table.runs tr.run-row:hover td { background: color-mix(in srgb, var(--brand) 5%,
 table.runs tr.run-row.open td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 table.runs .dim { color: var(--text-3); }
 .c-accs { width: 168px; }
-.runs-foot { padding: 8px 10px 0; font-size: 11.5px; color: var(--text-3); }
+/* 表脚：折叠/展开按钮 + 一行说明（折叠是首屏减负的主要手段，按钮不能被说明文字挤掉） */
+.runs-foot {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 8px 10px 2px; font-size: 11.5px; color: var(--text-3);
+}
+.runs-foot .x-mini { flex: 0 0 auto; }
 /* 逐号小圆牌：只用状态色，别拿品牌色做装饰 */
 .acc-chip {
   display: inline-block; min-width: 22px; text-align: center;
@@ -1477,6 +1719,8 @@ table.runs .dim { color: var(--text-3); }
 .acc-chip.lv-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .acc-chip.lv-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
 .acc-chip.lv-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+/* 计划里有、这一轮却没有结论的号：虚线灰牌，别让用户以为"没让它跑" */
+.acc-chip.lv-none { color: var(--text-3); background: transparent; border-style: dashed; opacity: .8; }
 tr.run-detail td { padding: 6px 8px 10px 8px; background: color-mix(in srgb, var(--brand) 4%, transparent); }
 .rd-list { display: flex; flex-direction: column; gap: 3px; }
 .rd-row { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; }
@@ -1484,4 +1728,31 @@ tr.run-detail td { padding: 6px 8px 10px 8px; background: color-mix(in srgb, var
 .rd-text { color: var(--text-2); white-space: normal; word-break: break-all; }
 .rd-empty, .rd-reason { font-size: 11.5px; color: var(--text-3); }
 .rd-reason { margin-top: 4px; }
+/* ── 后台模式开关（首页顶栏，2026-11-15）── */
+/* 必须显式 row + nowrap：.x-head 是 flex 容器，label 里的 span/div 会被当成
+   flex item 竖着排（2026-11-15 真机截图：后台模式/开关/提示 各占了一行）。 */
+.bgmode {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  margin-left: 14px;
+  padding: 3px 10px 3px 8px;
+  border-radius: 999px;
+  background: var(--bg3);
+  border: 1px solid var(--stroke);
+  cursor: pointer;
+  user-select: none;
+  line-height: 1;
+}
+.bgmode > span,
+.bgmode > div { flex: 0 0 auto; }
+.bgmode:hover { border-color: var(--brand); }
+.bgmode-label { font-size: 12px; color: var(--text-2); }
+.bgmode .x-switch { transform: scale(0.82); }
+.bgmode-hint { font-size: 11px; color: var(--text-3); }
 </style>

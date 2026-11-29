@@ -22,10 +22,24 @@ files:
   - scripts/tk-login-batch.mjs
   - scripts/tk-profile-sync.mjs
   - scripts/tk-profile-edit.mjs
+  # Instagram 的三个脚本（2026-11-13 加平台时补）：登录 / 资料同步 / 养号。
+  # 漏一个的后果是「界面上点了没反应」—— `app.asar.unpacked/scripts/xxx` 不存在直接 ENOENT，
+  # 而错误只在日志里。加新平台脚本时**必须同时加到这里**。
+  - scripts/ins-login-batch.mjs
+  - scripts/ins-profile-sync.mjs
+  # 2026-11-15：YouTube 抓资料（之前落到 tk-profile-sync 导致必然失败）
+  - scripts/yt-profile-sync.mjs
+  # 2026-11-15：登录后同一浏览器里抓资料、且**不关窗口**（后续发布/养号直接用）
+  - scripts/login-and-sync.mjs
+  - scripts/ins-warmup.mjs
+  - scripts/ins-profile-edit.mjs
+  - scripts/ins-switch-professional.mjs
   # 环境窗口标题看护（主进程 spawn 的常驻 PowerShell，给窗口标题打 TKxx 前缀）
   - scripts/env-title-watch.ps1
   # 把自动开的浏览器窗口缩到任务栏（资料刷新/采集这类只读任务用；缺了它会静默不缩）
   - scripts/minimize-env.ps1
+  # 2026-11-15：后台模式要把窗口 park 到屏幕外。漏了它 → 界面点开关报「缺少 scripts/park-env.ps1」
+  - scripts/park-env.ps1
   # FoxProfile 守护/最小化：它没有托盘，点 × 会连 API 一起关（启动时自动拉起 + 收进任务栏）
   - scripts/minimize-foxprofile.ps1
   - scripts/foxprofile-guard.ps1
@@ -33,6 +47,15 @@ files:
   - scripts/grow-broll-library.mjs
   # 自动养号：定时器/界面 spawn 它（漏了这条，界面点了养号会报找不到脚本）
   - scripts/tk-warmup.mjs
+  # 2026-11-15：YouTube 养号（调度器按平台挑脚本，见 src/warmup-scripts.js）
+  # ⚠️ 审计发现的真 bug：这行漏了整整一轮 —— 开发态能跑，装出来的包里
+  #    `scripts/yt-warmup.mjs` 根本不存在，定时养号会 ENOENT。
+  #    `check-script-files.mjs` 当时没报，是因为它把 asarUnpack 的 `scripts/**` 也算成"已列出"
+  #    （守卫已同时修正：只认 files 段）。
+  - scripts/yt-warmup.mjs
+  # 2026-11-15：关掉 Firefox 窗口遮挡检测（屏幕外窗口的内容进程会被挂起 →
+  # FoxProfile /page/* 60 秒无响应，养号白跑）。重装 FoxProfile / 新建环境后要手动再跑一次。
+  - scripts/set-firefox-occlusion-prefs.mjs
   - assets/**/*
   - package.json
 extraResources:

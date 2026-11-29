@@ -274,3 +274,19 @@ test('总结行会带上"卡住N次"（日志/回报一眼能看出是翻页问�
   const line = summarizeWarmup({ videos: 11, playedCount: 11, watchedSec: 160, stuck: 20, counts: { like: 1, favorite: 0, follow: 0, comment: 0 } }, 'TK02');
   assert.match(line, /卡住20次/);
 });
+
+import { videosCapFor } from '../../src/warmup.js';
+
+// 2026-11-16 真机：02:00 那轮 11 个号全都看满 40 条就收工（约 9~10 分钟），
+// 15~30 分钟的预算一半没用上。条数上限必须随分钟数放大。
+test('videosCapFor：随分钟数放大，显式 --videos 优先', () => {
+  assert.equal(videosCapFor(15), 60);
+  assert.equal(videosCapFor(30), 120);
+  assert.equal(videosCapFor(1), 40, '短号也不低于 40（保持老行为）');
+  assert.equal(videosCapFor(15, 7), 7, '显式指定就按指定的来');
+  assert.equal(videosCapFor(999), 500, '有硬上限，别无限跑');
+  // Instagram：reels 更长（约 20 秒/条），下限 12 条 —— 2026-11-16 19:54 那轮 Ins 也是
+  // 12 条就被掐掉（预算 5~10 分钟只用了 2~4 分钟）
+  assert.equal(videosCapFor(10, 0, { perMinute: 3, floor: 12 }), 30);
+  assert.equal(videosCapFor(2, 0, { perMinute: 3, floor: 12 }), 12);
+});

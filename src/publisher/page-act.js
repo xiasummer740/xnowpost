@@ -16,12 +16,21 @@
  */
 
 /** 页面内：找一个可点的目标（返回最内层、可命中的那个） */
-const FIND_TARGET = ({ labels, avoid }) => {
+const FIND_TARGET = ({ labels, avoid, exact }) => {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const wants = labels.map((l) => norm(l).toLowerCase()).filter(Boolean);
   const danger = (avoid || []).map((d) => norm(d).toLowerCase()).filter(Boolean);
   if (!wants.length) return null;
 
+  /**
+   * ⚠️ 2026-11-13 真机踩到的：默认是「包含即命中」，而 Ins 的说明框按钮叫 `OK`，
+   * 于是 `"excelokafor".includes("ok")` 成立 → 把页面上一个**用户主页链接**点了，
+   * 整条发布流程被带到了别人的主页，日志还写着"点了 OK"。
+   * 所以短的通用词（OK/Got it/Next…）必须用 exact 匹配。
+   */
+  const match = exact
+    ? (t) => wants.includes(t)
+    : (t) => wants.some((w) => t === w || t.includes(w));
   const inViewport = (r) => r.width > 6 && r.height > 6
     && r.x >= -2 && r.y >= -2
     && r.x + r.width <= window.innerWidth + 2
@@ -38,7 +47,7 @@ const FIND_TARGET = ({ labels, avoid }) => {
   for (const el of cands) {
     const txt = norm(el.innerText).toLowerCase();
     if (!txt || txt.length > 40) continue;
-    if (!wants.some((w) => txt === w || txt.includes(w))) continue;
+    if (!match(txt)) continue;
     // 危险词一票否决：绝不能把「Cancel post」当成「Cancel」点掉（2026-10-18 21:22 翻车过）
     if (danger.some((d) => txt.includes(d))) continue;
     const r = el.getBoundingClientRect();
@@ -62,14 +71,15 @@ const FIND_TARGET = ({ labels, avoid }) => {
 
 /**
  * 用真实鼠标点一个按钮，并（可选）确认预期变化真的发生了。
- * @param {string[]} labels 允许的按钮文字（大小写不敏感，包含即可）
+ * @param {string[]} labels 允许的按钮文字（默认大小写不敏感、包含即可）
  * @param {object} opts
+ * @param {boolean} [opts.exact] true = 文字必须完全相等（短词 OK / Next 必须用这个）
  * @param {Function} [opts.verified] 返回 true 表示"变化已发生"；给了就会轮询 150ms × 8 次
  * @param {Function} [opts.log]
  * @returns {Promise<{clicked:boolean, label?:string, verified?:boolean, why?:string}>}
  */
-export async function clickLabel(page, labels, { verified = null, timeoutMs = 1500, log = () => {}, avoid = [] } = {}) {
-  const target = await page.evaluate(FIND_TARGET, { labels, avoid }).catch(() => null);
+export async function clickLabel(page, labels, { verified = null, timeoutMs = 1500, log = () => {}, avoid = [], exact = false } = {}) {
+  const target = await page.evaluate(FIND_TARGET, { labels, avoid, exact }).catch(() => null);
   if (!target) return { clicked: false, why: `页面上找不到可点的「${labels.join('/')}」` };
 
   await page.mouse.click(target.cx, target.cy);

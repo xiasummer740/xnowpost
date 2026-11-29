@@ -12,6 +12,8 @@
  *   - Key / 密码**永远不进**模型上下文，也不进预览和审计账本（`redactDeep`）。
  */
 
+import { platformKeys, PUBLISH_PLATFORMS } from '../../src/platforms/index.js';
+
 /** 工具权限级别 */
 export const LEVEL = {
   READ: 'read',       // 只读：直接执行
@@ -51,6 +53,29 @@ export const SCHEDULE_MODE_LABEL = {
 
 /** 单轮发布上限（和 `src/output-scan.js` 的 DEFAULT_MAX_PER_RUN 同口径） */
 export const PUBLISH_MAX_PER_TURN = 3;
+
+/**
+ * 平台枚举（2026-11-15）：以前写死 `['tiktok','instagram']`，加 YouTube 后助手
+ * **根本没法把 platform 传成 youtube**（JSON Schema 会先拒掉），用户看到的只是"助手不听话"。
+ * 现在从平台注册表取；发布只列真接了发布器的（`PUBLISH_PLATFORMS`），采集列全部已注册平台。
+ */
+const COLLECT_PLATFORMS = platformKeys();
+export { PUBLISH_PLATFORMS };
+
+/**
+ * 业务方向的中文名（确认卡上用）。
+ * key 必须和 `src/engine/strategy.js` 的 STRATEGIES 一致 —— 助手传错 key，
+ * 引擎会退出码 1 并列出可选，用户会看到"跑了一轮什么都没出"。
+ */
+export const STRATEGY_LABELS = {
+  growth_tips: '海外 · 涨粉运营干货',
+  price_hook: '海外 · 涨粉价格引爆',
+  social_proof: '海外 · 涨粉信任背书',
+  agent_recruit: '海外 · 代理计划',
+  multi_platform: '海外 · 矩阵攻略',
+  vpn_promo: '海外 · VPN 网络服务',
+  ad_delivery: '国内 · 投放服务（播放/互动数据）',
+};
 /** 一轮对话最多带几轮历史（防止上下文无限长大把费用拉起来） */
 export const MAX_HISTORY_MESSAGES = 24;
 
@@ -79,8 +104,12 @@ export const TOOL_DEFS = [
   {
     name: 'get_pending',
     level: LEVEL.READ,
-    description: '查还有哪些内容没发布（默认只算当天），以及被跳过的原因统计。',
-    parameters: obj({ includeOld: { type: 'boolean', description: '是否把历史日期的会话也算进来' } }),
+    description: '查还有哪些内容没发布（默认只算当天），以及被跳过的原因统计。'
+      + '各平台的待发队列是分开的：传 platform 才看得到对应平台的那一份。',
+    parameters: obj({
+      includeOld: { type: 'boolean', description: '是否把历史日期的会话也算进来' },
+      platform: { type: 'string', enum: PUBLISH_PLATFORMS, description: `看哪个平台的队列；不传=按 TikTok 的标记算（已接：${PUBLISH_PLATFORMS.join(' / ')}）` },
+    }),
   },
   {
     name: 'get_schedule',
@@ -91,7 +120,8 @@ export const TOOL_DEFS = [
   {
     name: 'get_accounts',
     level: LEVEL.READ,
-    description: '列出所有账号：环境名、编号、用户名、登录态、最后发布时间。',
+    description: '列出所有账号：环境名、账号名、**平台**（tiktok / instagram）、用户名、登录态、账号异常（被平台停用/要验证）、最后发布时间。'
+      + '用户问「Ins 的号怎么样了」「哪些号被封了」时用它。',
     parameters: obj(),
   },
   {
@@ -203,12 +233,18 @@ export const TOOL_DEFS = [
     name: 'run_engine',
     level: LEVEL.SPEND,
     description: '跑一轮内容生成（会花钱：一条视频约 ¥0.03 = 文案 ¥0.01 + 封面生图 ¥0.02；mode=text 只出文案约 ¥0.01）。'
-      + '用户指定了账号（如「发 TK02」「账号 02」）时**必须**传 account：这样生成完会直接发到那个账号；'
-      + '不传则账号由配置决定（通常是账号 01），生成完只是一份待发内容。',
+      + '用户指定了账号（如「发 TK02」「账号 02」「发到 INS01」）时**必须**传 account：这样生成完会直接发到那个账号；'
+      + '不传则账号由配置决定（通常是账号 01），生成完只是一份待发内容。'
+      + '账号名：TikTok 是 "01"…"11"，Instagram 是 "INS01"/"INS02"…。',
     parameters: obj({
       mode: { type: 'string', enum: ['video', 'text'] },
       topic: { type: 'string', description: '主题，留空让 AI 自由发挥' },
-      account: { type: 'string', description: '目标账号编号（配置里的 01…10），如 "02"；传了就生成完直发这个号' },
+      strategy: {
+        type: 'string',
+        enum: ['growth_tips', 'price_hook', 'social_proof', 'agent_recruit', 'multi_platform', 'vpn_promo', 'ad_delivery'],
+        description: '业务方向（可选，决定市场）：vpn_promo / growth_tips / price_hook / social_proof / agent_recruit / multi_platform = 海外市场（TikTok 涨粉、VPN、代理）；ad_delivery = 国内市场（短视频投放 & 互动数据）。海外和国内不会出现在同一条视频里；不传=按权重轮换',
+      },
+      account: { type: 'string', description: '目标账号（配置里的名字）：TikTok 用 "02"，Instagram 用 "INS02"；传了就生成完直发这个号（会按这个号自己的平台选发布器）' },
       autoPublish: { type: 'boolean', description: '给了 account 时是否生成完自动发布，默认 true' },
     }, ['mode']),
   },
@@ -218,7 +254,8 @@ export const TOOL_DEFS = [
     description: `把待发布的内容发出去（每次最多 ${PUBLISH_MAX_PER_TURN} 条，避免一次误发太多）。`
       + '用户指定了账号时必须传 account —— 不传会发到配置里的第一个账号（通常是 01），发了就撤不回来。'
       + '用户点名了**具体哪一条**（标题、第几条、某个时间）时必须传 pick，不许"随便挑一条发"。'
-      + '要挑哪条先用 get_pending 拿序号（n）和标题，再照抄进 pick。',
+      + '要挑哪条先用 get_pending 拿序号（n）和标题，再照抄进 pick。'
+      + '**各平台的待发队列完全分开**：发 Ins 传 account=INS0x / env=INS0x / platform=instagram；发 YouTube 传 account=YT01 / platform=youtube；都不传就是 TikTok。',
     parameters: obj({
       pick: {
         type: 'array',
@@ -228,17 +265,37 @@ export const TOOL_DEFS = [
       },
       maxCount: { type: 'number', description: `没传 pick 时发几条，1~${PUBLISH_MAX_PER_TURN}，默认 1` },
       all: { type: 'boolean', description: '当天待发的全部发出去（等同界面里条数选「全部」）；用户没明说别传' },
-      account: { type: 'string', description: '发到哪个账号（配置里的 01…10），如 "02"；强烈建议总是给' },
-      env: { type: 'string', description: '或直接给环境名，如 "TK02"（与 account 二选一）' },
+      account: { type: 'string', description: '发到哪个账号：TikTok 是 "02"，Instagram 是 "INS02"' },
+      env: { type: 'string', description: '或直接给环境名，如 "TK02" / "INS02"（与 account 二选一）' },
+      platform: {
+        type: 'string',
+        enum: PUBLISH_PLATFORMS,
+        description: `发到哪个平台（已接：${PUBLISH_PLATFORMS.join(' / ')}）。不传时按 account/env 反查；`
+          + '两个都没传就默认 tiktok。每个平台的"已发布"标记是分开的，同一条内容可以各发一次',
+      },
       includeOld: { type: 'boolean', description: '是否包含历史日期的会话（默认 false；pick 里点名的旧会话照发）' },
     }),
   },
   {
     name: 'run_collect',
     level: LEVEL.SPEND,
-    description: '跑一轮数据采集（会开浏览器，约 2~3 分钟，不花 AI 钱）。',
+    description: '跑一轮数据采集（会开浏览器，约 2~3 分钟，不花 AI 钱）。'
+      + '要只采某个平台就传 platform；不传会按账号全采（TikTok 和 Ins 混在一轮里）。',
     parameters: obj({
-      accounts: { type: 'string', description: '账号编号，逗号分隔，如 "01,02"；不填=全部' },
+      accounts: { type: 'string', description: '账号名，逗号分隔（TikTok 用 "01,02"，Instagram 用 "INS01,INS02"）；不填=全部' },
+      platform: { type: 'string', enum: COLLECT_PLATFORMS, description: `只采这个平台；不传=全部平台（已注册：${COLLECT_PLATFORMS.join(' / ')}）` },
+    }),
+  },
+
+  {
+    name: 'run_warmup',
+    level: LEVEL.SPEND,
+    description: '跑一轮自动养号（会开浏览器、真的看视频/点赞，约 N 分钟，不花 AI 钱）。'
+      + 'TikTok / Instagram / YouTube 都支持；不传 platform 就按 account 反查。',
+    parameters: obj({
+      account: { type: 'string', description: '只养这个号（环境名，如 TK01 / INS03 / YT01）' },
+      platform: { type: 'string', enum: COLLECT_PLATFORMS, description: `哪个平台的养号；不传按 account 反查（已接：${COLLECT_PLATFORMS.join(' / ')}）` },
+      minutes: { type: 'number', description: '养几分钟（1~30，默认 8）' },
     }),
   },
 
@@ -545,11 +602,12 @@ export function describeToolCall(name, args = {}, ctx = {}) {
     case 'run_engine': {
       // 只出文案：没有成片，什么都不发 —— 卡上必须写清楚。
       // 2026-10-19 实测：卡里写「账号按配置（通常是 01）· 会花钱」，用户以为会发到 01。
+      const biz = STRATEGY_LABELS[a.strategy] ? `，业务方向「${STRATEGY_LABELS[a.strategy]}」` : '';
       if (a.mode === 'text') {
-        return `跑一轮只出文案（约 ¥0.01，只调 DeepSeek）${a.topic ? `，主题「${a.topic}」` : ''} · 不配音、不生图、不合成、不发布 · 会花钱`;
+        return `跑一轮只出文案（约 ¥0.01，只调 DeepSeek）${a.topic ? `，主题「${a.topic}」` : ''}${biz} · 不配音、不生图、不合成、不发布 · 会花钱`;
       }
       const who = a.account ? ` · 生成完直发账号 ${a.account}` : ' · 账号按配置（通常是 01）';
-      return `跑一轮视频生成（约 ¥0.03：文案 ¥0.01 + 封面生图 ¥0.02）${a.topic ? `，主题「${a.topic}」` : ''}${who} · 会花钱`;
+      return `跑一轮视频生成（约 ¥0.03：文案 ¥0.01 + 封面生图 ¥0.02）${a.topic ? `，主题「${a.topic}」` : ''}${biz}${who} · 会花钱`;
     }
     case 'run_publish': {
       const who = a.account ? ` · 发到账号 ${a.account}` : a.env ? ` · 发到 ${String(a.env).toUpperCase()}` : ' · 发到默认账号（01）';
@@ -866,7 +924,7 @@ export function listUndoable(stack, now = Date.now(), windowMs = UNDO_WINDOW_MS)
 export function buildSystemPrompt({ today = '', appVersion = '', model = '', memory = [] } = {}) {
   const memBlock = formatMemoryForPrompt(memory);
   return [
-    '你是 XNOWPost（TikTok 自动发布工具）的内置运维助手，只说中文。',
+    '你是 XNOWPost（多平台自动发布工具：TikTok + Instagram）的内置运维助手，只说中文。',
     `今天是 ${today}，应用版本 ${appVersion}${model ? `，当前文案模型 ${model}` : ''}。`,
     '',
     '工作方式：',
@@ -879,7 +937,7 @@ export function buildSystemPrompt({ today = '', appVersion = '', model = '', mem
     '   必须再调 get_last_task 看真实结果（账本 / FAILED 标记 / 进程是否还在），然后给三态结论：',
     '   ✅ 已发布 / ❌ 失败（附原因）/ ⏳ 还在跑（附已等多久）。**不许把"已启动"说成"已发布"。**',
     '7. 结论要写在第一行，别让用户自己去翻工具行；失败时给出可执行的下一步。',
-    '8. **用户点名了账号/环境（「发 TK02」「账号 02」「发到 03 号」）时，run_engine / run_publish 必须带 account**。',
+    '8. **用户点名了账号/环境（「发 TK02」「账号 02」「发到 INS01」）时，run_engine / run_publish 必须带 account**。',
     '   不传就等于"发到默认账号 01"，发出去撤不回来 —— 2026-10-19 真出过这事故。拿不准就先问，',
     '   宁可多问一句，也不许先跑再报告「发错号了」。',
     '9. **用户点名了"具体哪一条"（标题、第几条、某个生成时间）时，run_publish 必须带 pick**：',
@@ -891,6 +949,19 @@ export function buildSystemPrompt({ today = '', appVersion = '', model = '', mem
     '   只有用户说「全发」才传 all: true。',
     '   pick 点名的条目即使是历史日期也照发（不需要 includeOld），别再追问"要不要 includeOld"。',
     '',
+    '平台（很重要，各平台是**完全分开**的）：',
+    '- 账号名：TikTok 是 `01`…`11`，Instagram 是 `INS01`/`INS02`…，YouTube 是 `YT01`；用户说「03 号」= TikTok 的 03。',
+    '- **待发队列、已发布标记、定时任务、养号、采集都是按平台分开的**，同一条内容可以每个平台各发一次。',
+    '- 发非 TikTok 的内容时必须让平台落到对应值：传 account=INS0x / env=INS0x / platform=instagram，',
+    '  或 account=YT01 / platform=youtube。都不传 = 按 TikTok 处理（这是历史默认）。',
+    '- get_pending 也要带 platform，否则看到的是 TikTok 的队列，序号和别的平台对不上。',
+    '- 用户问「哪个号被封了 / 号还能用吗」：用 get_accounts，看 `accountState`（suspended=平台已停用、challenge=要人工验证）',
+    '  和 `loggedIn`（cookie 层）—— **cookie 有效不等于账号可用**，被停用的号 cookie 还在。',
+    '- 平台能力不一样，别一概而论：TikTok 支持视频自动发布 + 养号 + 图文入库；',
+    '  Instagram 支持视频(Reels) + 图文轮播发布 + 养号 + 只采主页三项（粉丝/关注/帖子），',
+    '  **Ins 网页版改不了用户名和全名**（只能 App 改），也没有播放/触达数据（个人号没有 insights）；',
+    '  YouTube 支持视频发布（Studio 四步向导，竖屏内容按 Shorts 分发）+ 资料同步，**养号还没接**。',
+    '',
     '事实口径（很重要，别搞错）：',
     '- 「未确认」= 点过发布按钮但没能证明已公开：不算成功、也不会重发，需要人工去后台核对。',
     '- 图标/日报里的「—」= 没采到数据，不是 0；这些账号本来就没播放/粉丝。',
@@ -900,7 +971,7 @@ export function buildSystemPrompt({ today = '', appVersion = '', model = '', mem
     '  跑生成 / 发布 / 采集不可撤销（钱和内容已经出去了），所以这类动作要更谨慎。',
     '',
     '记忆：',
-    '- 用户说了会复用的偏好（例如「配音一律英文」「09:05 只发视频」「02 号是英国号」）时，',
+    '- 用户说了会复用的偏好（例如「配音一律英文」「09:05 只发视频」「02 号是英国号」「INS03 只养号不发」）时，',
     '  用 remember 记下来；一次性的问题不要记。',
     '- 记之前先用 get_memory 看有没有记过，重复的不要记第二遍。',
     '- 用户让你忘掉某事时用 forget。',

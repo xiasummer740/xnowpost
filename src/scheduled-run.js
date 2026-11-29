@@ -23,8 +23,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from './fs-atomic.js';
 
-/** 轮次结果码（也是 `describeScheduledRun()` 的分支集合） */
-export const RUN_RESULTS = ['ok', 'partial', 'unconfirmed', 'insufficient', 'timeout', 'failed', 'skipped'];
+/**
+ * 轮次结果码（也是 `describeScheduledRun()` 的分支集合）。
+ *
+ * `interrupted`（2026-11-15 加）：调度器是应用的子进程，应用被关/重启时正在跑的那一轮
+ * 连收尾都没有 —— 启动时由 main.js 补一条 interrupted 记录（electron/lib/interrupted-run.js），
+ * 免得首页只显示"今天没跑过"，用户分不清"我关了应用"和"任务失败了"。
+ */
+export const RUN_RESULTS = ['ok', 'partial', 'unconfirmed', 'insufficient', 'timeout', 'failed', 'skipped', 'interrupted'];
 
 /** 模式 → 人话（和 `electron/lib/assistant-tools.js` 的 SCHEDULE_MODE_LABEL 同口径） */
 export const RUN_MODE_LABEL = {
@@ -116,6 +122,11 @@ export function fmtCost(n) {
  *   `[{ env: 'TK05', level: 'warn', text: '⚠️ TK05 看了 4 条…' }]`
  * 由 `src/run-accounts.js` 从子进程输出解析而来（不是靠搜日志文字判成败）。
  * 首页「已完成任务」表就是读它，所以只存结论，不存整段日志。
+ *
+ * `planned`（2026-11-03 加）：这一轮**计划**覆盖哪些环境（`['TK01','TK02',…]`）。
+ * 光有 `accounts` 看不出「01/02/03 是没跑，还是跑了但记录丢了」——用户 2026-11-03 就是
+ * 盯着「养号 8 个号」问「其它账号呢，什么状态也没说呀」。有了 planned，界面就能把缺的号
+ * 灰着列出来（`mergePlannedAccounts()`）。
  */
 export function buildRunRecord({
   job = {},
@@ -127,6 +138,7 @@ export function buildRunRecord({
   session = '',
   logFile = '',
   accounts = [],
+  planned = [],
 } = {}) {
   const startedAt = Number(startedAtMs) || Date.now();
   const finishedAt = Number(finishedAtMs) || startedAt;
@@ -139,6 +151,10 @@ export function buildRunRecord({
       level: ['ok', 'warn', 'error'].includes(a.level) ? a.level : 'ok',
       text: String(a.text || '').slice(0, 120),
     }));
+  const plan = [...new Set((Array.isArray(planned) ? planned : [])
+    .map((e) => String(e || '').trim().slice(0, 12))
+    .filter(Boolean))]
+    .slice(0, 30);
   return {
     v: 1,
     jobId: Number.isFinite(Number(job.id)) ? Number(job.id) : null,
@@ -156,6 +172,7 @@ export function buildRunRecord({
     session: String(session || ''),
     logFile: String(logFile || ''),
     accounts: accs,
+    planned: plan,
   };
 }
 
@@ -286,6 +303,10 @@ export function describeScheduledRun(record, ev = {}) {
       return `⏱️ 定时轮次超时${where}：子进程被强制结束，产物/发布状态未知，本轮没重试 —— 请人工确认${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     case 'skipped':
       return `⏭️ 定时轮次跳过${where}：${r.reason || '本轮没有执行'}${withTook()}。`;
+    case 'interrupted':
+      // 应用被关/重启导致这一轮被杀：**不是任务本身失败**，必须说清楚，
+      // 否则用户会当成"跑了但失败"，或者更糟——以为根本没安排这一轮。
+      return `⏸️ 定时轮次被中断${where}：应用在这一轮跑的过程中被关闭/重启，没有收尾记录（不是任务失败）。到点会照常再跑${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     case 'failed':
     default: {
       const stage = evidence.failed && evidence.failed.stage ? ` · 卡在「${evidence.failed.stage}」` : '';

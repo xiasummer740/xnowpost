@@ -54,6 +54,28 @@ function parsePureNumber(str) {
   return Math.round(applySuffix(n, m[2]));
 }
 
+/**
+ * 累加一组帖子里的某个计数（Instagram 的 likes / comments）。
+ *
+ * 2026-11-29 修：调用方原先自己 `String(v).replace(/[,KMB]/gi,'')` 再 parseFloat，
+ * 把 `'2.3K'` 算成 **2.3**、`'1.2M'` 算成 1.2 —— 万赞帖子记成个位数。
+ * 这里统一走 parseStatNumber（支持 1,234 / 12.5K / 1.2万 / 3亿）。
+ *
+ * @returns {{sum:number, any:boolean}} any=至少一条有值（'0' 也算有值：0 赞是真话）
+ */
+export function sumPostCounts(posts, key) {
+  let sum = 0;
+  let any = false;
+  for (const p of Array.isArray(posts) ? posts : []) {
+    const raw = p == null ? null : p[key];
+    if (raw === null || raw === undefined) continue;
+    any = true;
+    const n = parseStatNumber(raw);
+    if (n !== null) sum += n;
+  }
+  return { sum, any };
+}
+
 function isBoundary(text, at, len) {
   const before = at > 0 ? text[at - 1] : '';
   const after = at + len < text.length ? text[at + len] : '';

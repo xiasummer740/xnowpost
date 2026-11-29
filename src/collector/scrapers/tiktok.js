@@ -1,5 +1,6 @@
 import { readDashboard, extractMetrics, pickAtUsername } from './common.js';
 import { scrapeProfileCounts } from './tiktok-profile.js';
+import { coverageOf } from '../result.js';
 
 /**
  * TikTok 创作者后台指标
@@ -45,9 +46,11 @@ export function looksInsufficient(lines = []) {
   return hits > 0 && placeholders === hits;
 }
 
+const ANALYTICS_URL = 'https://www.tiktok.com/creator-center/analytics';
+
 export async function scrapeTikTok(page, { username: wantUser } = {}) {
   try {
-    await page.goto('https://www.tiktok.com/creator-center/analytics', {
+    await page.goto(ANALYTICS_URL, {
       waitUntil: 'domcontentloaded',
       timeout: 20000,
     });
@@ -59,7 +62,26 @@ export async function scrapeTikTok(page, { username: wantUser } = {}) {
   await page.waitForTimeout(8000);
 
   // 未登录 / 页面为空 → 这里直接抛错（明确报错，不编造数据）
-  const raw = await readDashboard(page, 'TikTok');
+  //
+  // ⚠️ 2026-11-07：01 号每一轮都倒在「页面内容为空」，整号 8 项全「—」。
+  // 那不是结构变了 —— readDashboard 判的是 `lines.length < 3`，也就是**骨架出来了、文本还没渲染**。
+  // 固定 8 秒对慢号不够，而"数据不足/未登录/打不开环境"这三种才是真没法等。
+  // 所以：先带更长重试读一次，仍空就重新打开页面再来一遍（最多多花约 20 秒），
+  // 还不行才当失败上报 —— 宁可多等，也别把"慢"报成"没数据"。
+  let raw;
+  try {
+    raw = await readDashboard(page, 'TikTok');
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/未登录/.test(msg)) throw e;   // 掉登录靠等待解决不了
+    console.log(`  ⚠️ 第一次读页面失败：${msg.slice(0, 90)}`);
+    console.log('  ↻ 重新打开分析页再读一次（给慢号补 10 秒渲染时间）...');
+    try {
+      await page.goto(ANALYTICS_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    } catch (_) { /* 重开失败就直接进重读，重读会把原因说清 */ }
+    await page.waitForTimeout(10000);
+    raw = await readDashboard(page, 'TikTok', { retries: 3, retryDelayMs: 2500 });
+  }
 
   console.log(`  📋 页面 ${raw.lines.length} 行, URL=${raw.url}, title=${raw.title}`);
   console.log(`  📋 前10行: ${raw.lines.slice(0, 10).join(' | ')}`);
@@ -99,12 +121,25 @@ export async function scrapeTikTok(page, { username: wantUser } = {}) {
   }
 
   const out = Object.keys(merged).length > 0 ? merged : null;
-  // 分析页是占位符，但主页读数成功 → 照样入库（0 粉是真实数据），
-  // 只是要把"播放/点赞/评论仍然缺"这件事传上去，界面上说清楚。
+
+  // ---- 「缺哪几项」必须算出来，不能只报一个 ok ----
+  // 2026-11-07 实测（collect-1106.json）：11 个号里
+  //   08 / 10 只拿到主页 3 项（分析页没解析出播放/点赞/评论），
+  //   11 只拿到分析页 5 项（主页三项全丢），
+  //   02~07、09 缺「评论」。
+  // 但证据里 `partial: 0`、界面上就是一片「—」——用户只看到"丢信息"，看不到丢了几项、丢的是什么。
+  // 旧口径 `partial = insufficient && gotProfile > 0` 只覆盖"分析页全空 + 主页有数"这一种，
+  // 上面三种全部漏判。现在统一走 result.js 的 coverageOf（纯函数，有单测）。
+  const { got, total, missing } = coverageOf(merged);
+  if (missing.length) {
+    console.log(`  ⚠️ 缺 ${missing.length} 项：${missing.join(', ')}（拿到 ${got}/${total}）`);
+  }
+
   return {
     stats: out,
     username,
-    insufficient: insufficient && gotProfile === 0,
-    partial: insufficient && gotProfile > 0,
+    insufficient: got === 0,
+    partial: got > 0 && missing.length > 0,
+    missing,
   };
 }
