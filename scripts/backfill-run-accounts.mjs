@@ -58,10 +58,10 @@ for (const name of files) {
     console.log(`  ⚠️ ${name} 读不了，跳过`);
     continue;
   }
-  if (Array.isArray(rec.accounts) && rec.accounts.length) {
-    unchanged++;
-    continue;   // 已经有结论，别覆盖（运行时写的是最准的）
-  }
+  // 已有的结论优先（运行时写的最准），只把**缺的号**补上：
+  // 2026-11-03 之前这里是"有结论就整条跳过"，于是 14:00 那轮养号（11 个号全跑了）
+  // 因为旧版 400 行缓冲只记了 8 个号，剩下 3 个永远补不回来 —— 首页就显示"8 个号"。
+  const existing = Array.isArray(rec.accounts) ? rec.accounts.filter((a) => a && a.env) : [];
   const started = Number(rec.startedAtMs) || 0;
   const finished = Number(rec.finishedAtMs) || 0;
   if (!started || !finished) {
@@ -71,7 +71,7 @@ for (const name of files) {
   const date = String(rec.date || name.slice(0, 10));
   const lines = readLog(date);
   if (!lines.length) {
-    skipped++;
+    if (existing.length) { unchanged++; } else { skipped++; }
     continue;
   }
   // 时间窗放宽 90 秒：子进程输出的时间戳可能比 startedAtMs 早几秒（进程启动到第一行日志）
@@ -81,16 +81,23 @@ for (const name of files) {
     const t = lineTimeMs(l);
     return Number.isFinite(t) && t >= from && t <= to;
   });
-  const accounts = parseAccountResults(inWindow);
-  if (!accounts.length) {
-    skipped++;
-    console.log(`  ⏭️ ${name}（${rec.label || rec.mode}）窗口内没有逐号行，跳过`);
+  const found = parseAccountResults(inWindow);
+  const known = new Set(existing.map((a) => String(a.env)));
+  const add = found.filter((a) => !known.has(String(a.env)));
+  if (!add.length) {
+    if (found.length || existing.length) {
+      unchanged++;
+    } else {
+      skipped++;
+      console.log(`  ⏭️ ${name}（${rec.label || rec.mode}）窗口内没有逐号行，跳过`);
+    }
     continue;
   }
-  console.log(`  ✅ ${name}（${rec.label || rec.mode}）补 ${accounts.length} 个号：`
-    + accounts.map((a) => `${a.env}:${a.level}`).join(' '));
+  const merged = [...existing, ...add].sort((a, b) => String(a.env).localeCompare(String(b.env)));
+  console.log(`  ✅ ${name}（${rec.label || rec.mode}）补 ${merged.length} 个号（新增 ${add.length}：`
+    + add.map((a) => `${a.env}:${a.level}`).join(' ') + '）');
   if (!dryRun) {
-    rec.accounts = accounts;
+    rec.accounts = merged;
     fs.writeFileSync(full, JSON.stringify(rec, null, 2) + '\n', 'utf8');
   }
   filled++;

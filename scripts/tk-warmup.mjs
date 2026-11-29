@@ -20,10 +20,14 @@
 import fs from 'fs';
 import path from 'path';
 import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
-import { dataPath } from '../src/paths.js';
+import { withOneRetry } from '../src/warmup-retry.js';
+// 互斥闸门：定时那轮在跑时别从命令行再起一个（会关掉它正在用的浏览器）
+import { checkScheduledRound } from '../src/warmup-guard.js';
+import { dataPath, resolveDataDir } from '../src/paths.js';
 import {
   WARMUP_DEFAULTS, planWatchSeconds, planBudgets, shouldAct, actionRegistered, toastRegistered, judgeWarmupRun, summarizeWarmup,
   planAccountMinutes,
+  videosCapFor,
 } from '../src/warmup.js';
 
 const BASE = process.env.FOXPROFILE_API || 'http://127.0.0.1:8000/api/v1';
@@ -66,7 +70,9 @@ const MINUTES_RANGE = (() => {
 const MINUTES = Math.round((MINUTES_RANGE[0] + MINUTES_RANGE[1]) / 2);   // 只用于文案里的"大约"
 const ONLY = (val('--only') || '').toUpperCase();
 const ACCOUNTS = (val('--accounts') || '').split(',').map((s) => s.trim()).filter(Boolean);
-const MAX_VIDEOS = num('--videos', WARMUP_DEFAULTS.videosMax);
+// 条数上限随分钟数放大（2026-11-16：固定 40 条让 15~30 分钟的号只跑 9~10 分钟就收工）
+const VIDEOS_EXPLICIT = num('--videos', 0);
+let MAX_VIDEOS = VIDEOS_EXPLICIT > 0 ? VIDEOS_EXPLICIT : WARMUP_DEFAULTS.videosMax;
 const OUT_DIR = dataPath('data', 'warmup');
 const LOG_JSONL = dataPath('data', 'warmup-log.jsonl');
 
@@ -204,7 +210,10 @@ async function clickAndVerify(page, kind, before, deadlineMs = 4000) {
 /** 打开首页并点开第一条视频（没有这一步视频不会播） */
 async function openFeedAndPlay(page) {
   await page.goto('https://www.tiktok.com/foryou?lang=en', { waitUntil: 'commit' }).catch((e) => {
-    if (!/interrupted by another navigation/i.test(String(e.message || ''))) throw e;
+    // 2026-11-15 补：窗口最小化会打断正在进行的导航，Firefox 报的是 NS_BINDING_ABORTED
+    // （ins-warmup 那边真机撞到过，见 PROGRESS 5L）。两种都吞掉，后面 waitForTimeout 足够缓过来。
+    const m = String(e.message || '');
+    if (!/interrupted by another navigation|NS_BINDING_ABORTED|NS_ERROR_ABORT/i.test(m)) throw e;
   });
   await page.waitForTimeout(7000);
   // 找一个"在视口内"的 feed 卡片，用真实鼠标点它（合成 click 不会触发播放）
@@ -287,7 +296,15 @@ function fpOf(r) {
  * 而 TikTok 的箭头在视频还没加载完时经常"点了不响应" —— 单纯多点几次没用，
  * 换输入方式（键盘 ↓）往往一下就过去了。
  */
-async function nextVideo(page, { waits = [1200, 2200, 3400] } = {}) {
+/**
+ * 翻到下一条。四轮策略，**第 4 轮（round 3）不依赖鼠标**：
+ *   0 = 点右侧箭头 · 1 = 键盘 ↓ · 2 = 连点两下箭头 · **3 = 直接 JS 滚容器**
+ *
+ * 为什么加第 4 轮（2026-11-15 真机）：窗口被 park 到屏幕外之后，
+ * `page.evaluate` 和鼠标事件都明显变慢，前三种策略在"推荐页到底"时每次要磨 2 分半，
+ * 一个号光卡住就白耗 11 分钟。JS 滚容器不过事件循环，最坏情况也只要几百毫秒。
+ */
+async function nextVideo(page, { waits = [1200, 2200, 3400, 900] } = {}) {
   const before = await page.evaluate(READ_VIDEO).catch(() => null);
   const beforeKey = fpOf(before);
   for (let i = 0; i < waits.length; i++) {
@@ -311,6 +328,32 @@ async function advanceFeed(page, round) {
     }
     return null;
   }).catch(() => null);
+
+  /**
+   * 第 4 轮：**完全不依赖鼠标/键盘事件**，直接改滚动容器。
+   * park 到屏幕外之后事件链明显变慢，这一轮纯 JS，几百毫秒就能判断到底有没有下一页。
+   * 依次试：整页滚动 → 所有可滚动的 div（TikTok 的推荐流挂在内部容器上）。
+   */
+  if (round >= 3) {
+    await page.evaluate(() => {
+      const moved = [];
+      try {
+        window.scrollBy({ top: window.innerHeight, behavior: 'instant' });
+        moved.push('window');
+      } catch { /* ignore */ }
+      const cands = [...document.querySelectorAll('div, main, section')];
+      for (const el of cands) {
+        const cs = getComputedStyle(el);
+        if (!/(auto|scroll)/.test(cs.overflowY)) continue;
+        if (el.scrollHeight <= el.clientHeight + 80) continue;
+        el.scrollTop = el.scrollTop + el.clientHeight;
+        el.dispatchEvent(new Event('scroll', { bubbles: true }));
+        moved.push('div');
+      }
+      return moved.length;
+    }).catch(() => {});
+    return;
+  }
 
   if (round === 1) {
     // TikTok 桌面版支持 ↓ 切下一条；箭头卡住时它经常还能用
@@ -355,6 +398,26 @@ async function warmOne(env, minutes) {
   const startedAt = Date.now();
   log(`🏃 ${env} 开始养号（${minutes} 分钟，预算：赞≤${budgets.likes} 藏≤${budgets.favorites} 关注≤${budgets.follows}${DRY ? '｜演练：不看也不点' : ''}）`);
 
+  /**
+   * 窗口策略：**走默认（后台模式下 park 到屏幕外），不要传 minimize**。
+   *
+   * 2026-11-18 真机翻案（08:11 那轮，11 个号）：
+   *   minimize 之后**鼠标事件在 FoxProfile 侧永不返回** —— 点赞直接报
+   *   `点击失败: 浏览器调用失败: timeout of 45000ms exceeded`，
+   *   而同一时刻 `/page/text`、`/page/evaluate` 都正常（读得到视频信息）。
+   *   FoxProfile 的 `mouse.move/click`（control.py:265 → playwright _input.py:47/77）
+   *   本身**没有 timeout**，窗口 IsIconic=true 时就这么挂着；客户端 45 秒放弃后
+   *   触发 `_withRevealRetry` 的 reload / 重拉环境，每条视频要磨 2~3 分钟，
+   *   21 分钟预算只走了 4 条（18s / 11s / 5s / 9s），整轮等于废掉。
+   *
+   * 这和 `src/collector/fox-window.js:3-9` 的 2026-10-23 A/B 是同一个结论：
+   *   **最小化后鼠标点击点不动**（只是这次表现为"挂死不返回"，不是"点了没反应"）。
+   *   park（停到屏幕外、IsIconic=false）才既遮不住屏幕、又能点。
+   *
+   * 2026-11-15 那次把这里改成 minimize 的原因（"park 后播放器不起播"）没复现：
+   * 当时的 park 还没有 `ensureParked()`，窗口会被 Firefox 自己摆回 (120,120) ——
+   * 那其实是"窗口回到桌面上了"，不是"park 有问题"。
+   */
   const { page } = await openFoxPage(env, BASE);
   try {
     const opened = await openFeedAndPlay(page);
@@ -381,8 +444,11 @@ async function warmOne(env, minutes) {
           log(`   ↻ 还停在第 ${records.length} 条（推不动，连续 ${stuckStreak} 次）—— 不重复记账，再推一次`);
           if (await nextVideo(page)) {
             stuckStreak = 0;
-          } else if (stuckStreak >= 4) {
-            log('   ❌ 连续 4 次都推不动：这个号的推荐页现在不换内容，本轮提前结束');
+          } else if (stuckStreak >= 2) {
+            // 2026-11-15 从 4 次改成 2 次：park 到屏幕外之后 evaluate 明显变慢，
+            // 每次重试要 2 分半（真机上 TK02 光卡住就白耗 11 分钟、TK03 白耗 11 分钟）。
+            // 连续两次推不动基本就是真到底了，再试两次纯属浪费预算。
+            log('   ❌ 连续 2 次都推不动：这个号的推荐页现在不换内容，本轮提前结束');
             break;
           }
           continue;
@@ -471,6 +537,12 @@ function resolveEnvList() {
 }
 
 async function main() {
+  // 定时那轮在跑 → 别从命令行抢环境（2026-11-16 19:54 事故）
+  const guard = checkScheduledRound(resolveDataDir());
+  if (!guard.ok) {
+    console.error(`⏭️ ${guard.message}`);
+    process.exit(3);
+  }
   const envs = resolveEnvList();
   if (!envs.length) {
     log('用法：node scripts/tk-warmup.mjs --only TK01 --minutes 10');
@@ -497,9 +569,20 @@ async function main() {
     try {
       // 每个号单独抽时长（用户要的「随机养号时长」），同一天不同号长度不一样才像真的
       const minutesForThis = planAccountMinutes(rng, MINUTES_RANGE);
+      MAX_VIDEOS = videosCapFor(minutesForThis, VIDEOS_EXPLICIT);
       log(`   🎲 ${env} 这次养 ${minutesForThis} 分钟`);
-      const s = await warmOne(env, minutesForThis);
-      sessions.push(s);
+      /**
+       * 环境抖动重跑一次（2026-11-15 审计 P1-5）：近 469 次养号里 86 次没成，
+       * 其中 26 次是「FoxProfile 没起 / 浏览器还在启动 / 页面 150 秒没就绪」——
+       * 这些重跑一次往往就过了，而原来一个号失败就直接 ❌ 跳到下一个号。
+       */
+      const attempt = await withOneRetry(() => warmOne(env, minutesForThis), {
+        gapMs: 20000,
+        onBeforeRetry: (e) => log(`   ↻ ${env} 第一次没成（${String(e.message).slice(0, 60)}），20 秒后重试一次`),
+        sleep,
+      });
+      if (attempt.value) sessions.push(attempt.value);
+      else throw attempt.lastError;
     } catch (e) {
       log(`  ❌ ${env} 养号失败：${e.message}`);
       sessions.push({ env, error: e.message, ok: false, videos: 0, playedCount: 0, watchedSec: 0, counts: {}, problems: [e.message] });

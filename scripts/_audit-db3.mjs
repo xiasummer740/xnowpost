@@ -1,0 +1,10 @@
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync(process.env.APPDATA + "\\xnowpost\\data\\analytics.db", { readOnly: true });
+const cols = db.prepare('PRAGMA table_info("daily_stats")').all().map(c => c.name);
+console.log("  daily_stats 字段:", cols.join(", "));
+const rows = db.prepare("SELECT * FROM daily_stats WHERE date='2026-11-14' LIMIT 6").all();
+console.log("  今天前 6 行:");
+for (const r of rows) console.log("   ", JSON.stringify(r).slice(0, 160));
+const byPlat = db.prepare("SELECT platform, COUNT(*) n, SUM(CASE WHEN metric='followers' THEN value ELSE 0 END) f FROM daily_stats WHERE date='2026-11-14' GROUP BY platform").all();
+console.log("  按平台:", JSON.stringify(byPlat));
+db.close();

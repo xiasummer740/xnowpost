@@ -1,0 +1,23 @@
+import axios from "axios";
+import fs from "fs-extra";
+const base = "http://127.0.0.1:8000/api/v1";
+const env = "INS01";
+const fp = `E:/software/FoxProfile/camoufox_data/${env}/fingerprint.json`;
+const readScreen = () => {
+  const raw = fs.readFileSync(fp, "utf8");
+  const m = raw.match(/"screen"\s*:\s*\{([^}]*)\}/);
+  if (!m) return "?";
+  const aw = (m[1].match(/"availWidth"\s*:\s*(\d+)/) || [])[1];
+  const ah = (m[1].match(/"availHeight"\s*:\s*(\d+)/) || [])[1];
+  return `${aw}x${ah}`;
+};
+console.log("启动前指纹:", readScreen());
+const launch = await axios.post(`${base}/browser/${env}/launch?wait=true&focus=true`, null, { timeout: 200000, validateStatus: () => true });
+console.log("launch:", launch.status, launch.data?.success ?? "");
+await new Promise(r => setTimeout(r, 4000));
+console.log("启动后指纹:", readScreen());
+const nav = await axios.post(`${base}/browser/${env}/page/navigate`, { url: "https://www.instagram.com/", wait_until: "load" }, { timeout: 60000, validateStatus: () => true });
+console.log("navigate:", nav.status, JSON.stringify(nav.data).slice(0,140));
+await new Promise(r => setTimeout(r, 3000));
+const u = await axios.post(`${base}/browser/${env}/page/pw`, { chain: [{ m: "url" }] }, { timeout: 20000, validateStatus: () => true });
+console.log("当前 URL:", u.data?.result || JSON.stringify(u.data).slice(0,120));

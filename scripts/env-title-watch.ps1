@@ -53,7 +53,9 @@ while ($true) {
   }
 
   foreach ($p in $procs) {
-    $envName = if ($p.CommandLine -match 'camoufox_data\\(TK\d+)') { $Matches[1] } else { '' }
+    # 2026-11-16 祥哥：「鼠标悬停的时候预览 分不清当前是哪个账号」—— 原来只认 TK\d+，
+    # Instagram（INS08）/ YouTube（YT01）的窗口从来没被加前缀。现在按"2~4 个字母 + 数字"认环境。
+    $envName = if ($p.CommandLine -match 'camoufox_data\\([A-Za-z]{2,4}\d{1,3})') { $Matches[1].ToUpper() } else { '' }
     if (-not $envName) { continue }
     $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
     if (-not $proc -or $proc.MainWindowHandle -eq 0) { continue }
@@ -63,7 +65,7 @@ while ($true) {
     if (-not [XnpTitle]::IsWindow($hwnd)) { continue }
 
     $cur = Get-WindowTitle $hwnd
-    $body = ($cur -replace '^TK\d+\s*·\s*', '').Trim()
+    $body = ($cur -replace '^[A-Za-z]{2,4}\d{1,3}\s*·\s*', '').Trim()
     $want = "$envName · $body"
     if ($cur -ne $want) {
       [void][XnpTitle]::SetWindowTextW($hwnd, $want)

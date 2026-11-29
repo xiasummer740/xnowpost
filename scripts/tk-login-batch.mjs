@@ -688,7 +688,7 @@ async function loginEnvQr(env) {
   try {
     console.log('');
     console.log('  ▶ ' + env + ' 打开环境…');
-    const opened = await openFoxPage(env, API, { minimize: false });
+    const opened = await openFoxPage(env, API, { visible: true });
     page = opened.page || opened;
 
     await page.goto('https://www.tiktok.com/login');
