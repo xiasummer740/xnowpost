@@ -54,7 +54,46 @@
 只出 win-unpacked，要 Setup 得等 electron-builder 的缓存问题解决 —— 或者把 v43 的 zip 手动塞进
 `%LOCALAPPDATA%\electron\Cache`）。
 
-备份：`.snapshot/20261130-1256-fold-into-xnowpost/`（内核 main/config/ui-app + 30 个前端文件 + log-runs 测试）。
+## 2026-11-30 13:3x · v1.12.0 发版（用户点头后做完）
+
+**发版三步已走完**：`package.json` 1.12.0 → commit `f98b1a1` → `tag -a v1.12.0`；
+`npm run release` 自检三者对齐（书签 → f98b1a1）。
+
+**打包装不了的真因和正解**（这条以后每次打包都用得上）：
+electron-builder 25.1.8 每次都要下 `electron-v43.0.0-win32-x64.zip`（150 MB / 8 分片），
+`%LOCALAPPDATA%\electron\Cache` 里只有 v33/v41，下到第 4 分片报 `open ...zip.part3: Access is denied`。
+**正解是 `electron-builder.yml` 里加 `electronDist: build/electron-dist`** —— 指到本地已解压的运行时，
+一行都不下载。之前手搓 `build-manual.ps1` 是绕路方案，现在两条路都能用，**优先用 electron-builder**
+（它多做 asar 完整性校验、rcedit 改版本、NSIS 出 Setup）。
+
+- `build/electron-dist` 由脚本生成：复制 `node_modules\electron\dist`（357 MB），
+  再把 `electron.exe` 换成**已部署那个 exe**。不换的话 NSIS 包用 Electron 默认图标
+  （日志会写 `default Electron icon is used reason=application icon is not set`）——
+  已部署 exe 和换出来的 exe 图标 SHA256 实测完全一致。
+- `build/` 必须进 `.gitignore`（357 MB），否则 `git add -A` 会把它拖进仓库。
+- exe 版本号：`build-manual.ps1` 用 rcedit 手改（`%LOCALAPPDATA%\electron-builder\Cache\winCodeSign\winCodeSign-2.6.0\rcedit-x64.exe`，
+  直接调它，不要走 `app-builder rcedit` —— 那个要 base64+JSON 数组，且 `G:\Temp` 下会报 `Unable to commit changes`）。
+
+**产物**：
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| `release\XNOWPost-Setup-1.12.0.exe` | 227.6 MB | NSIS 一键安装包（正规产物） |
+| `release\win-unpacked\` | 587 MB | 解包版，已 robocopy 到 `E:\software\XNOWPost` |
+
+**验证（真机，截图 `output/shot-1120-*.png`）**：
+- exe 属性 `FileVersion 1.12.0 / ProductVersion 1.12.0`，图标与旧版 SHA256 一致（不是 Electron 默认图标）
+- 应用启动 12 秒出窗口，顶栏显示 `v1.12.0`
+- 环境页 16 个环境、15 个已登录，文案全是「浏览器」
+- **点界面「启动」→ 4 秒后浏览器就绪**，页面 `tiktok.com/tiktokstudio`，
+  真实窗口里登录态账号 TK02 `qirinkvpv7h` 的数据面板全部正常
+- 连续 10 次 `/page/evaluate`：成功 8 / 失败 2（都在启动后 4 秒内，页面还在加载；控制通道重试补丁生效）
+- 任务管理器：`XNOWPostCore.exe`；全桌面无 flet / FoxProfile 窗口
+
+⚠️ **点界面的坐标要对准**：`win-shot.ps1 -ClickY` 是**窗口内相对坐标**，实际落点 ≈ 截图 y - 8。
+环境表格一行约 38px，偏 20px 就会点到隔壁行（本轮两次点到 TK05/TK02）。
+**正确做法：先截图，从截图上量 y，再减 8。**
+
+## 2026-11-30 12:13 · 控制通道断连是 11-30 大面积失败的真因（已在 FoxProfile 侧打补丁）
 
 ## 2026-11-30 12:13 · 控制通道断连是 11-30 大面积失败的真因（已在 FoxProfile 侧打补丁）
 
