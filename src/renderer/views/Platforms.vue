@@ -131,7 +131,7 @@
               {{ adding ? '正在新建环境…' : `一键添加 ${nextEnvName} 并新建环境` }}
             </button>
             <p class="pe-hint pe-add-hint">
-              会自动完成三件事：① 在 FoxProfile 建环境 <code>{{ nextEnvName }}</code>
+              会自动完成三件事：① 在浏览器内核建环境 <code>{{ nextEnvName }}</code>
               （独立的本地代理端口，不会和现有 {{ accounts.length }} 个环境撞）
               ② 时区/locale 设成和别的一致 ③ 把它绑到「{{ cur.name }}」平台。<br />
               建好之后：<b>去「账号」页找到 {{ nextEnvName }}，点「登录」，在弹出的浏览器里登录 {{ cur.name }}</b>。
@@ -273,7 +273,7 @@ function openSite(url) {
  *   然后我可以直接在账号页运行登陆账号」
  *
  * 主进程 `platforms:addAccount` 一次做完：
- *   算下一个环境名（补最小空号）→ 分配没人用的中继端口 → 新建 FoxProfile 环境
+ *   算下一个环境名（补最小空号）→ 分配没人用的中继端口 → 新建浏览器内核环境
  *   → 设时区/locale → 写进 user.json 的 accounts
  * 前端只负责显示结果并把用户引到「账号」页点登录。
  * ──────────────────────────────────────────────────────────────── */

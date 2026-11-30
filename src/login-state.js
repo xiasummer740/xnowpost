@@ -5,7 +5,7 @@
  * 任务照样启动引擎、跑满 5 分钟、到「上传视频」那一步才发现页面上是
  * 「Log in to TikTok」，留下一个 FAILED 目录 —— 时间、API 费用全白花。
  *
- * 判定方式：直接读 FoxProfile 环境的 cookies.sqlite（moz_cookies 表），
+ * 判定方式：直接读浏览器内核环境的 cookies.sqlite（moz_cookies 表），
  * 毫秒级、不拉起浏览器、不调 /profiles/{env}/cookies（那个接口一次 4 秒）。
  *
  * 三态而不是两态：拿不准（库不存在/被占用/Node 没有 node:sqlite）时返回
@@ -56,7 +56,7 @@ export function platformFromEnvName(env) {
   return 'tiktok';
 }
 
-/** FoxProfile 的 camoufox_data 目录（每个环境一个子目录） */
+/** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 export function foxDataDir() {
   return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
 }

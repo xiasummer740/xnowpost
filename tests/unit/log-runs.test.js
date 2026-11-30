@@ -11,7 +11,7 @@ const SAMPLE = [
   L('2026-10-19 08:00:00', 'info', '[Scheduler] ready (11 tasks)'),
   L('2026-10-19 08:30:00', 'info', '🔐 TK01 已登录（4 个 session cookie）'),
   L('2026-10-19 08:30:00', 'info', '🚀 仅视频 任务开始（超时预算 1800s）'),
-  L('2026-10-19 08:31:00', 'info', '📅 C:\\Users\\x\\output\\2026-10-19\\am_0830 | 模式: video'),
+  L('2026-10-19 08:31:00', 'info', '📅 C:\\Temp\\output\\2026-10-19\\am_0830 | 模式: video'),
   L('2026-10-19 08:31:10', 'info', '💰 DeepSeek: 2464+658 tokens ≈ ¥0.0038'),
   L('2026-10-19 08:32:00', 'warning', '⚠️ TG 未配置，跳过视频推送'),
   L('2026-10-19 08:32:30', 'info', '🌐 打开指纹环境 TK01'),
@@ -42,7 +42,7 @@ test('一轮的摘要：结果、耗时、账号、环境、花费、发布数',
   assert.deepEqual(run.envs, ['TK01']);
   assert.equal(run.published, 1);
   assert.equal(run.cost, 0.0038);
-  assert.equal(run.session, 'C:\\Users\\x\\output\\2026-10-19\\am_0830');
+  assert.equal(run.session, 'C:\\Temp\\output\\2026-10-19\\am_0830');
   assert.equal(run.warnings.length, 1);
 });
 

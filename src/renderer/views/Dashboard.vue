@@ -778,7 +778,7 @@ const pendingLoaded = ref(false)
 const accountOptions = ref([])
 const defaultAccountLabel = ref('')
 
-// 账号列表取本地配置（config:get），不走 accounts:list —— 那个要问 FoxProfile，慢且可能超时
+// 账号列表取本地配置（config:get），不走 accounts:list —— 那个要问浏览器内核，慢且可能超时
 async function loadPublishAccounts() {
   try {
     const cfg = await window.xnowpost.getConfig()
@@ -1170,7 +1170,7 @@ onMounted(async () => {
   // Dashboard 的实时更新会被永久禁用（P2-3）
   try {
     loadPendingItems();
-    await loadPublishAccounts();   // 「发到哪个号」的下拉，取本地配置，不走 FoxProfile
+    await loadPublishAccounts();   // 「发到哪个号」的下拉，取本地配置，不走浏览器内核
   } catch (e) {
     store.addLog('error', '控制台初始化失败: ' + ((e && e.message) || e));
   }

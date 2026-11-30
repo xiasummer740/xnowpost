@@ -10,14 +10,14 @@
  *   2. 用户名没登记过、但**邮箱对得上**某个已登记的环境 → 也算同一个号（认到原环境）。
  *      为什么要有这条（2026-10-24 真实事故）：TK01 改过用户名（`ryloclyjdcf` → `xnow.matrix`），
  *      再导入那份老账号文件时，旧用户名匹配不上 → 被当成新号分了 `TK12`，
- *      结果同一个号在凭据文件里出现两条（邮箱/密码/2FA 完全一样），而 FoxProfile 里根本没有 TK12 环境。
+ *      结果同一个号在凭据文件里出现两条（邮箱/密码/2FA 完全一样），而浏览器内核里根本没有 TK12 环境。
  *      TikTok 的邮箱唯一，所以「邮箱相同 = 同一个号」，把它认回原环境并顺手更新用户名即可。
  *   3. 新用户名 → 分配**当前最小的空号**（TK11、TK12…），不会碰已有环境；
  *   4. 同一份文件里重复的同一用户名只分配一次，重复行标记 `duplicate: true`（调用方跳过）。
  *
  * @param {Array<{username?:string, email?:string}>} rows   账号文件解析出来的行（顺序即文件顺序）
  * @param {Record<string,{username?:string, email?:string}>} state  `data/env-accounts.json`
- * @param {string[]} [knownEnvs]             FoxProfile 里已存在的环境名（用来避开空号撞车）
+ * @param {string[]} [knownEnvs]             浏览器内核里已存在的环境名（用来避开空号撞车）
  * @returns {Array<{index:number, env:string, username:string, duplicate:boolean}>}
  */
 export function allocateAccountEnvs(rows, state, knownEnvs = []) {

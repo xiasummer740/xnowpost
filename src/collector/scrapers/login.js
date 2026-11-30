@@ -66,7 +66,7 @@ export function readPageText() {
 const READ_RETRY_TIMES = 1;
 const READ_RETRY_DELAY_MS = 1500;
 
-/** evaluate 的结果是不是一份可用的页面快照（FoxProfile 偶尔回空对象/undefined） */
+/** evaluate 的结果是不是一份可用的页面快照（浏览器内核偶尔回空对象/undefined） */
 export function isUsableSnapshot(raw) {
   return Boolean(raw) && typeof raw === 'object' && Array.isArray(raw.lines);
 }
@@ -92,7 +92,7 @@ export async function readDashboard(page, platform, opts = {}) {
   const retries = Number.isInteger(opts.retries) ? Math.max(0, opts.retries) : READ_RETRY_TIMES;
   const delay = Number.isFinite(opts.retryDelayMs) ? Math.max(0, opts.retryDelayMs) : READ_RETRY_DELAY_MS;
 
-  // 2026-11-03 事故：foxpw.evaluate() 是 `d?.result`，FoxProfile 的 /page/evaluate
+  // 2026-11-03 事故：foxpw.evaluate() 是 `d?.result`，浏览器内核的 /page/evaluate
   // 只要响应里没有 result（页面正在跳转 / 控制通道刚就绪 / 脚本内部抛错被吞）就返回 undefined，
   // 于是下一行 raw.url 直接炸成 `Cannot read properties of undefined (reading 'url')`，
   // 日志里完全看不出是"读页面失败"还是"页面结构变了"。这里判空 → 重试 → 仍空则说人话。

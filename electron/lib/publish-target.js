@@ -40,7 +40,7 @@ export function resolvePublishTarget(accounts, want = {}) {
         ok: false,
         error: plat
           ? `没有 ${plat} 平台的账号（配置页 → 账号 → 平台选 ${plat}，并绑定环境）`
-          : '未配置指纹浏览器环境名（配置页 → 账号）',
+          : '未配置浏览器环境名（配置页 → 账号）',
       };
     }
     return tag({ ok: true, envId, name: nameOf(first), explicit: false, platform: platOf(first) });

@@ -1,10 +1,10 @@
 /**
- * FoxProfile 指纹浏览器桥接
+ * 浏览器内核浏览器桥接
  *
- * FoxProfile 是 Firefox（Camoufox）内核，没有 CDP 端口，Playwright 的
+ * 浏览器内核是 Firefox（Camoufox）内核，没有 CDP 端口，Playwright 的
  * connectOverCDP() 用不上。但采集器实际只用到 page 的三个方法
  * （goto / waitForTimeout / evaluate），所以这里做一个"假 page"，
- * 把调用翻译成 FoxProfile 的 HTTP 接口，采集器代码一行都不用改。
+ * 把调用翻译成浏览器内核的 HTTP 接口，采集器代码一行都不用改。
  *
  * 接口对照：
  *   page.goto(url)        → POST /browser/{name}/page/navigate
@@ -21,7 +21,7 @@ import { captureLaunchFailure, truncateValue } from './launch-diagnostics.js';
 const DEFAULT_BASE = 'http://127.0.0.1:8000/api/v1';
 const NAME_SEG = (name) => encodeURIComponent(String(name || ''));
 
-/** FoxProfile 的 camoufox_data 目录（每个环境一个子目录） */
+/** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 function foxDataDir() {
   return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
 }
@@ -45,17 +45,17 @@ async function call(base, path, { method = 'GET', body, timeout = 60000 } = {}) 
     return resp.data;
   } catch (e) {
     if (e.code === 'ECONNREFUSED' || e.code === 'ECONNABORTED') {
-      throw new Error('FoxProfile 未运行（127.0.0.1:8000 连不上），请先双击桌面「FoxProfile 指纹浏览器」');
+      throw new Error('浏览器内核没启动（本机 8000 端口连不上），请到「环境」页点「启动服务」');
     }
-    throw new Error(`FoxProfile 接口失败 ${path}: ${e.message}`);
+    throw new Error(`浏览器内核接口失败 ${path}: ${e.message}`);
   }
 }
 
 /**
- * 确保 FoxProfile 在跑：探不通就自己把服务拉起来，然后等它就绪。
+ * 确保浏览器内核在跑：探不通就自己把服务拉起来，然后等它就绪。
  *
- * 为什么要有它（2026-10-24 真实事故）：FoxProfile 没有托盘，夜里自己退出/被关掉之后，
- * 02:00 那轮养号 0/10、早上 08:30–09:15 十轮发布全部「FoxProfile 未运行」，
+ * 为什么要有它（2026-10-24 真实事故）：浏览器内核没有托盘，夜里自己退出/被关掉之后，
+ * 02:00 那轮养号 0/10、早上 08:30–09:15 十轮发布全部「浏览器内核未运行」，
  * 10:00 采集也全废 —— 而引擎那边已经把视频生成完了（钱花了，东西没发出去）。
  * 调度器是独立进程，应用启动时的守护管不到它，所以每个"要开环境"的入口都得自己兜住。
  *
@@ -83,7 +83,7 @@ export async function ensureFoxProfile(base, { waitSeconds = 90 } = {}) {
       const { resolveCodeRoot } = await import('../paths.js');
       const script = path.join(resolveCodeRoot(), 'scripts', 'foxprofile-guard.ps1');
       if (fs.existsSync(script)) {
-        console.log('  🧩 FoxProfile 没在运行 → 自动拉起（约 10 秒）');
+        console.log('  🧩 浏览器内核没在运行 → 自动拉起（约 10 秒）');
         const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
           windowsHide: true,
           detached: false,
@@ -91,10 +91,10 @@ export async function ensureFoxProfile(base, { waitSeconds = 90 } = {}) {
         });
         child.unref?.();
       } else {
-        console.warn('  ⚠️ 找不到 scripts/foxprofile-guard.ps1，无法自动拉起 FoxProfile');
+        console.warn('  ⚠️ 找不到 scripts/foxprofile-guard.ps1，无法自动拉起浏览器内核');
       }
     } catch (e) {
-      console.warn(`  ⚠️ 自动拉起 FoxProfile 失败: ${e.message}`);
+      console.warn(`  ⚠️ 自动拉起浏览器内核失败: ${e.message}`);
     }
   }
 
@@ -102,7 +102,7 @@ export async function ensureFoxProfile(base, { waitSeconds = 90 } = {}) {
   for (let i = 0; i < rounds; i++) {
     await new Promise((r) => setTimeout(r, 2000));
     if (await alive()) {
-      console.log('  ✅ FoxProfile 已就绪（自动拉起）');
+      console.log('  ✅ 浏览器内核已就绪（自动拉起）');
       return true;
     }
   }
@@ -130,7 +130,7 @@ export async function foxRunning(base) {
  * 启动指定环境（wait=true 等到浏览器真正可用）
  *
  * focus=false：程序自动启动的浏览器不抢前台焦点，免得定时任务半夜把窗口弹到最前面。
- * 想看着它跑就传 focus=true（或直接在 FoxProfile 界面里点「启动」）。
+ * 想看着它跑就传 focus=true（或直接在浏览器内核界面里点「启动」）。
  */
 export async function foxLaunch(name, base, { focus = false } = {}) {
   if (!name) throw new Error('未指定浏览器环境名');
@@ -152,7 +152,7 @@ export async function foxStop(name, base) {
  * 页面通道真的就绪了吗？—— **这是"能不能用"的唯一判据**。
  *
  * ⚠️ 2026-10-29 事故（14:00 那轮养号 6/11 全废）：
- * `/browser` 返回的 running 只代表**进程还活着**。FoxProfile 内部还要等浏览器把
+ * `/browser` 返回的 running 只代表**进程还活着**。浏览器内核内部还要等浏览器把
  * 控制通道登记上（`self._controls[name] = (port, token)`），这之前任何页面动作都返回
  * `503 {"detail":"Browser is still starting"}`。
  * 旧版 launchAndWait 一看 running 里有它就当成功 → 第一个页面动作立刻 503
@@ -260,7 +260,7 @@ function brief(msg, max = 60) {
 /**
  * 这次失败是不是"代理不可达"？
  *
- * ⚠️ 2026-11-21 实测（12:10 那轮，TK03）：FoxProfile 返回
+ * ⚠️ 2026-11-21 实测（12:10 那轮，TK03）：浏览器内核返回
  * `Launch failed: ProxyUnreachable: no internet connection through proxy 127.0.0.1:1082`
  * —— 代理内核抖了三十秒，浏览器就起不来。旧代码把它归进「其它真失败」立刻返回，
  * 一个号白丢（11 个号里 1 个 = 一轮少发 1 条，还占掉预算）。
@@ -347,7 +347,7 @@ export async function launchAndWait(name, base, { focus = false, readySeconds = 
   let d = await foxLaunch(name, base, { focus }).catch((e) => ({ success: false, message: e.message }));
 
   // 「启动超时」这一类失败 = 卡住的 profile（残留 camoufox / runner 占着，parent.lock 还在）。
-  // ⚠️ 2026-10-30 20:18 实测：TK09/TK10 各自耗满 FoxProfile 的 180 秒超时后才报
+  // ⚠️ 2026-10-30 20:18 实测：TK09/TK10 各自耗满浏览器内核的 180 秒超时后才报
   // `LAUNCH_FAILED: ... Timeout 180000ms exceeded` —— 这场等待把整个就绪窗口都吃掉了，
   // 而旧代码把这类失败当"真失败"直接返回，于是整轮判「没养成」。
   // 现在先清理（停环境 + 杀该环境残留 camoufox + 删 parent.lock）再重开**一次**。
@@ -482,7 +482,7 @@ export async function foxStopOthers(envName, base) {
 }
 
 /**
- * 假 page：把 Playwright 的调用翻译成 FoxProfile HTTP 请求
+ * 假 page：把 Playwright 的调用翻译成浏览器内核 HTTP 请求
  */
 class FoxPage {
   constructor(name, base) {
@@ -551,7 +551,7 @@ class FoxPage {
 }
 
 /**
- * 打开一个 FoxProfile 环境，返回与比特浏览器一致的 { context, page } 结构
+ * 打开一个浏览器内核环境，返回与比特浏览器一致的 { context, page } 结构
  */
 export async function openFoxProfile(name, base, opts = {}) {
   const envName = String(name || '').trim();
@@ -564,7 +564,7 @@ export async function openFoxProfile(name, base, opts = {}) {
   const profiles = await listFoxProfiles(base);
   if (!profiles.some((p) => p.name === envName)) {
     const names = profiles.slice(0, 10).map((p) => p.name).join(', ');
-    throw new Error(`FoxProfile 里没有名为「${envName}」的环境（现有: ${names || '无'}）`);
+    throw new Error(`浏览器内核里没有名为「${envName}」的环境（现有: ${names || '无'}）`);
   }
 
   // 这 10 个环境共用一个出口 IP，同 IP 同时跑多个号容易被关联，先收掉其它环境

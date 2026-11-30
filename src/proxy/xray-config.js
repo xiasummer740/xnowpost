@@ -3,7 +3,7 @@
  *
  * 为什么是「一批入口」而不是「一个入口大家共用」（2026-10-28）：
  *   现有架构就是一条环境一条端口（1080–1109），共用会让一个号的掉线/风控波及所有号，
- *   而且 FoxProfile 的每个环境要填自己的代理地址。端口固定开满 30 条的好处：
+ *   而且浏览器内核的每个环境要填自己的代理地址。端口固定开满 30 条的好处：
  *   新建环境时不用改配置、不用重启内核，只是把新环境指向一个还没人用的端口。
  *
  * 纯函数，单测 tests/unit/proxy-xray-config.test.js。
@@ -112,7 +112,7 @@ export function buildMultiXrayConfig({ outbounds = [], ports = DEFAULT_PORTS, sl
 
   const rules = [{ type: 'field', ip: PRIVATE_CIDRS, outboundTag: 'direct' }];
   // 没绑定节点的端口（台账里没有它）—— 必须单独记下来
-  // 2026-11-28 事故：FoxProfile 里 YT01 写了 socks5://127.0.0.1:1104，但台账只有 15 条、没它，
+  // 2026-11-28 事故：浏览器内核里 YT01 写了 socks5://127.0.0.1:1104，但台账只有 15 条、没它，
   // 于是这里静默退回 0 号节点 → 跟 INS08（显式拿了 0 号）共用同一个出口 IP。
   // 现在 unassigned 一路带到界面，少分配一个环境能被看见，不再靠健康体检撞出来。
   const unassigned = [];
@@ -137,13 +137,13 @@ export function buildMultiXrayConfig({ outbounds = [], ports = DEFAULT_PORTS, sl
 }
 
 /**
- * 台账覆盖检查：FoxProfile 里有环境在用、但台账没有的本地 socks 端口。
+ * 台账覆盖检查：浏览器内核里有环境在用、但台账没有的本地 socks 端口。
  *
  * 这是「15 个号共用出口」那类事故的直接判据 —— 台账里一个 nodeIndex 只给一个环境，
  * 但**台账之外**的环境（从没参与过分配）会走 xray 的 0 号兜底，跟别人撞车。
  * 纯函数，单测 tests/unit/proxy-xray-config.test.js。
  *
- * @param {Array<{name:string, proxy?:string}>} profiles FoxProfile 档案
+ * @param {Array<{name:string, proxy?:string}>} profiles 浏览器内核档案
  * @param {Array<{env:string, port:number}>} slots       台账
  * @returns {{orphans: Array<{env:string, port:number}>, covered: number, total: number}}
  */

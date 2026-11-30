@@ -101,7 +101,7 @@ import {
   PUBLISH_MAX_PER_TURN,
 } from './lib/assistant-tools.js';
 import { nextJobId } from '../src/job-ids.js';
-// 浏览器环境（FoxProfile）托管：端口分配 / 统一窗口尺寸 / 删除等
+// 浏览器环境（浏览器内核）托管：端口分配 / 统一窗口尺寸 / 删除等
 // —— 「浏览器环境」页就是靠这几个模块，别再写第二份端口分配逻辑。
 // ⚠️ 2026-10-28 起代理不再走 proxy_relay + SSH + 软路由：
 //    端口由内置内核 xray 一次开满 1080–1109（见 src/proxy/engine.js），
@@ -428,8 +428,8 @@ const DEFAULT_CONFIG = {
   tgChannelId: '@your_channel',
   cdpEndpoint: 'http://localhost:9222',
   bitApiKey: '',
-  browserType: 'foxprofile',   // foxprofile=指纹浏览器（默认） | bitbrowser=比特浏览器
-  foxApiBase: 'http://127.0.0.1:8000/api/v1',   // FoxProfile 本地接口地址
+  browserType: 'FoxProfile',   // 浏览器内核=浏览器（默认） | bitbrowser=比特浏览器
+  foxApiBase: 'http://127.0.0.1:8000/api/v1',   // 浏览器内核本地接口地址
   dataDir: '',  // 自定义数据存储目录（空=默认 %APPDATA%/xnowpost）
 };
 
@@ -784,7 +784,7 @@ function generateTrayIconPNG() {
   return Buffer.concat(chunks);
 }
 
-// === FoxProfile 地址 + 小工具（模块级：守护/自检也会用到，不能放在 setupIPC 里）===
+// === 浏览器内核地址 + 小工具（模块级：守护/自检也会用到，不能放在 setupIPC 里）===
 const foxBase = () =>
   String(loadConfig().foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
 
@@ -805,16 +805,16 @@ function execFileP(cmd, args) {
 }
 
 /**
- * 自检：FoxProfile 是不是被设成了"浏览器也无窗口"。
+ * 自检：浏览器内核是不是被设成了"浏览器也无窗口"。
  *
- * 2026-10-28 真实事故：为了不让用户点 × 关掉后端，我们把 FoxProfile 跑成 headless
- * （FOXPROFILE_HEADLESS=1）。但那个开关在 FoxProfile 里同时管两件事，于是 camoufox
+ * 2026-10-28 真实事故：为了不让用户点 × 关掉后端，我们把浏览器内核跑成 headless
+ * （FOXPROFILE_HEADLESS=1）。但那个开关在浏览器内核里同时管两件事，于是 camoufox
  * 带着 `-headless` 启动 —— 进程在跑、`/page/screenshot` 也能出图，**桌面上却什么都看不到**，
  * 用户点「启动」后一脸问号（本人原话：「我没看到你打开浏览器窗口啊，是不是功能还不全」）。
  * 更糟的是无头模式下视频解码也失败，TikTok 首页一直报
  * `We're having trouble playing this video`（MediaError 4）。
  *
- * 现在 FoxProfile 把两件事拆开了（FOXPROFILE_BROWSER_HEADLESS），守护脚本会显式传 0；
+ * 现在浏览器内核把两件事拆开了（FOXPROFILE_BROWSER_HEADLESS），守护脚本会显式传 0；
  * 这里再兜一层：老服务（或别人手动起的）如果还是无头，就在没有环境运行时静默重启一次。
  * @returns {Promise<boolean>} true = 现在是"浏览器有窗口"的正常形态
  */
@@ -826,7 +826,7 @@ async function ensureFoxProfileHeaded() {
   } catch (_) {
     return false; // 服务都没起来，交给守护脚本处理
   }
-  // /info 的 headless 字段 = 浏览器是否无窗口（FoxProfile 侧语义）
+  // /info 的 headless 字段 = 浏览器是否无窗口（浏览器内核侧语义）
   if (!info?.headless) return true;
 
   // 有环境开着就别动：重启服务会把它们一起关掉
@@ -838,14 +838,17 @@ async function ensureFoxProfileHeaded() {
     /* 读不到就当没有 */
   }
   if (running.length) {
-    addLog('warning', `⚠️ FoxProfile 当前是"浏览器无窗口"模式，有 ${running.length} 个环境在跑，先不动它；关掉环境后会自动纠正`);
+    addLog('warning', `⚠️ 浏览器内核当前是"浏览器无窗口"模式，有 ${running.length} 个环境在跑，先不动它；关掉环境后会自动纠正`);
     return false;
   }
 
-  addLog('warning', '🔧 FoxProfile 处于"浏览器无窗口"模式（点启动看不到窗口、视频也放不出来），正在纠正…');
+  addLog('warning', '🔧 浏览器内核处于"浏览器无窗口"模式（点启动看不到窗口、视频也放不出来），正在纠正…');
   const isSvc = (c) => /src[\\/]main\.py|browser[\\/]runner\.py/i.test(c || '');
   const procs = [];
-  for (const name of ['pythonw.exe', 'python.exe']) {
+  // 内核入口已改名成 XNOWPostCore.exe，它内部还会拉起一个 base pythonw.exe，
+  // 两个都要扫 —— 只认 pythonw 的话，改名后这里一个都找不到，
+  // 自检就会误判"内核没跑"→ 反复杀掉重启（2026-11-30 改名时补的）。
+  for (const name of ['XNOWPostCore.exe', 'pythonw.exe', 'python.exe']) {
     try {
       const list = await execFileP('powershell', [
         '-NoProfile', '-NonInteractive', '-Command',
@@ -875,18 +878,18 @@ async function ensureFoxProfileHeaded() {
       const r = await fetch(`${foxBase()}/info`, { signal: AbortSignal.timeout(3000) });
       const cur = await r.json();
       if (!cur?.headless) {
-        addLog('success', '✅ FoxProfile 已切回"浏览器有窗口"模式（点启动就能看见浏览器）');
+        addLog('success', '✅ 浏览器内核已切回"浏览器有窗口"模式（点启动就能看见浏览器）');
         return true;
       }
     } catch (_) { /* 还在重启 */ }
   }
-  addLog('error', '❌ FoxProfile 仍是无窗口模式，环境可能看不到浏览器窗口（请手动执行 scripts\\foxprofile-guard.ps1）');
+  addLog('error', '❌ 浏览器仍是无窗口模式，环境可能看不到浏览器窗口（请到「环境」页点「启动服务」）');
   return false;
 }
 
 /**
- * FoxProfile 守护（2026-10-23）：
- * FoxProfile 没有托盘，点 × 会把整个服务关掉（8000 端口的 API 一起停）→ 定时任务全废。
+ * 浏览器内核守护（2026-10-23）：
+ * 浏览器内核没有托盘，点 × 会把整个服务关掉（8000 端口的 API 一起停）→ 定时任务全废。
  * 启动应用时调一次 scripts/foxprofile-guard.ps1：
  *   ① 服务没跑就自动拉起（约 10 秒）；
  *   ② 无论谁起的，都把它的界面窗口最小化 —— 窗口不碍眼，API 照常，
@@ -904,28 +907,28 @@ function startFoxProfileGuard() {
     });
     let out = '';
     child.stdout?.on('data', (d) => { out += d.toString(); });
-    child.on('error', (e) => addLog('warning', `⚠️ FoxProfile 守护启动失败: ${e.message}`));
+    child.on('error', (e) => addLog('warning', `⚠️ 浏览器内核守护启动失败: ${e.message}`));
     child.on('close', (code) => {
       const txt = out.trim().replace(/\s+/g, ' ');
       if (txt.includes('starting') && txt.includes('api-ok')) {
-        addLog('info', `🧩 FoxProfile 原本没在运行，已自动拉起（${txt}）`);
+        addLog('info', `🧩 浏览器内核原本没在运行，已自动拉起（${txt}）`);
       }
       if (txt.includes('minimized')) {
-        addLog('info', '🗕 已把 FoxProfile 界面收进任务栏（服务照常，跑任务时会自动开浏览器）');
+        addLog('info', '🗕 已把浏览器内核界面收进任务栏（服务照常，跑任务时会自动开浏览器）');
       }
       if (code !== 0) {
-        addLog('warning', `⚠️ FoxProfile 守护未成功（退出码 ${code}）：${txt || '无输出'}`);
+        addLog('warning', `⚠️ 浏览器内核守护未成功（退出码 ${code}）：${txt || '无输出'}`);
       }
     });
   } catch (e) {
-    addLog('warning', `⚠️ FoxProfile 守护异常: ${e.message}`);
+    addLog('warning', `⚠️ 浏览器内核守护异常: ${e.message}`);
   }
 }
 
 /**
- * FoxProfile 周期巡检（每 3 分钟）。
+ * 浏览器内核周期巡检（每 3 分钟）。
  *
- * 2026-10-24 真实事故：FoxProfile 在 10-23 21:22 之后自己没了（flet 窗口还在，python 后端已死），
+ * 2026-10-24 真实事故：浏览器内核在 10-23 21:22 之后自己没了（flet 窗口还在，python 后端已死），
  * 于是 02:00 那轮养号 0/10、08:30–09:15 十轮发布「先花钱生成、再卡在打不开环境」、
  * 10:00 采集全废。启动时守护一次是不够的，必须一直盯着。
  */
@@ -945,7 +948,7 @@ function startFoxProfileWatchdog() {
   if (foxProfileWatchTimer) return;
   foxProfileWatchTimer = setInterval(async () => {
     if (await foxProfileAlive()) {
-      if (foxProfileDownStreak > 0) addLog('info', '✅ FoxProfile 已恢复');
+      if (foxProfileDownStreak > 0) addLog('info', '✅ 浏览器内核已恢复');
       foxProfileDownStreak = 0;
       return;
     }
@@ -953,7 +956,7 @@ function startFoxProfileWatchdog() {
     // 连续 2 次（约 6 分钟）都不通才动手，避免一次抖动就重启
     if (foxProfileDownStreak < 2) return;
     foxProfileDownStreak = 0;
-    addLog('warning', '⚠️ FoxProfile 没响应（连续 2 次巡检），正在自动拉起…');
+    addLog('warning', '⚠️ 浏览器内核没响应（连续 2 次巡检），正在自动拉起…');
     startFoxProfileGuard();
   startFoxProfileWatchdog();
   }, 3 * 60 * 1000);
@@ -4005,7 +4008,7 @@ function setupIPC() {
 
   startScheduledRunReporter();
 
-  // 测试指纹浏览器（FoxProfile）连接
+  // 测试浏览器（浏览器内核）连接
   // 默认只做只读检查（健康 + 环境列表 + 账号里配的环境名是否存在），
   // 只有显式传 opts.openEnv === true 才真的启动环境（有副作用）。
   ipcMain.handle('config:testBit', async (_event, apiKey, opts = {}) => {
@@ -4020,18 +4023,18 @@ function setupIPC() {
         health = (await axios.get(`${base}/health`, { timeout: 5000 })).data;
       } catch (e) {
         const hint = e.code === 'ECONNREFUSED'
-          ? 'FoxProfile 没在运行，请先双击桌面「FoxProfile 指纹浏览器」'
+          ? '浏览器内核没启动，请到「环境」页点「启动服务」'
           : e.message;
-        addLog('error', `❌ FoxProfile 连接失败: ${hint}`);
-        return { ok: false, message: `FoxProfile ❌ ${hint}` };
+        addLog('error', `❌ 浏览器内核连接失败: ${hint}`);
+        return { ok: false, message: `浏览器内核 ❌ ${hint}` };
       }
-      addLog('info', `🔍 FoxProfile 健康检查: ${JSON.stringify(health)}`);
+      addLog('info', `🔍 浏览器内核健康检查: ${JSON.stringify(health)}`);
 
       // ② 环境列表
       const profiles = ((await axios.get(`${base}/profiles`, { timeout: 10000 })).data)?.profiles || [];
       addLog('info', `🔍 环境 ${profiles.length} 个: ${profiles.map((p) => p.name).join(', ') || '无'}`);
       if (!profiles.length) {
-        return { ok: false, message: 'FoxProfile 已连接，但一个环境也没有。请先在 FoxProfile 里新建环境。' };
+        return { ok: false, message: '已连上浏览器服务，但里面一个环境也没有。请到「环境」页新建一个。' };
       }
 
       // ③ 校验配置里的环境名是否真实存在
@@ -4051,7 +4054,7 @@ function setupIPC() {
             running = ((await axios.get(`${base}/browser`, { timeout: 8000 })).data)?.running || [];
           } catch (_) { /* 忽略 */ }
           const parts = [
-            `FoxProfile ✅ 已连接`,
+            `浏览器内核 ✅ 已连接`,
             `${profiles.length} 个环境`,
             `已配置 ${good.length} 个（${good.join(', ')}）`,
           ];
@@ -4068,14 +4071,14 @@ function setupIPC() {
         if (bad.length) {
           return {
             ok: false,
-            message: `FoxProfile 已连接，但配置的环境名都不存在（${bad.join(', ')}）。现有环境: ${allNames}`,
+            message: `浏览器内核已连接，但配置的环境名都不存在（${bad.join(', ')}）。现有环境: ${allNames}`,
             profiles: profiles.map((p) => p.name),
             badEnvs: bad,
           };
         }
         return {
           ok: true,
-          message: `FoxProfile ✅ 已连接，${profiles.length} 个环境可用（${allNames}），但还没给账号指定环境`,
+          message: `浏览器内核 ✅ 已连接，${profiles.length} 个环境可用（${allNames}），但还没给账号指定环境`,
           profiles: profiles.map((p) => p.name),
         };
       }
@@ -4085,17 +4088,17 @@ function setupIPC() {
       try {
         await axios.post(`${base}/browser/${encodeURIComponent(target)}/launch?wait=true`, {}, { timeout: 180000 });
         addLog('info', `✅ 环境 ${target} 已打开`);
-        return { ok: true, message: `FoxProfile ✅ 环境 ${target} 已打开`, env: target };
+        return { ok: true, message: `浏览器内核 ✅ 环境 ${target} 已打开`, env: target };
       } catch (e) {
         addLog('error', `❌ 打开环境 ${target} 失败: ${e.message}`);
-        return { ok: false, message: `FoxProfile 可连接，但打开环境 ${target} 失败: ${e.message}` };
+        return { ok: false, message: `浏览器内核可连接，但打开环境 ${target} 失败: ${e.message}` };
       }
     } catch (err) {
-      return { ok: false, message: 'FoxProfile ❌ ' + err.message };
+      return { ok: false, message: '浏览器内核 ❌ ' + err.message };
     }
   });
 
-  // 列出 FoxProfile 环境（配置页下拉用）
+  // 列出浏览器内核环境（配置页下拉用）
   ipcMain.handle('config:foxProfiles', async () => {
     const base = String(loadConfig().foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
     try {
@@ -4112,7 +4115,7 @@ function setupIPC() {
       }));
       return { ok: true, list, base };
     } catch (e) {
-      const hint = e.code === 'ECONNREFUSED' ? 'FoxProfile 未运行' : e.message;
+      const hint = e.code === 'ECONNREFUSED' ? '浏览器内核未运行' : e.message;
       return { ok: false, message: hint, list: [] };
     }
   });
@@ -4214,7 +4217,7 @@ function setupIPC() {
     };
   };
   const accountsStateFile = () => path.join(DATA_DIR, 'data', 'env-accounts.json');
-  // FoxProfile 环境数据根目录（/profiles 返回的 data_dir 优先，这里只是兜底）
+  // 浏览器内核环境数据根目录（/profiles 返回的 data_dir 优先，这里只是兜底）
   const FOX_DATA_DIR = () => process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
   const readAccountsState = () => {
     try {
@@ -4250,7 +4253,7 @@ function setupIPC() {
       ]);
       const envs = [...envSet].sort();
       // 诊断快照：界面显示「0 个环境」时先看这个文件，能立刻分清是主进程没拿到
-      // FoxProfile 数据、还是渲染层没拿到 IPC 结果。
+      // 浏览器内核数据、还是渲染层没拿到 IPC 结果。
       const debug = { base, profiles: profileMap.size, cfgAccounts: cfgAccounts.length, envs: envs.length };
       try {
         fs.ensureDirSync(path.join(DATA_DIR, 'data'));
@@ -4264,7 +4267,7 @@ function setupIPC() {
 
       // 登录态直接读环境的 cookie 库（毫秒级）。
       // 不要用 GET /profiles/{env}/cookies 来判断：那个接口每调用一次约 4 秒
-      // （FoxProfile 会拉起进程导出），10 个环境要 40 秒，界面等不起。
+      // （浏览器内核会拉起进程导出），10 个环境要 40 秒，界面等不起。
       let DatabaseSync = null;
       try {
         ({ DatabaseSync } = await import('node:sqlite'));
@@ -4274,7 +4277,7 @@ function setupIPC() {
 
       /**
        * 读环境的登录态。
-       * @param {object} prof FoxProfile 的 profile 记录
+       * @param {object} prof 浏览器内核的 profile 记录
        * @param {string} env 环境名
        * @param {string} platform 该环境的账号属于哪个平台（2026-11-12 加 Ins：
        *        以前这里写死 `host LIKE '%tiktok%'`，Ins 环境里当然一个 tiktok cookie 都没有
@@ -4388,7 +4391,7 @@ function setupIPC() {
       });
       return { ok: true, base, list, inbox: accountDirs().inbox, debug };
     } catch (e) {
-      const hint = e.code === 'ECONNREFUSED' ? 'FoxProfile 未运行' : e.message;
+      const hint = e.code === 'ECONNREFUSED' ? '浏览器内核未运行' : e.message;
       try {
         fs.ensureDirSync(path.join(DATA_DIR, 'data'));
         fs.writeFileSync(
@@ -4405,7 +4408,7 @@ function setupIPC() {
   /**
    * 账号健康自检（2026-11-14）—— 用户问「账号刚登录就好好的，很快就卡、然后要手机验证」，
    * 这里把判据（`src/account-health.js`，纯函数有 14 条单测）接上真实数据：
-   *   · FoxProfile `/profiles` 的 locale / timezone
+   *   · 浏览器内核 `/profiles` 的 locale / timezone
    *   · `/profiles/{env}/ip-check` 的出口地区
    *   · 配置里的 platform / username、资料缓存的 accountState
    *   · 发布账本里"今天发了几条"、养号证据里"今天养了几次"
@@ -4423,7 +4426,7 @@ function setupIPC() {
       const axios = (await import('axios')).default;
       const profResp = await axios.get(`${base}/profiles`, { timeout: 15000, validateStatus: () => true });
       const profiles = Array.isArray(profResp.data?.profiles) ? profResp.data.profiles : [];
-      if (!profiles.length) return { ok: false, message: '读不到环境列表（FoxProfile 没起来？）' };
+      if (!profiles.length) return { ok: false, message: '读不到环境列表（浏览器内核没起来？）' };
 
       const state = readAccountsState();
       const profCache = readProfiles();
@@ -5190,14 +5193,14 @@ function setupIPC() {
   });
 
   /* ==========================================================================
-   * 浏览器环境（FoxProfile 托管面） 2026-10-28
+   * 浏览器环境（浏览器内核托管面） 2026-10-28
    *
    * 用户口径：「两个软件结合使用，用起来也比较麻烦，能整合成一个软件吗」
-   * → FoxProfile 退成后台服务（scripts/foxprofile-guard.ps1 默认 headless，
+   * → 浏览器内核退成后台服务（scripts/foxprofile-guard.ps1 默认 headless，
    *   没有 Flet 窗口可关，也就不会出现「关掉窗口把 11 个环境一起弄死」）；
    *   环境的新建/删除/启动/停止/测出口全部搬到这里。
    *
-   * 实现原则：**只用 FoxProfile 现成的 HTTP 接口**，不复制它的指纹逻辑：
+   * 实现原则：**只用浏览器内核现成的 HTTP 接口**，不复制它的指纹逻辑：
    *   GET    /profiles                   列表
    *   POST   /profiles                   新建（proxy / os_type / timezone / locale / engine）
    *   GET    /profiles/{name}/ip-check   测出口 IP（顺带证明这条代理通不通）
@@ -5207,7 +5210,7 @@ function setupIPC() {
    * ========================================================================*/
   // foxBase 已在模块级定义（守护脚本/无头自检也要用），这里不再重复定义
 
-  /** 统一发请求：不让 axios 抛 4xx/5xx，调用方自己看 status（要能说出"FoxProfile 拒绝的原因"） */
+  /** 统一发请求：不让 axios 抛 4xx/5xx，调用方自己看 status（要能说出"浏览器内核拒绝的原因"） */
   const foxReq = async ({ method = 'GET', url, body, timeout = 25000 }) => {
     const axios = (await import('axios')).default;
     return axios({
@@ -5419,7 +5422,7 @@ function setupIPC() {
    * 用户 2026-11-13 明确要求：「以后所有的新建环境 窗口 都要是一样，不要我每个都要你重复做」。
    * 这两件事来源不同，必须都做：
    *   · 窗口大小 → 指纹 `fingerprint.json` 的 `screen.avail*`（本地文件，applyUniformScreen）
-   *   · 界面语言 → **FoxProfile profile 的 `locale`**（HTTP PATCH）——
+   *   · 界面语言 → **浏览器内核 profile 的 `locale`**（HTTP PATCH）——
    *     实测改 fingerprint.json 里的 locale **不生效**（navigator.language 仍是 en-US）。
    */
   const applyEnvDefaultsHere = async (env) => {
@@ -5494,7 +5497,7 @@ function setupIPC() {
     if (res.status >= 400 || res.data?.success === false) {
       return {
         ok: false,
-        message: `FoxProfile 拒绝创建：${JSON.stringify(res.data || {}).slice(0, 200)}`,
+        message: `浏览器内核拒绝创建：${JSON.stringify(res.data || {}).slice(0, 200)}`,
       };
     }
 
@@ -5518,7 +5521,7 @@ function setupIPC() {
 
     /**
      * 把平台写进账号配置（2026-11-13）：
-     * 建完环境账号页会立刻出现这一条（`accounts:list` = 配置 ∪ FoxProfile 环境），
+     * 建完环境账号页会立刻出现这一条（`accounts:list` = 配置 ∪ 浏览器内核环境），
      * 但 platform 是空的 —— 采集/发布/启动导航都要靠它。所以创建时就把这条补上，
      * 省得用户再跑一趟配置页「添加账号」。用户名留空，登录后用「抓资料」自动识别。
      */
@@ -5556,7 +5559,7 @@ function setupIPC() {
     return { ok: true, env: name, port, screen, platform: plat, cfgAdded, defaults };
   });
 
-  /** 启动/停止：直接把 FoxProfile 的原话回给界面，失败不留"点了没反应" */
+  /** 启动/停止：直接把浏览器内核的原话回给界面，失败不留"点了没反应" */
   handle('envs:start', async (_e, env) => {
     const name = String(env || '').trim();
     if (!name) return { ok: false, message: '没指定要启动哪个环境' };
@@ -5597,7 +5600,7 @@ function setupIPC() {
 
       /**
        * 环境页的「启动」也要导航到对应平台（2026-11-13）：
-       * FoxProfile 起始页固定是 TikTok Studio，不纠正的话 Ins 号启动后要手动改地址。
+       * 浏览器内核起始页固定是 TikTok Studio，不纠正的话 Ins 号启动后要手动改地址。
        * 这里刚确认过 `/browser` 里已经有它，但页面可能还在 "still starting"，
        * 所以同样轮询重试（最多 60 秒）。
        */
@@ -5691,10 +5694,10 @@ function setupIPC() {
   /**
    * 删除一个账号（2026-11-13 用户口径：INS01/INS02 被平台限制了，要手动删掉换新号）
    *
-   * 为什么单独做一个 IPC：环境页的 `envs:delete` 只删 FoxProfile 里的环境，
+   * 为什么单独做一个 IPC：环境页的 `envs:delete` 只删浏览器内核里的环境，
    * **不动 `config/user.json` 的 accounts** —— 删完环境，账号页那条记录还在（变成"环境不存在"），
    * 用户以为没删掉。真正"删一个账号"要清四样东西：
-   *   ① FoxProfile 环境（连带 cookie）
+   *   ① 浏览器内核环境（连带 cookie）
    *   ② config/user.json 的 accounts 项
    *   ③ data/account-profiles.json 的资料缓存
    *   ④ data/avatars/<环境>.jpg 头像 + env-accounts.json 的凭据记录
@@ -5703,7 +5706,7 @@ function setupIPC() {
    *   · 必须**输入环境名确认**（payload.confirm === env），和删环境一致；
    *   · 环境正在跑就拒绝（先停）；
    *   · 动手前把 user.json 备份一份到 data/backups/（删错了能捞回来）；
-   *   · 环境删失败（比如 FoxProfile 没起）也照样清配置 —— 否则会留下"环境没了但账号还在"的死条目。
+   *   · 环境删失败（比如浏览器内核没起）也照样清配置 —— 否则会留下"环境没了但账号还在"的死条目。
    */
   handle('accounts:remove', async (_e, payload = {}) => {
     const env = String(payload.env || '').trim().toUpperCase();
@@ -5719,7 +5722,7 @@ function setupIPC() {
       if (running.map((x) => String(x).toUpperCase()).includes(env)) {
         return { ok: false, message: `环境 ${env} 正在运行，先「停止」再删` };
       }
-    } catch (_) { /* FoxProfile 没起也要能删配置 */ }
+    } catch (_) { /* 浏览器内核没起也要能删配置 */ }
 
     // ② 备份 user.json
     try {
@@ -5733,7 +5736,7 @@ function setupIPC() {
       }
     } catch (e) { steps.push(`备份失败（继续删）：${String(e.message || e)}`); }
 
-    // ③ 删 FoxProfile 环境
+    // ③ 删浏览器内核环境
     let envDeleted = false;
     try {
       const res = await foxReq({ method: 'DELETE', url: `/profiles/${encodeURIComponent(env)}`, timeout: 60000 });
@@ -5826,7 +5829,7 @@ function setupIPC() {
     }
   });
 
-  /** 后台服务（FoxProfile）没起来时的一键修复：跑 headless 守护脚本，然后等 API */
+  /** 后台服务（浏览器内核）没起来时的一键修复：跑 headless 守护脚本，然后等 API */
   handle('envs:ensureService', async () => {
     const script = app.isPackaged
       ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts', 'foxprofile-guard.ps1')
@@ -5870,8 +5873,8 @@ function setupIPC() {
   // 被 Promise 链吞掉 → 内核根本没起来，界面和日志一个字都不报（v1.8.0 实测）。
 
   handle('proxy:status', async () => {
-    // 台账覆盖检查要用 FoxProfile 的环境清单（每个环境的 socks 端口）。
-    // FoxProfile 没起来不该让状态接口整体失败 —— 拿不到就当没有环境，orphans 为空。
+    // 台账覆盖检查要用浏览器内核的环境清单（每个环境的 socks 端口）。
+    // 浏览器内核没起来不该让状态接口整体失败 —— 拿不到就当没有环境，orphans 为空。
     let profiles = [];
     try {
       const base = String(loadConfig().foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
@@ -5879,7 +5882,7 @@ function setupIPC() {
       const p = await axios.get(`${base}/profiles`, { timeout: 8000 });
       profiles = (p.data?.profiles || []).map((x) => ({ name: x.name, proxy: x.proxy || '' }));
     } catch (_) {
-      /* FoxProfile 未运行：跳过覆盖检查 */
+      /* 浏览器内核未运行：跳过覆盖检查 */
     }
     const s = await proxyEngine.status({ dataDir: DATA_DIR, bin: xrayBin(), profiles });
     return { ok: true, ...s };
@@ -5955,7 +5958,7 @@ function setupIPC() {
    *   你自动识别有多少条，比方说 10 条，然后我选择 10 个环境，确认后自动帮我分配到指定的环境里」
    *
    * 链路：解析清单 → 存 data/proxy-nodes.json → 台账 data/proxy-assign.json
-   *       → 内核按台账给每条本地端口配一个独立出站 → 逐个 PATCH FoxProfile 的 proxy。
+   *       → 内核按台账给每条本地端口配一个独立出站 → 逐个 PATCH 浏览器内核的 proxy。
    * Camoufox/Firefox 不支持带认证的 socks5，所以环境永远指向本机 127.0.0.1:PORT，
    * 认证由内核（xray）替它做 —— 这也是必须过内核的原因。
    * ========================================================================*/
@@ -6212,11 +6215,11 @@ function setupIPC() {
       const p = await foxReq({ url: '/profiles', timeout: 15000 });
       profiles = Array.isArray(p.data?.profiles) ? p.data.profiles : [];
     } catch (e) {
-      return { ok: false, message: `读不到 FoxProfile 的环境列表：${e?.message || e}` };
+      return { ok: false, message: `读不到浏览器内核的环境列表：${e?.message || e}` };
     }
     const known = new Set(profiles.map((p) => String(p.name || '').toUpperCase()));
     const missing = envs.filter((e) => !known.has(e.toUpperCase()));
-    if (missing.length) return { ok: false, message: `FoxProfile 里没有这些环境：${missing.join('、')}` };
+    if (missing.length) return { ok: false, message: `浏览器内核里没有这些环境：${missing.join('、')}` };
 
     const cur = proxyEngine.readAssign(DATA_DIR);
     const envSet = new Set(envs.map((e) => String(e).toUpperCase()));
@@ -6249,7 +6252,7 @@ function setupIPC() {
       return { ok: false, message: `分配已写盘，但内核没起来：${eng.message}` };
     }
 
-    // 逐个改 FoxProfile 的代理（已经是这个端口就不动它）
+    // 逐个改浏览器内核的代理（已经是这个端口就不动它）
     const rows = [];
     for (const s of plan.slots) {
       const prof = profiles.find((p) => String(p.name || '').toUpperCase() === s.env.toUpperCase());
@@ -6260,7 +6263,7 @@ function setupIPC() {
       if (localRelayPort(prof?.proxy) !== s.port) {
         try {
           const res = await foxReq({ method: 'PATCH', url: `/profiles/${encodeURIComponent(s.env)}`, body: { proxy: want }, timeout: 30000 });
-          if (res.status >= 400) error = `FoxProfile 拒绝改代理：HTTP ${res.status}`;
+          if (res.status >= 400) error = `浏览器内核拒绝改代理：HTTP ${res.status}`;
           else patched = true;
         } catch (e) {
           error = e?.message || String(e);
@@ -6410,10 +6413,10 @@ function setupIPC() {
    * 启动/停止账号的环境。
    *
    * ⚠️ 起始页问题（2026-11-13 用户实测踩到）：
-   * FoxProfile 的起始页是**进程级**配置（`src/core/config.py` 的 START_URL，默认
+   * 浏览器内核的起始页是**进程级**配置（`src/core/config.py` 的 START_URL，默认
    * `tiktok.com/tiktokstudio`），**不支持按环境指定** —— 所以不管环境叫 INS01 还是 TK01，
    * 启动后都开 TikTok，用户要登 Ins 得自己改地址。
-   * 不改 FoxProfile（那是第三方代码 + 本地补丁，git pull 会覆盖），
+   * 不改浏览器内核（那是第三方代码 + 本地补丁，git pull 会覆盖），
    * 改成**启动后由我们导航到对应平台的登录页**：Ins → instagram.com，TikTok → tiktokstudio。
    * 平台来源：配置里的 `platform` 字段，没有就按环境名前缀猜（INS* / IG* = instagram）。
    */
@@ -6450,7 +6453,7 @@ function setupIPC() {
    * （2026-11-15 祥哥实测：启动 YT01 结果打开的是 TikTok，因为这张表里没有 youtube，
    *   `?? HOME_URL.tiktok` 兜底就把它兜到 TikTok 去了）。
    *
-   * 根因：FoxProfile 的起始页是**进程级**配置（`.env` 的 `FOXPROFILE_START_URL`），
+   * 根因：浏览器内核的起始页是**进程级**配置（`.env` 的 `FOXPROFILE_START_URL`），
    * 不支持按环境指定 —— 所以只能"启动后由我们导航到对应平台"。
    *
    * 加新平台时**这里必须同时加一行**，否则新平台登录页会显示成 TikTok。
@@ -6579,7 +6582,7 @@ function setupIPC() {
         }
         if (navOk) {
           navigated = want;
-          addLog('info', `🌐 ${env} 打开 ${plat} 登录页（FoxProfile 起始页固定是 TikTok，这里按平台纠正）`);
+          addLog('info', `🌐 ${env} 打开 ${plat} 登录页（浏览器内核起始页固定是 TikTok，这里按平台纠正）`);
         } else {
           addLog('warning', `⚠️ ${env} 已启动，但导航到 ${want} 没成功（${lastErr}）—— 手动在地址栏输一下就行`);
         }
@@ -6669,7 +6672,7 @@ function setupIPC() {
       return { ok: false, message: '刚刚点过一次（3 秒内不重复执行）' };
     }
     // 跨进程互斥（2026-10-29 审查发现）：调度器是独立进程，它的锁文件在这里也要看。
-    // 两边同时开同一个 FoxProfile 环境时，openFoxPage 会把对方的浏览器直接关掉。
+    // 两边同时开同一个浏览器内核环境时，openFoxPage 会把对方的浏览器直接关掉。
     {
       const lockFile = runLock.lockFile(DATA_DIR);
       const held = runLock.readLock(lockFile);
@@ -7357,12 +7360,12 @@ function setupIPC() {
    *
    * 一次做完四件事，不用在三个页面之间来回跳：
    *   ① 算下一个环境名（**补最小空号**，删了 YT01 下次还发 YT01）
-   *   ② 分配一个**没人用的本地中继端口**并新建 FoxProfile 环境
+   *   ② 分配一个**没人用的本地中继端口**并新建浏览器内核环境
    *      —— 端口必须各不同：2026-11-13 踩过「TK11 和 TK01 共用 1080 → 平台判定关联」
    *   ③ 把环境的时区/locale 设成和别的环境一致（否则美国 IP + 北京时区 = 高危）
    *   ④ 写进 config/user.json 的 accounts（platform 字段决定它归哪个平台）
    *
-   * 环境建好后用户去「账号」页点「登录」即可，登录态靠 FoxProfile 的 cookie 保存。
+   * 环境建好后用户去「账号」页点「登录」即可，登录态靠浏览器内核的 cookie 保存。
    */
   /**
    * 登录并顺手抓资料（2026-11-15 祥哥方案 A + 他的补充：「再执行发布或者养号采集任务的时候你不能关呀」）
@@ -8651,7 +8654,7 @@ app.whenReady().then(async () => {
   // 内核崩了不会自己回来（engine.js 的 exit 回调只清 state）→ 30 秒看门狗兜住
   watchProxyEngine();
 
-  // FoxProfile 万一还是"浏览器无窗口"模式（老服务/别人手动起的），静默纠正一次。
+  // 浏览器内核万一还是"浏览器无窗口"模式（老服务/别人手动起的），静默纠正一次。
   // 用户点「启动」看不到窗口 = 以为功能没做完（2026-10-28 原话），这是必须自愈的问题。
   setTimeout(() => {
     ensureFoxProfileHeaded().catch(() => false);

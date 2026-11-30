@@ -148,8 +148,8 @@ contextBridge.exposeInMainWorld('xnowpost', {
   // 批量设置到期日（十几个一起买的，多选后一次设）：不重建内核，纯元数据
   proxySetExpiry: (payload) => ipcRenderer.invoke('proxy:setExpiry', payload),
 
-  // 浏览器环境（FoxProfile 托管面：新建 / 删除 / 启动 / 停止 / 测出口）
-  // 2026-10-28：整合成一个软件 —— 这个界面替代 FoxProfile 的窗口
+  // 浏览器环境（浏览器内核托管面：新建 / 删除 / 启动 / 停止 / 测出口）
+  // 2026-10-28：整合成一个软件 —— 这个界面替代浏览器内核的窗口
   listBrowserEnvs: () => ipcRenderer.invoke('envs:list'),
   createBrowserEnv: (payload) => ipcRenderer.invoke('envs:create', payload),
   startBrowserEnv: (env) => ipcRenderer.invoke('envs:start', env),
@@ -174,7 +174,7 @@ contextBridge.exposeInMainWorld('xnowpost', {
   accountsHealth: (opts) => ipcRenderer.invoke('accounts:health', opts),
   // 后台模式即时开关（2026-11-14）：切换时立刻把已开着的浏览器窗口 park/恢复
   parkAllEnvs: (payload) => ipcRenderer.invoke('envs:parkAll', payload),
-  // 平台页一键添加账号：算下一个环境名 + 新建 FoxProfile 环境 + 绑定平台（2026-11-15）
+  // 平台页一键添加账号：算下一个环境名 + 新建浏览器内核环境 + 绑定平台（2026-11-15）
   addPlatformAccount: (payload) => ipcRenderer.invoke('platforms:addAccount', payload),
   // 登录并在同一浏览器里抓资料，窗口保持开启（2026-11-15）
   loginAndSync: (payload) => ipcRenderer.invoke('accounts:loginAndSync', payload),

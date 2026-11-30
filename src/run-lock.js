@@ -3,7 +3,7 @@
  *
  * 为什么需要（2026-10-29 审查发现）：
  * `publishInFlight` 只保护主进程**内部**的手动发布；调度器是独立进程，两边都可能在
- * 同一时刻开同一个 FoxProfile 环境 —— 而 `openFoxPage()` 会 `foxStopOthers()` 把对方的
+ * 同一时刻开同一个浏览器内核环境 —— 而 `openFoxPage()` 会 `foxStopOthers()` 把对方的
  * 浏览器直接关掉，结果两边都失败，日志上互相甩锅（"Browser is still starting"）。
  *
  * 设计：`data/run.lock` 一个 JSON 文件（pid / kind / startedAt / beatAt）。
@@ -91,7 +91,7 @@ export function tryAcquire(file, { kind = 'job', pid = process.pid, fsImpl = fs,
      *
      * 原来只有 tmp + rename：rename 本身是原子的，但"读过没锁 → 写"这两步之间不原子。
      * 两个进程（调度器 + 用户点的界面按钮 / 两个闹钟同时到点）会同时读到"没锁"、都判定可以接管、
-     * 然后各自 rename —— **两个都成功**，两边都认为自己是持锁人，于是同时去开同一个 FoxProfile
+     * 然后各自 rename —— **两个都成功**，两边都认为自己是持锁人，于是同时去开同一个浏览器内核
      * 环境（`foxStopOthers()` 会互相把对方的浏览器关掉）。这就是 2026-11-18 17:37/18:21
      * 两轮打架那类事故的成因。
      *

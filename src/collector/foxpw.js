@@ -5,7 +5,7 @@
  * 依赖 locator 链式调用、键盘鼠标、文件上传、对话框处理。但 Camoufox 是
  * Firefox 内核，没有 CDP 端口，Playwright 连不上去。
  *
- * 解法：浏览器仍由 FoxProfile 启动（指纹/代理才是对的），FoxProfile 那边
+ * 解法：浏览器仍由浏览器内核启动（指纹/代理才是对的），浏览器内核那边
  * 新增了 /page/pw 通道，可以把「一串 Playwright 调用」在它自己的 page 对象上
  * 依次执行。这里就做一个长得像 Playwright 的代理，把这些调用翻译过去：
  *
@@ -47,7 +47,7 @@ class FoxClient {
   /**
    * 页面通道偶发无响应时的自愈（2026-11-15 真机）。
    *
-   * 症状：后台模式把窗口停到屏幕外后，FoxProfile 的 /page/* 偶发 60 秒无响应 →
+   * 症状：后台模式把窗口停到屏幕外后，浏览器内核的 /page/* 偶发 60 秒无响应 →
    * `Browser did not respond: timed out`，一整轮养号作废（20:54 那轮 INS10 就是这样；
    * 祥哥手动点「启动」是可见窗口，所以他那边完全正常）。
    *
@@ -62,7 +62,7 @@ class FoxClient {
    *
    * 现在的顺序（**都不动窗口位置**）：
    *   ① reload 当前页（重新激活内容进程，最常见的"卡死"就是内容进程被系统挂起）；
-   *   ② 重新拉起这个环境（FoxProfile 会把它放回原来的位置，仍然是屏幕外）；
+   *   ② 重新拉起这个环境（浏览器内核会把它放回原来的位置，仍然是屏幕外）；
    *   ③ 只有后台模式**关着**时才把窗口拉回来（那时候本来就该看得见）。
    */
   async _withRevealRetry(run) {
@@ -120,7 +120,7 @@ class FoxClient {
           headers: { 'Content-Type': 'application/json' },
         });
       } catch (e) {
-        if (e.code === 'ECONNREFUSED') throw new Error('FoxProfile 未运行（127.0.0.1:8000 连不上）');
+        if (e.code === 'ECONNREFUSED') throw new Error('浏览器内核未运行（127.0.0.1:8000 连不上）');
         throw new Error(`浏览器调用失败: ${e.message}`);
       }
       if (resp.status !== 200) {
@@ -187,7 +187,7 @@ class Locator {
   nth(i) { return this._with({ m: 'nth', a: [i] }); }
   locator(sel) { return this._with({ m: 'locator', a: [String(sel)] }); }
   filter() {
-    throw new Error('locator.filter() 尚未在 FoxProfile 通道里实现');
+    throw new Error('locator.filter() 尚未在浏览器内核通道里实现');
   }
 
   // --- 动作 ---
@@ -345,7 +345,7 @@ class FoxPage {
 
   // --- 执行 ---
   async evaluate(fn, arg) {
-    // 参数必须拼进脚本里（FoxProfile 的 /page/evaluate 只接受一个 script 字段），
+    // 参数必须拼进脚本里（浏览器内核的 /page/evaluate 只接受一个 script 字段），
     // 之前把 arg 当第二个位置参数传，结果是脚本拿到 undefined、读回值永远为空。
     const d = await this._client.chain([{ m: 'evaluate', a: [toScript(fn, arg)] }]);
     return d?.result;
@@ -383,10 +383,10 @@ class FoxPage {
   /**
    * **多文件**上传（Instagram 图文轮播要用：一次塞 2~20 张图）。
    *
-   * FoxProfile 的 `/page/upload` 只收单个 `file_path`（它内部 `set_input_files(file_path)`），
+   * 浏览器内核的 `/page/upload` 只收单个 `file_path`（它内部 `set_input_files(file_path)`），
    * 而 Playwright 的 `set_input_files` 本身是支持数组的 —— 所以走通用的 `pw` 链式调用：
    *   { m:'locator', a:[sel] } → { m:'first' } → { m:'set_input_files', a:[[f1,f2,…]] }
-   * FoxProfile 的 pw 动作是 `getattr(target, member)(*args)`，数组会被原样透传。
+   * 浏览器内核的 pw 动作是 `getattr(target, member)(*args)`，数组会被原样透传。
    * 2026-11-13 实测：先写成 `page.chain(...)` → `page.chain is not a function`
    * （chain 在 `_client` 上，FoxPage 没有这个方法），所以在这里补一个公开入口。
    */
@@ -403,21 +403,21 @@ class FoxPage {
 }
 
 /**
- * 打开一个 FoxProfile 环境，返回 Playwright 形状的 page
+ * 打开一个浏览器内核环境，返回 Playwright 形状的 page
  * @param {string} envName 环境名（如 TK01）
- * @param {string} [base]  FoxProfile 接口地址
+ * @param {string} [base]  浏览器内核接口地址
  */
 export async function openFoxPage(envName, base, opts = {}) {
   const name = String(envName || '').trim();
   if (!name) throw new Error('未配置浏览器环境名');
 
-  // FoxProfile 夜里挂掉会让整轮发布/养号白跑（2026-10-24 事故）→ 开环境前先确认服务在跑
+  // 浏览器内核夜里挂掉会让整轮发布/养号白跑（2026-10-24 事故）→ 开环境前先确认服务在跑
   await ensureFoxProfile(base);
 
   const profiles = await listFoxProfiles(base);
   if (!profiles.some((p) => p.name === name)) {
     const names = profiles.slice(0, 10).map((p) => p.name).join(', ');
-    throw new Error(`FoxProfile 里没有名为「${name}」的环境（现有: ${names || '无'}）`);
+    throw new Error(`浏览器内核里没有名为「${name}」的环境（现有: ${names || '无'}）`);
   }
 
   // 同 IP 只跑一个环境：发布前先收掉其它还开着的环境，避免被平台关联
@@ -473,7 +473,7 @@ export async function openFoxPage(envName, base, opts = {}) {
      * 登录/扫码这类要人看 —— 窗口必须真的在屏幕上。
      *
      * ⚠️ 2026-11-15 祥哥实测：「我关了后台模式，为什么窗口没回来」。
-     * 原因是 FoxProfile 复用已有窗口时，窗口可能还停在 `(-32000,-32000)`
+     * 原因是浏览器内核复用已有窗口时，窗口可能还停在 `(-32000,-32000)`
      * （上一轮被 park 过 / 看门狗 park 过），而这里只打了句"留在屏幕上"就什么都不做。
      * **现在显式 restore 一次**：不管之前在哪，先把它拉回屏幕再交给用户。
      */

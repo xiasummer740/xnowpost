@@ -468,7 +468,7 @@ async function runJob(job) {
     // 采集不拦（采集器自己会跳过未登录的号），但先把「谁没登录」写进日志，
     // 否则只能等一轮跑完看「7 个账号采集失败」才知道
     const envs = accounts.length ? resolveEnvs(accounts.join(','), cfg) : allConfigEnvs(cfg);
-    // 采集也要 FoxProfile：2026-11-16 06:04 那轮 07 号就是「FoxProfile 未运行（127.0.0.1:8000 连不上）」
+    // 采集也要浏览器内核：2026-11-16 06:04 那轮 07 号就是「浏览器内核未运行（127.0.0.1:8000 连不上）」
     // 导致 followers/following/total_likes 三项没采到 —— 和养号/发布同一类环境抖动，先探测+拉起。
     await preflightFoxProfile(`采集 ${job.label || job.time}`);
     const pre = await precheckLogin(envs);
@@ -498,7 +498,7 @@ async function runJob(job) {
       .map((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase())
       .filter(Boolean);
     const envs = targetEnv ? [targetEnv] : platEnvs;
-    // 发布要真开浏览器点按钮：FoxProfile 没起时先自动拉起（审计 P1-5）
+    // 发布要真开浏览器点按钮：浏览器内核没起时先自动拉起（审计 P1-5）
     await preflightFoxProfile(`发布 ${job.label || job.time}`);
     const pre = await precheckLogin(envs);
     if (envs.length && pre.out.length === envs.length) {
@@ -612,7 +612,7 @@ async function runJob(job) {
 
     log(`👥 养号排队 ${accounts.length} 个号：${accounts.join(' → ')}`);
     log(`🎲 每号随机 ${lo}~${hi} 分钟（各自独立抽），最长预算约 ${budgetMin} 分钟`);
-    // FoxProfile 是外部服务：夜里挂掉时整轮会逐个环境失败（近 469 次养号里 20 次是这个原因）
+    // 浏览器内核是外部服务：夜里挂掉时整轮会逐个环境失败（近 469 次养号里 20 次是这个原因）
     // 标签别再写成「养号 养号」：任务名本身常就叫"养号"，那就只带时间
     await preflightFoxProfile(job.label && job.label !== '养号' ? `养号·${job.label}` : `养号 ${job.time || ''}`.trim());
     const args = [
@@ -828,10 +828,10 @@ async function runJobTracked(job) {
 }
 
 /**
- * 任务前的 FoxProfile 预检（2026-11-15 审计 P1-5）。
+ * 任务前的浏览器内核预检（2026-11-15 审计 P1-5）。
  *
- * 近 469 次养号里 20 次失败是「FoxProfile 未运行 / Browser is still starting」——
- * FoxProfile 是外部服务，夜里挂掉/被关掉时整轮任务会逐个环境失败。
+ * 近 469 次养号里 20 次失败是「浏览器内核未运行 / Browser is still starting」——
+ * 浏览器内核是外部服务，夜里挂掉/被关掉时整轮任务会逐个环境失败。
  * `ensureFoxProfile()` 会先探活、没起就自动拉起来并等最多 60 秒；拿不到只告警不拦
  * （宁可放过，让任务自己再试一次）。
  */
@@ -839,11 +839,11 @@ async function preflightFoxProfile(what) {
   try {
     const { ensureFoxProfile } = await import('./collector/foxprofile.js');
     const ok = await ensureFoxProfile(process.env.FOXPROFILE_API || undefined, { waitSeconds: 60 });
-    if (!ok) log(`⚠️ FoxProfile 预检未通过（${what}）—— 这一轮可能因环境起不来而失败`);
-    else log(`🧩 FoxProfile 就绪（${what}）`);
+    if (!ok) log(`⚠️ 浏览器内核预检未通过（${what}）—— 这一轮可能因环境起不来而失败`);
+    else log(`🧩 浏览器内核就绪（${what}）`);
     return ok;
   } catch (e) {
-    log(`⚠️ FoxProfile 预检异常（${what}）：${e.message || e}`);
+    log(`⚠️ 浏览器内核预检异常（${what}）：${e.message || e}`);
     return false;
   }
 }

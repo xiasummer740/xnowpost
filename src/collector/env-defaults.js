@@ -8,7 +8,7 @@
  *      （Camoufox 开窗尺寸 = 这个值，位置恒 0,0）。
  *      改本地文件即可，`applyUniformScreen()` 负责。目标 1292x994。
  *
- *   ② **网站界面语言** —— 来自 **FoxProfile profile 的 `locale` 字段**，
+ *   ② **网站界面语言** —— 来自 **浏览器内核 profile 的 `locale` 字段**，
  *      不是 fingerprint.json 里的那个 locale！
  *      2026-11-13 实测教训：改了 fingerprint.json 的 `locale: zh-CN`，
  *      浏览器 `navigator.language` 还是 `en-US` —— 因为启动时用的是 profile.locale。
@@ -43,7 +43,7 @@ export const DEFAULT_TIMEZONE = 'America/Los_Angeles';
 /**
  * @param {string} env 环境名
  * @param {object} opts
- * @param {string} opts.base  FoxProfile API 地址（如 http://127.0.0.1:8000/api/v1）
+ * @param {string} opts.base  浏览器内核 API 地址（如 http://127.0.0.1:8000/api/v1）
  * @param {any}    opts.axios axios 实例（避免这个文件自己再 import 一份）
  * @param {string} opts.locale 目标界面语言，默认 zh-CN
  * @param {(env:string)=>any} opts.applyScreen 改窗口尺寸的函数（主进程传 applyUniformScreen 进来）
@@ -60,7 +60,7 @@ export async function applyEnvDefaults(env, opts = {}) {
     out.screen = '1292x994';
   } catch (_) { /* 尺寸改不了不拦后续 */ }
 
-  // ② 界面语言（FoxProfile profile 的 locale）
+  // ② 界面语言（浏览器内核 profile 的 locale）
   const want = String(opts.locale || DEFAULT_UI_LOCALE);
   try {
     const { base, axios } = opts;

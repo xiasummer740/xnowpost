@@ -2,7 +2,7 @@
  * 统一指纹里的「屏幕尺寸」——**窗口原生大小的唯一来源**（2026-10-18 实测）。
  *
  * Camoufox 开窗大小 = 指纹里的 `screen.availWidth/availHeight`，位置恒 0,0。
- * 所以新环境（TK11…）如果不动指纹，FoxProfile 会随手给一个 1920x1080 之类的默认值，
+ * 所以新环境（TK11…）如果不动指纹，浏览器内核会随手给一个 1920x1080 之类的默认值，
  * 窗口就比老环境大一圈（用户 2026-10-24 反馈「扫码加号那个窗口怎么这么大」）。
  *
  * 规则只有一份：`scripts/set-uniform-screen-size.mjs`（批量）和
@@ -94,7 +94,7 @@ export function applyUniformScreen(env, opts = {}) {
   fs.writeFileSync(tmp, JSON.stringify(doc), 'utf8');
   fs.renameSync(tmp, file);
 
-  // window.json 写一致（FoxProfile 的还原逻辑看到一样的值就什么都不做）
+  // window.json 写一致（浏览器内核的还原逻辑看到一样的值就什么都不做）
   const wf = path.join(root, env, 'window.json');
   fs.writeFileSync(`${wf}.tmp`, JSON.stringify(b.geo), 'utf8');
   fs.renameSync(`${wf}.tmp`, wf);

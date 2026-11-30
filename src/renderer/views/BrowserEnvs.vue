@@ -1,6 +1,6 @@
 <template>
   <div class="envs-page">
-    <!-- 标题栏：一个页面管完全部环境，不用再去 FoxProfile 的窗口 -->
+    <!-- 标题栏：一个页面管完全部环境，不用再去浏览器内核的窗口 -->
     <div class="x-head">
       <h1>浏览器环境</h1>
       <!-- 与 SK5 分配页同一个 tab 条（两页互相直达，路由不变） -->
@@ -57,7 +57,7 @@
           </svg>
         </span>
         <h2>环境列表</h2>
-        <span class="x-hint">一条环境一条代理端口；启动/停止直接驱动指纹浏览器</span>
+        <span class="x-hint">一条环境一条代理端口；启动/停止直接驱动浏览器</span>
         <span class="x-spacer"></span>
         <span class="x-tag">{{ envs.length }} 个</span>
       </div>
@@ -150,7 +150,7 @@
 
         <template v-if="panel === 'create'">
           <!--
-            平台（2026-11-13 用户实测踩到）：FoxProfile 的起始页是**进程级**配置
+            平台（2026-11-13 用户实测踩到）：浏览器内核的起始页是**进程级**配置
             （默认 TikTok Studio），不支持按环境指定 —— 建个 INS01 点启动照样开 TikTok。
             这里让用户显式选平台，创建时写进账号配置；启动时主进程按平台导航到对应站。
           -->
@@ -231,10 +231,10 @@ import { ENV_PREFIX, envPlatforms, platformOf } from '../platforms.js';
  * 浏览器环境（2026-10-28）
  *
  * 用户口径：「两个软件结合使用，用起来也比较麻烦，能整合成一个软件吗」
- * → FoxProfile 退成后台服务（headless，没有窗口可关），环境管理搬到这一页。
+ * → 浏览器内核退成后台服务（headless，没有窗口可关），环境管理搬到这一页。
  *
  * 这一页只做「管理」：列表 / 新建 / 删除 / 启动 / 停止 / 测出口。
- * 真正的指纹、启动、页面控制仍在 FoxProfile 里，这里全部走它的 HTTP 接口
+ * 真正的指纹、启动、页面控制仍在浏览器内核里，这里全部走它的 HTTP 接口
  * （主进程 envs:* 那组 IPC），不复制它的逻辑。
  */
 

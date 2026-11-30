@@ -32,7 +32,7 @@
     </div>
     <div v-else-if="loadError" class="x-tip warn" style="margin-bottom: 14px">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>
-      <span>{{ loadError }} —— 请确认 FoxProfile 已启动（{{ base || '127.0.0.1:8000' }}）。</span>
+      <span>{{ loadError }} —— 请确认浏览器内核已启动（{{ base || '127.0.0.1:8000' }}）。</span>
     </div>
 
     <!-- KPI -->
@@ -293,7 +293,7 @@
           <tr v-if="!filtered.length">
             <td colspan="8">
               <div class="x-empty">
-                {{ list.length ? '没有匹配的账号' : '还没有环境：把账号文件丢进收件箱，或在配置页绑定 FoxProfile 环境' }}
+                {{ list.length ? '没有匹配的账号' : '还没有环境：把账号文件丢进收件箱，或在配置页绑定浏览器内核环境' }}
               </div>
             </td>
           </tr>
@@ -568,7 +568,7 @@
           </div>
         </div>
         <div class="pf">
-          <span class="x-tip">每个号会在自己的 FoxProfile 环境里打开网页改，一个接一个，别中止在保存前。</span>
+          <span class="x-tip">每个号会在自己的浏览器内核环境里打开网页改，一个接一个，别中止在保存前。</span>
           <span class="x-spacer"></span>
           <button class="x-mini" :disabled="editing || !batchRows.length" @click="submitBatch(true)">演练</button>
           <button class="x-btn" :disabled="editing || !batchRows.length" @click="submitBatch(false)">开始执行</button>
@@ -854,7 +854,7 @@ function shortProxy(p) {
   if (!p) return '直连';
   // 表格里只留 host:port，协议放 title —— 否则整列都被 "socks5 " 吃掉
   const raw = String(p).replace(/^(socks5|socks4|http|https):\/\//i, '');
-  // 127.0.0.1:1103 是 FoxProfile 自己起的本地代理端口，主机名零信息量，
+  // 127.0.0.1:1103 是浏览器内核自己起的本地代理端口，主机名零信息量，
   // 而整串在表格里会被列宽截成「127.0.0.1:11…」—— 端口反而看不见（2026-11-18 截图发现）。
   // 只留端口，完整地址继续放 title。
   const m = /^(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)$/i.exec(raw);

@@ -8,7 +8,7 @@
  *   ③ **行为节奏**：同 IP 批量注册、刚登录就发内容、一天多条
  *
  * 这个模块只做**判断**（纯函数，好测），不碰 IO。
- * 数据由主进程收集：FoxProfile 的 locale/timezone、ip-check 的地区、
+ * 数据由主进程收集：浏览器内核的 locale/timezone、ip-check 的地区、
  * 配置里的 platform/username、资料缓存的 accountState、发布账本与养号证据。
  */
 
@@ -45,7 +45,7 @@ const MID = 'mid';
  * @param {string} [acct.username]
  * @param {string} [acct.accountState]  ok / suspended / challenge / ''
  * @param {string} [acct.ipCountry]     出口 IP 的国家码（ip-check 的 country）
- * @param {string} [acct.locale]        FoxProfile profile 的 locale
+ * @param {string} [acct.locale]        浏览器内核 profile 的 locale
  * @param {string} [acct.timezone]
  * @param {number} [acct.sameIpCount]   同一个出口 IP 上绑了几个号
  * @param {number} [acct.todayPublish]  今天已发布条数

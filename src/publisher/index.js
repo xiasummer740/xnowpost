@@ -106,8 +106,8 @@ export function platformOfEnv(envId) {
 /**
  * 发布所有未发布的内容
  * @param {object} options
- * @param {string} [options.envId] - 指纹浏览器环境名，如 TK01（不传则跳过浏览器操作）
- * @param {string} [options.apiKey] - 已废弃：FoxProfile 不需要 API 密钥
+ * @param {string} [options.envId] - 浏览器环境名，如 TK01（不传则跳过浏览器操作）
+ * @param {string} [options.apiKey] - 已废弃：浏览器内核不需要 API 密钥
  * @param {string} [options.platform] - 指定平台（默认全部）
  * @param {number} [options.maxCount] - 最多发布几个（默认 3 条，0 = 不限）
  * @param {boolean} [options.onlyToday] - 只发当天（默认 true）
@@ -186,7 +186,7 @@ export async function publishAll(options = {}) {
       const adapter = getAdapter(platform);
       if (adapter) {
         if (!envId) {
-          console.log('  ⚠️ 未配置指纹浏览器环境名，跳过浏览器发布');
+          console.log('  ⚠️ 未配置浏览器环境名，跳过浏览器发布');
           skipped++;
           continue;
         }
@@ -241,7 +241,7 @@ export async function publishAll(options = {}) {
 
       if (platform === 'tiktok' || platform === 'instagram') {
         if (!envId) {
-          console.log('  ⚠️ 未配置指纹浏览器环境名，跳过浏览器发布');
+          console.log('  ⚠️ 未配置浏览器环境名，跳过浏览器发布');
           skipped++;
           continue;
         }
@@ -345,11 +345,11 @@ export async function publishAll(options = {}) {
   }
   return { published, total: toPublish.length, failed, skipped, unconfirmed, deferred };
   } finally {
-    // 发完把指纹浏览器窗口关掉（发布器原来从头到尾**没有**关环境的地方，
+    // 发完把浏览器窗口关掉（发布器原来从头到尾**没有**关环境的地方，
     // 每跑一轮就留一个 camoufox 窗口，越跑越多、还占着 cookie 库）。
     // 调试想留窗口看现场：设 XNOWPOST_KEEP_BROWSER=1。
     if (envId && platform === 'tiktok' && process.env.XNOWPOST_KEEP_BROWSER !== '1') {
-      console.log('  🧹 关闭指纹浏览器窗口...');
+      console.log('  🧹 关闭浏览器窗口...');
       await closeFoxProfile(envId).catch((e) => console.warn(`  ⚠️ 关闭环境失败: ${e.message}`));
       const left = await import('../collector/foxprofile.js')
         .then((m) => m.foxRunning())
@@ -414,7 +414,7 @@ if (isMain) {
     }
   }
 
-  // 从 config 读取指纹浏览器环境名（走数据目录，打包后才不会读到安装目录里的模板配置）
+  // 从 config 读取浏览器环境名（走数据目录，打包后才不会读到安装目录里的模板配置）
   const configPath = path.join(resolveDataDir(), 'config', 'user.json');
   if (fs.existsSync(configPath)) {
     try {

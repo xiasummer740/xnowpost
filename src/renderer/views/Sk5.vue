@@ -220,7 +220,7 @@
       </div>
 
       <div class="x-card-body">
-        <div v-if="!envs.length" class="x-empty">读不到环境列表（FoxProfile 后台没起来？）</div>
+        <div v-if="!envs.length" class="x-empty">读不到环境列表（浏览器内核后台没起来？）</div>
         <div v-else class="plat-groups">
           <div v-for="g in groupedEnvs" :key="g.key" class="plat-group">
             <div class="plat-head">
@@ -475,7 +475,7 @@ const sortedSlots = computed(() => [...slots.value].sort((a, b) => String(a.env)
 const effectiveCount = computed(() => Math.max(parsed.value.count || 0, storedCount.value || 0));
 const canAssign = computed(() => picked.value.length > 0 && picked.value.length <= effectiveCount.value && effectiveCount.value > 0);
 
-// 台账没覆盖的环境（status.sk5.orphans = FoxProfile 全部环境 × 台账）。
+// 台账没覆盖的环境（status.sk5.orphans = 浏览器内核全部环境 × 台账）。
 // 2026-11-28：INS08 拿了 #1、YT01 从没进台账 → xray 把它兜底到 0 号节点，
 // 两个号出口同一个 IP。台账表里看不出重复（15 条一对一），重复发生在台账之外。
 const orphans = computed(() => status.value.sk5?.orphans || []);

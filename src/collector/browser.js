@@ -116,14 +116,14 @@ export async function connectBrowser() {
 
   try {
     browser = await chromium.connectOverCDP(cdpEndpoint);
-    console.log('✅ 已连接指纹浏览器');
+    console.log('✅ 已连接浏览器');
 
     const contexts = browser.contexts();
     context = contexts[0] || await browser.newContext();
 
     return { browser, context };
   } catch (err) {
-    console.error('❌ 无法连接指纹浏览器:', err.message);
+    console.error('❌ 无法连接浏览器:', err.message);
     return null;
   }
 }

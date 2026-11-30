@@ -100,10 +100,10 @@ export async function collectAll(filterAccounts = null, opts = {}) {
   await ensureDB(DB_PATH);
 
   // 读取浏览器引擎配置
-  //   browserType = 'foxprofile'（默认，FoxProfile 指纹浏览器）
+  //   browserType = 'FoxProfile'（默认，浏览器内核浏览器）
   //               = 'bitbrowser'（旧的比特浏览器，保留兼容）
   let bitApiKey = '';
-  let engine = 'foxprofile';
+  let engine = 'FoxProfile';
   let foxApi = '';
   try {
     if (fs.existsSync(CONFIG_PATH)) {
@@ -114,8 +114,8 @@ export async function collectAll(filterAccounts = null, opts = {}) {
     }
   } catch (_) {}
 
-  const useFox = engine === 'foxprofile';
-  console.log(`🧩 浏览器引擎: ${useFox ? 'FoxProfile 指纹浏览器' : '比特浏览器'}`);
+  const useFox = engine === 'FoxProfile';
+  console.log(`🧩 浏览器引擎: ${useFox ? '浏览器内核浏览器' : '比特浏览器'}`);
 
   // 采集前清理所有残留窗口，防止堆积
   console.log('🧹 清理残留浏览器窗口...');
@@ -194,7 +194,7 @@ export async function collectAll(filterAccounts = null, opts = {}) {
     for (const acc of accounts) {
       console.log(`\n📊 采集账号: ${acc.name} (${acc.platform})`);
 
-      // 环境标识：FoxProfile 用环境名（如 TK01），比特用 32 位环境 ID
+      // 环境标识：浏览器内核用环境名（如 TK01），比特用 32 位环境 ID
       const envId = String(acc.browserEnv || acc.bitEnvId || '').trim();
       if (!envId) {
         console.log(`  ⚠️ 跳过账号 ${acc.name}（未配置浏览器环境）`);

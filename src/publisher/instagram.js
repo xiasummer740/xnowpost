@@ -432,7 +432,7 @@ async function publishToInstagramCore(options) {
   const isCarousel = imageFiles.length >= 2;
   const isVideo = !!(videoFile && fs.existsSync(videoFile));
 
-  if (!envId) throw new Error('Ins 发布需要指定指纹浏览器环境（envId）');
+  if (!envId) throw new Error('Ins 发布需要指定浏览器环境（envId）');
   if (!isCarousel && !isVideo) {
     throw new Error(imageFiles.length === 1
       ? '只给了一张图：Ins 单图应该走视频管线之外的「单图帖子」，当前只支持视频或 ≥2 张图的轮播'
@@ -498,7 +498,7 @@ async function publishToInstagramCore(options) {
    * 更不能冒这个险。**别再改回默认 park。**
    */
   const opened = await openFoxPage(envId, process.env.FOXPROFILE_API || '', { visible: true });
-  if (!opened || !opened.page) throw new Error(`无法打开指纹浏览器环境 ${envId}`);
+  if (!opened || !opened.page) throw new Error(`无法打开浏览器环境 ${envId}`);
   page = opened.page;
 
   try {
@@ -549,12 +549,12 @@ async function publishToInstagramCore(options) {
     }
 
     // ── 3. 把文件塞进隐藏的 file input ──────────────────
-    // 不用「Select from computer」按钮：那会弹系统文件对话框，FoxProfile 没有拦截它的通道。
+    // 不用「Select from computer」按钮：那会弹系统文件对话框，浏览器内核没有拦截它的通道。
     // Ins 页面里一直有一个 input[type=file]，直接 setInputFiles 最稳。
     //
-    // ⚠️ 多图（轮播）必须带**数组**：FoxProfile 的 `/page/upload` 只收单个 file_path，
+    // ⚠️ 多图（轮播）必须带**数组**：浏览器内核的 `/page/upload` 只收单个 file_path，
     //    所以多文件改走 `page.chain` → playwright 的 `set_input_files(Array)`。
-    //    FoxProfile 的 pw 动作是通用 getattr 调用，数组会被原样透传。
+    //    浏览器内核的 pw 动作是通用 getattr 调用，数组会被原样透传。
     const filesToUpload = isCarousel ? imageFiles : [videoFile];
     const uploadLabel = isCarousel ? `${imageFiles.length} 张图` : '视频';
     log(`  📤 上传${uploadLabel}（走隐藏 input[type=file]）...`);
@@ -563,7 +563,7 @@ async function publishToInstagramCore(options) {
       const loc = page.locator(sel).first();
       if (!(await loc.count().catch(() => 0))) return false;
       if (isCarousel) {
-        // 多图必须走数组：FoxProfile 的 /page/upload 只收单个文件，
+        // 多图必须走数组：浏览器内核的 /page/upload 只收单个文件，
         // 所以用 FoxPage.uploadFiles（内部走 pw 链式 set_input_files(Array)）
         await page.uploadFiles(sel, filesToUpload);
       } else {

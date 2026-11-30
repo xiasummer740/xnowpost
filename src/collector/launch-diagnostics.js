@@ -3,9 +3,9 @@
  *
  * 为什么要有这个（2026-11-02 14:00 事故复盘）：
  * 那一轮养号 TK01/TK02 各报「环境 TKxx 的浏览器进程起来了，但页面 150 秒都没就绪」，
- * 事后想查却发现**什么证据都没有** —— 只有一行文案，FoxProfile 侧日志也没落当天文件
- * （10-31 那轮连 foxprofile 日志都缺）。于是「到底是 profile 锁、残留 camoufox、
- * 控制通道没登记，还是 FoxProfile 自己半死不活」永远只能猜。
+ * 事后想查却发现**什么证据都没有** —— 只有一行文案，浏览器内核侧日志也没落当天文件
+ * （10-31 那轮连浏览器内核日志都缺）。于是「到底是 profile 锁、残留 camoufox、
+ * 控制通道没登记，还是浏览器内核自己半死不活」永远只能猜。
  *
  * 口径：**启动超时那一刻**把现场原样抓下来（HTTP 原始响应 + 进程 + profile 锁 + 服务端日志尾部），
  * 写进 `output/<日期>/launch-fail-<HHMM>-<env>.json`，日志里打一行路径。
@@ -17,12 +17,12 @@ import { execFile } from 'node:child_process';
 import axios from 'axios';
 import { dataPath } from '../paths.js';
 
-/** FoxProfile 的 camoufox_data 目录（每个环境一个子目录） */
+/** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 function foxDataDir() {
   return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
 }
 
-/** FoxProfile 自己的日志目录（服务端控制台 + 每日 log） */
+/** 浏览器内核自己的日志目录（服务端控制台 + 每日 log） */
 function foxLogDir() {
   return process.env.FOXPROFILE_LOGS || 'E:/software/FoxProfile/logs';
 }
@@ -138,7 +138,7 @@ function listCamoufoxFor(name) {
   });
 }
 
-/** FoxProfile 服务端日志尾部（按 mtime 取最新文件；日志可能早已停写，所以带上最后写入时间） */
+/** 浏览器内核服务端日志尾部（按 mtime 取最新文件；日志可能早已停写，所以带上最后写入时间） */
 function readFoxLogTail(dir = foxLogDir()) {
   try {
     if (!fs.existsSync(dir)) return { dir, found: false };
@@ -193,7 +193,7 @@ function readProfileState(name) {
 /**
  * 收集现场（全部探针并行；任何一个失败都不影响其它）
  * @param {string} name 环境名
- * @param {string} base FoxProfile 接口地址
+ * @param {string} base 浏览器内核接口地址
  */
 export async function collectLaunchDiagnostics(name, base, { extra = {}, deps = {} } = {}) {
   const probe = deps.probe || rawProbe;

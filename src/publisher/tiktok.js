@@ -1,6 +1,6 @@
 /**
  * TikTok 自动发布器
- * 通过 FoxProfile 指纹浏览器（Camoufox）打开已登录 TikTok Studio 并上传视频
+ * 通过浏览器内核浏览器（Camoufox）打开已登录 TikTok Studio 并上传视频
  */
 import path from 'path';
 import fs from 'fs-extra';
@@ -42,7 +42,7 @@ export function isRetryableError(err) {
   if (msg.includes('未登录')) return false;
   if (msg.includes('already posted') || msg.includes('.published')) return false;
   // 以下可重试
-  if (msg.includes('无法打开指纹浏览器环境')) return true;
+  if (msg.includes('无法打开浏览器环境')) return true;
   if (msg.includes('file chooser') || msg.includes('FileChooser')) return true;
   if (msg.includes('无法上传')) return true;
   if (msg.includes('上传处理超时')) return true;
@@ -267,7 +267,7 @@ async function publishToTikTokCore(options) {
     }
   } catch (_) {}
 
-  // 指纹浏览器（FoxProfile）：浏览器由 FoxProfile 启动（指纹/代理才对），
+  // 浏览器（浏览器内核）：浏览器由浏览器内核启动（指纹/代理才对），
   // 这里拿到的是 Playwright 形状的 page，下面所有定位/点击逻辑原样可用。
   const { openFoxPage, closeFoxPage } = await import('../collector/foxpw.js');
 
@@ -287,10 +287,10 @@ async function publishToTikTokCore(options) {
      */
     result = await openFoxPage(envId, process.env.FOXPROFILE_API || '', { visible: true });
   } catch (e) {
-    throw new Error(`无法打开指纹浏览器环境 ${envId}: ${e.message}`);
+    throw new Error(`无法打开浏览器环境 ${envId}: ${e.message}`);
   }
   if (!result) {
-    throw new Error(`无法打开指纹浏览器环境 ${envId}`);
+    throw new Error(`无法打开浏览器环境 ${envId}`);
   }
 
   const { context } = result;
@@ -378,7 +378,7 @@ async function publishToTikTokCore(options) {
   };
 
   try {
-    // FoxProfile 已经把环境的页面开好了，直接用（没有 context.newPage 这一步）
+    // 浏览器内核已经把环境的页面开好了，直接用（没有 context.newPage 这一步）
     page = result.page;
 
     // 操作追踪器
@@ -483,7 +483,7 @@ async function publishToTikTokCore(options) {
       }
     };
 
-    // 对话框处理策略（由 FoxProfile 服务端按策略自动应答）
+    // 对话框处理策略（由浏览器内核服务端按策略自动应答）
     //
     // Camoufox 没有 CDP，弹窗回调无法跨进程传回来，所以规则搬到服务端：
     //   pre  = 发布前保守处理：空消息 / "检查尚未完成" / "未保存将丢失" 一律取消，
@@ -500,7 +500,7 @@ async function publishToTikTokCore(options) {
 
     // 检查登录
     if (page.url().includes('login')) {
-      throw new Error('TikTok 未登录，请在指纹浏览器里先登录 TikTok');
+      throw new Error('TikTok 未登录，请在浏览器里先登录 TikTok');
     }
 
     await page.waitForTimeout(3000);
@@ -563,7 +563,7 @@ async function publishToTikTokCore(options) {
       // 先检查 select_video_button 是否存在
       const hasBtn = await page.locator('[data-e2e="select_video_button"]').isVisible({ timeout: 3000 }).catch(() => false);
       if (hasBtn) {
-        // FoxProfile 服务端用 expect_file_chooser 包住点击，不需要客户端等事件
+        // 浏览器内核服务端用 expect_file_chooser 包住点击，不需要客户端等事件
         await page.uploadViaButton('[data-e2e="select_video_button"]', videoFile);
         fileUploaded = true;
         console.log('  ✅ 文件已提交 (file chooser)');
@@ -777,7 +777,7 @@ async function publishToTikTokCore(options) {
 
       // === 策略 2: JS 直接置位（最可靠，实测每次都能成） ===
       // 之所以排在 Playwright 点击之前：这个开关的中心点常被弹窗/浮层挡住，
-      // force click 与 input.click 在 FoxProfile 代理下必然抛
+      // force click 与 input.click 在浏览器内核代理下必然抛
       // `Locator.click: Element is not visible`，白等 5 秒什么也得不到。
       console.log('  ⚠️ dispatchEvent 未触发，改用 JS 强制置位...');
       const r2 = await page.evaluate(() => {
@@ -824,7 +824,7 @@ async function publishToTikTokCore(options) {
         const input = switchRoot.locator('input.Switch__input').first();
         const inputCount = await input.count().catch(() => 0);
         if (inputCount > 0) {
-          // ⚠️ 这一步必须包 try/catch：FoxProfile 代理的 click 对不可见元素会直接抛
+          // ⚠️ 这一步必须包 try/catch：浏览器内核代理的 click 对不可见元素会直接抛
           //    `Locator.click: Element is not visible`（2026-10-18 20:38 实测把整步 trace 打成失败）
           await input.click({ force: true, timeout: 2000 });
           await page.waitForTimeout(500);
@@ -1165,7 +1165,7 @@ async function publishToTikTokCore(options) {
          * 现在：JS 滚到视口中央 → 等 600ms 让布局稳定 → 重算坐标 → **坐标点击**
          * （`page.mouse.click` 不检查可见性/稳定性，之前在 park 下测过照样能点中）。
          *
-         * ⚠️ FoxProfile 的 FoxPage 代理**没有 boundingBox()**（只有 Playwright 有），
+         * ⚠️ 浏览器内核的 FoxPage 代理**没有 boundingBox()**（只有 Playwright 有），
          *    坐标一律用 evaluate 现算（直接调会抛同步 TypeError，见下面兜底那段）。
          */
         await page.evaluate((sel) => {
@@ -1203,7 +1203,7 @@ async function publishToTikTokCore(options) {
           /**
            * ⚠️ 必须用 page.evaluate 现算坐标，**不能调 btn.boundingBox()**（2026-11-15 修的真 bug）。
            *
-           * `btn` 是 FoxProfile 的 FoxPage 代理（`src/collector/foxpw.js`），只有 Playwright 形状的
+           * `btn` 是浏览器内核的 FoxPage 代理（`src/collector/foxpw.js`），只有 Playwright 形状的
            * `click/fill/locator` 等方法，**没有 boundingBox()**。所以
            *   `await btn.boundingBox().catch(() => null)`
            * 抛的是**同步 TypeError**（不是 rejected Promise），`.catch()` 根本拦不住 →
@@ -1242,7 +1242,7 @@ async function publishToTikTokCore(options) {
 
       postedYet = true;
       posted = true;
-      // 点过发布后弹窗一律接受（确认发布），交给 FoxProfile 服务端策略
+      // 点过发布后弹窗一律接受（确认发布），交给浏览器内核服务端策略
       await page.setDialogPolicy('post').catch(() => {});
 
       // 🔴 Post 按钮点击后立即写入 .published 标记
@@ -1278,7 +1278,7 @@ async function publishToTikTokCore(options) {
           await btn.click();
           postedYet = true;
           posted = true;
-          // 点过发布后弹窗一律接受（确认发布），交给 FoxProfile 服务端策略
+          // 点过发布后弹窗一律接受（确认发布），交给浏览器内核服务端策略
           await page.setDialogPolicy('post').catch(() => {});
           return;
         }

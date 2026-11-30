@@ -1,5 +1,71 @@
 # 接力开发 — 新对话从这里开始
 
+## 2026-11-30 13:1x · 内核并进 XNOWPost：无界面 + 去品牌 + 进程改名（✅ 已部署并真实链路验证）
+
+用户口径：「把狐狸写进 xnowpost，包括界面 图标 都换成 xnowpost，用户不能看到狐狸的相关信息」。
+
+**判断：不需要真打包 Python**（venv 284 MB + camoufox 本体 2.5 GB + 16 个环境 23 GB）。
+真正要解决的是「桌面上有个陌生的第二程序」，所以做四件事：
+
+| # | 做了什么 | 位置 | 证据 |
+|---|---|---|---|
+| 1 | **无界面成为默认**（原来 default false，只有守护脚本设变量） | 内核 `src/main.py` 的 `_headless()` 改成 `raw not in ('0','false','no','off')` | 重启后 `ui-windows=0`，全桌面无 flet 窗口 |
+| 2 | **单实例启动不再抢焦点**（headless 下没窗口可唤起） | 同上 `main()` 的单实例分支加 `if not headless` | 同上 |
+| 3 | **进程名去掉 python**：`.venv\Scripts\pythonw.exe` → `XNOWPostCore.exe`（同目录复制，`sys.prefix` 仍是 .venv，依赖正常；守护脚本首次运行会自动造这份） | 内核 `.venv\Scripts\` + 本项目 `scripts/foxprofile-guard.ps1` | `[XNOWPostCore.exe] PID 24748` 占 8000 |
+| 4 | **品牌词归一**：210 处 `FoxProfile` → 「浏览器内核」+ 25 处「指纹浏览器」→「浏览器」（40 个文件） | `src/**`、`electron/**` | 1226 单测全过；`node --check` 0 错；vite build 通过 |
+
+**打包换了路子**（重要）：`npm run package` 在本机已经跑不通 —— electron-builder 25.1.8 要下
+`electron-v43.0.0-win32-x64.zip`（150 MB / 8 分片），`%LOCALAPPDATA%\electron\Cache` 里只有 v33/v41，
+下载到第 4 分片报 `open ...zip.part3: Access is denied` → app-builder 退出码 1。
+**改用 `scripts/build-manual.ps1`**（一次下载都不需要）：
+① robocopy 本地 `node_modules\electron\dist`（357 MB）② exe 直接用已部署那个（图标/版本/产品名都在，
+省掉 rcedit）③ 按 files 白名单搭 asar 源 ④ 复制 100 个生产依赖 ⑤ asar pack
+`--unpack-dir '{scripts,assets}' --unpack '**/*.node'` ⑥ extraResources 带 xray + config 模板（排除个人配置）。
+成品 621 MB，装机 490 MB。
+
+**手搓 asar 踩的两个坑（都会导致"打不开"或"打包失败"）**
+1. **重复的 `--unpack-dir` 是后者覆盖前者** —— `--unpack-dir scripts --unpack-dir assets` 实际只解了 assets，
+   scripts 全留在 asar 里 → Electron 无法 spawn 里面的 .ps1/.mjs。必须写成一个 glob：`'{scripts,assets}'`。
+2. **漏复制 node_modules 会直接弹错误框**：`ERR_MODULE_NOT_FOUND: Cannot find package 'fs-extra' imported
+   from app.asar\electron\main.js`，界面根本出不来。electron-builder 会自动做依赖树分析，手搓必须自己补
+   （`npm ls --omit=dev --all --parseable` → 逐包 robocopy）。
+3. `.node` 原生模块（@napi-rs/canvas）必须在 asar 外，否则 dlopen 失败 → 加 `--unpack '**/*.node'`。
+
+**替换踩的坑（必记）**：PowerShell 的 `-replace` **默认不区分大小写**，
+`'\bFoxProfile\b'` 把 `./foxprofile.js`、`scripts/foxprofile-guard.ps1` 一起改成
+`./浏览器内核.js` → **6 个文件的 import 全断**。`node --check` 查不出来（它不解析模块），
+靠 `node --input-type=module -e "import('./src/collector/foxprofile.js')"` 才发现。
+以后做批量替换：① 用 `-creplace`；② 改完必须跑一次真实 import。
+
+**顺手**：`electron/main.js:848` 杀内核进程的名单加了 `XNOWPostCore.exe`
+（改名后只认 pythonw 会找不到 → 自检误判"内核没跑"→ 反复重启）。
+`tests/unit/log-runs.test.js` 里的假路径 `C:\Users\x\` 改成 `C:\Temp\`（不然 `check-leaks` 拦打包）。
+
+**真实验证**（13:1x，截图 `output/shot-final-*.png`）：
+- 应用启动 8 秒出窗口，标题 `XNOWPost`，无 Error 框
+- 环境页：16 个环境、15 个已登录、「启动/停止直接驱动浏览器」（原文案是"指纹浏览器"）
+- 点「启动」→ 12 秒弹出真 Camoufox 窗口，页面是登录态的 Instagram（antony43141）
+- 接口侧 TK01 `location.href = https://www.tiktok.com/foryou?lang=en`
+- 界面同步显示 TK01 / INS10「运行中」+ 绿条「INS10 已启动」
+- 任务管理器：`XNOWPostCore.exe` + 一个 `pythonw.exe`（venv 的 stub 会再拉一个 base Python，改名改不掉这层）
+- 全桌面无 flet / FoxProfile 窗口
+
+**没做**：版本号仍是 1.11.15（改版本要 commit + tag，等用户点头）；安装包 Setup.exe 没重出（`build-manual.ps1`
+只出 win-unpacked，要 Setup 得等 electron-builder 的缓存问题解决 —— 或者把 v43 的 zip 手动塞进
+`%LOCALAPPDATA%\electron\Cache`）。
+
+备份：`.snapshot/20261130-1256-fold-into-xnowpost/`（内核 main/config/ui-app + 30 个前端文件 + log-runs 测试）。
+
+## 2026-11-30 12:13 · 控制通道断连是 11-30 大面积失败的真因（已在 FoxProfile 侧打补丁）
+
+`launcher.py:265` 的 `control()` 只捕 `URLError/TimeoutError`；`ConnectionResetError`
+（`WinError 10054`）是 `OSError` 子类**不被捕获** → 穿透到 FastAPI 通用处理器 → 对外 HTTP 500。
+一个号要打几十上百次这个通道，单次失败 17%~33% → 养号 6/11、批量 3/3 全挂就是这么来的。
+
+补丁：`attempts=3` 重试 + `except (URLError, TimeoutError, OSError)`，HTTPError 分支在前（子类）。
+实测 20 次连调 20/20，日志抓到 6 次「控制通道断连…第 1/2 次重试」，全部被重试吞掉。
+备份 `.snapshot/20261130-1213-fox-launcher-retry/`。
+
 ## 2026-11-28 11:20 · 台账外环境会静默共用出口（已修，v1.11.15 已部署）
 
 用户看「当前分配台账」（15 个环境 · 池 15 条 · 已用 15 · 闲置 0）反问：

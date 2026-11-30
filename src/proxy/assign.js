@@ -5,7 +5,7 @@
  *   粘进 N 条 SK5 → 勾 N 个环境 → 确认 → 自动分配，一条环境一条出口，谁都不许共用。
  *
  * 端口怎么定：
- *   优先沿用环境**现在**用的本地 socks 端口（FoxProfile 里已经指向它，改了反而要动两处）；
+ *   优先沿用环境**现在**用的本地 socks 端口（浏览器内核里已经指向它，改了反而要动两处）；
  *   没有/冲突（两个环境抢同一个端口）就拿一批里最小的空端口补上。
  *
  * 纯函数，单测 tests/unit/proxy-assign.test.js。
@@ -17,7 +17,7 @@ const DEFAULT_PORTS = Array.from({ length: 30 }, (_, i) => 1080 + i);
 /**
  * @param {object} o
  * @param {string[]} o.envs                 用户勾选的环境，顺序 = 分到第几条节点
- * @param {Array<{name:string, proxy?:string}>} o.profiles FoxProfile 的档案（提供现用代理）
+ * @param {Array<{name:string, proxy?:string}>} o.profiles 浏览器内核的档案（提供现用代理）
  * @param {number} o.nodeCount              清单里有几条 SK5
  * @param {number[]} [o.ports]              可用的本地端口池
  * @param {Array<{env:string, port:number}>} [o.keep] 其它环境已占用的端口（不参与本次分配）

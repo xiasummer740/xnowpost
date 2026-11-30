@@ -582,7 +582,7 @@ export async function status({ dataDir, bin, profiles = [] }) {
   if (running && (await portListening(first))) {
     probe = await probeExitIp(first);
   }
-  // 台账覆盖检查：FoxProfile 里有环境在用、但台账没有的端口
+  // 台账覆盖检查：浏览器内核里有环境在用、但台账没有的端口
   const orphan = findOrphanEnvs(profiles, assign.slots);
   return {
     configured: !!saved || multi.nodes.length > 0,

@@ -511,7 +511,7 @@
       </div>
     </section>
 
-    <!-- ===== 指纹浏览器（FoxProfile） ===== -->
+    <!-- ===== 浏览器 ===== -->
     <section class="x-card">
       <div class="x-card-head">
         <span class="x-ic">
@@ -521,8 +521,8 @@
             <path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z" />
           </svg>
         </span>
-        <h2>指纹浏览器</h2>
-        <span class="x-hint">FoxProfile 接口</span>
+        <h2>浏览器</h2>
+        <span class="x-hint">本机服务地址</span>
         <div class="x-spacer"></div>
       </div>
       <div class="x-card-body">
@@ -539,7 +539,7 @@
           <input v-model="form.cdpEndpoint" placeholder="http://localhost:9222" class="x-input mono" />
         </div>
 
-        <!-- 指纹浏览器连接测试（原来在页面下方单独一块，并入本卡片） -->
+        <!-- 浏览器连接测试（原来在页面下方单独一块，并入本卡片） -->
         <div class="x-field wide-act">
           <span class="x-label">
             <b>连接状态</b>
@@ -578,7 +578,7 @@
             <path d="M12 7.6h.01" />
           </svg>
           <span>
-            FoxProfile 启动后会在本机开一个接口（默认 8000 端口），采集时由它自动打开对应环境。
+            浏览器内核启动后会在本机开一个接口（默认 8000 端口），采集时由它自动打开对应环境。
             保存配置后点上面的「测试连接」确认能连上。CDP 端口只给旧版直连浏览器用，Camoufox 没有 CDP，一般留空即可。
           </span>
         </div>
@@ -657,7 +657,7 @@
           </svg>
         </span>
         <h2>采集账号</h2>
-        <span class="x-hint">每个账号绑一个 FoxProfile 环境</span>
+        <span class="x-hint">每个账号绑一个浏览器内核环境</span>
         <div class="x-spacer"></div>
         <span v-if="foxProfiles.length" class="x-tag mute">{{ foxProfiles.length }} 个环境</span>
       </div>
@@ -715,7 +715,7 @@
             <path d="M12 11v5.5" />
             <path d="M12 7.6h.01" />
           </svg>
-          <span>通过 FoxProfile 指纹浏览器自动打开环境采集数据（每个账号绑一个环境）。环境下拉里选的就是 FoxProfile 里的环境名，读不到列表时先到上面「测试连接」。</span>
+          <span>通过浏览器内核浏览器自动打开环境采集数据（每个账号绑一个环境）。环境下拉里选的就是浏览器内核里的环境名，读不到列表时先到上面「测试连接」。</span>
         </div>
       </div>
     </section>
@@ -814,7 +814,7 @@ const form = reactive({
   tgChannelId: '@your_channel',
   cdpEndpoint: 'http://localhost:9222',
   bitApiKey: '',
-  browserType: 'foxprofile',
+  browserType: 'FoxProfile',
   foxApiBase: 'http://127.0.0.1:8000/api/v1',
   dataDir: '',
   // 开场镜图生视频：默认关闭（唯一会额外花钱的开关，不能默认开）
@@ -828,7 +828,7 @@ const form = reactive({
 const testing = reactive({ deepseek: false, siliconflow: false, pexels: false, tg: false, bit: false })
 const results = reactive({ deepseek: null, siliconflow: null, pexels: null, tg: null, bit: null })
 const showKeys = reactive({ deepseek: false, siliconflow: false, pexels: false, tg: false, bitKey: false })
-// FoxProfile 环境列表（给账号下拉用）
+// 浏览器内核环境列表（给账号下拉用）
 const foxProfiles = ref([])
 const foxLoadError = ref('')
 
@@ -1101,7 +1101,7 @@ onMounted(async () => {
     const dirResult = await window.xnowpost.getDataDir()
     currentDataDir.value = dirResult.path
   } catch (_) {}
-  // 拉一次 FoxProfile 环境列表填充下拉（连不上就提示，不阻断页面）
+  // 拉一次浏览器内核环境列表填充下拉（连不上就提示，不阻断页面）
   loadFoxProfiles()
   // 网络节点状态（内核在不在跑、出口 IP）
   loadProxyStatus()
@@ -1109,7 +1109,7 @@ onMounted(async () => {
   refreshModels()
 })
 
-// 读取 FoxProfile 环境列表（下拉选项）
+// 读取浏览器内核环境列表（下拉选项）
 async function loadFoxProfiles() {
   foxLoadError.value = ''
   try {
@@ -1118,7 +1118,7 @@ async function loadFoxProfiles() {
       foxProfiles.value = r.list || []
     } else {
       foxProfiles.value = []
-      foxLoadError.value = `读取环境列表失败：${(r && r.message) || '未知错误'}（请确认 FoxProfile 已启动）`
+      foxLoadError.value = `读取环境列表失败：${(r && r.message) || '未知错误'}（请确认浏览器内核已启动）`
     }
   } catch (e) {
     foxProfiles.value = []

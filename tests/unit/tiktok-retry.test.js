@@ -39,7 +39,7 @@ test('网络类临时故障 → 重试', () => {
 });
 
 test('环境没打开 / 上传超时 → 重试', () => {
-  assert.equal(isRetryableError(new Error('无法打开指纹浏览器环境 TK05')), true);
+  assert.equal(isRetryableError(new Error('无法打开浏览器环境 TK05')), true);
   assert.equal(isRetryableError(new Error('上传处理超时 (180s)')), true);
 });
 
