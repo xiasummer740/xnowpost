@@ -54,6 +54,38 @@
 只出 win-unpacked，要 Setup 得等 electron-builder 的缓存问题解决 —— 或者把 v43 的 zip 手动塞进
 `%LOCALAPPDATA%\electron\Cache`）。
 
+## 2026-11-30 20:1x · 浏览器内核也去掉狐狸：图标换 X、窗口标题换 X
+
+用户口径：「任务栏的这个浏览器图标还没变吗，应该换成和 xnowpost 一样的风格，但是不能一样」→
+「用 XNOW 的首字母 X」。落地成 `scripts/brand-browser.ps1`（**可重复执行**，已验第二次跑报 0 处改变）。
+
+**两处改动都在用户目录，不在仓库里** —— camoufox 一升级或换机器重装就会退回原样，所以必须
+把它当成部署步骤跑，别当手工活：
+
+| 改什么 | 位置 | 怎么改 |
+|---|---|---|
+| 任务栏/窗口图标 | `%LOCALAPPDATA%\camoufox\camoufox\Cache\browsers\official\<版本>\camoufox.exe` | `rcedit --set-icon assets\browser-icon-x.ico` |
+| 窗口标题里的品牌名 | 同目录 `browser\omni.ja` 的 4 个 locale 文件 | `Camoufox` → `X`（共 28 处） |
+
+**图标设计**：深色圆 `#2C2E3A` + 白色 `#CFF7FF`（**和 XNOWPost 的原子图标同色同底**），
+图形是白色 X（45° 双粗线 + 圆角端点）。每档尺寸（16/20/24/32/40/48/64/128/256）**单独画**，
+小尺寸加粗线、留更多边 —— 统一缩放会让 16px 糊成一坨。生成脚本见本轮对话（Pillow）。
+
+**拿到的结果**（真机截图 `output/shot-final-taskbar.png`）：
+- 任务栏最后两个图标 = 原子（XNOWPost）+ X（浏览器），同风格不同形
+- 窗口标题 `TK02 · TikTok Studio — X`，`Camoufox` 字样消失
+
+**踩到的两个坑**：
+1. **Python 往 `%LOCALAPPDATA%\camoufox\...` 下建新文件被拒**（`PermissionError: omni.ja.new`），
+   而 PowerShell 在同目录能写 —— 所以脚本改的是「在 `output\` 生成新 omni.ja，再 Copy-Item 搬回去」。
+2. **浏览器开着时 omni.ja 被占用**，改前必须 `Stop-Process -Name camoufox`。
+3. **改完要清 `camoufox_data\<env>\startupCache`**，否则旧品牌串从缓存读回来，标题还是 Camoufox。
+
+**没动 juggler**：`omni.ja` 里的 `chrome/juggler/**` 也有 33 处 `Camoufox`，但那是 Juggler 协议
+（Playwright 走它），改了可能破坏自动化，且用户看不见（只在协议报文里）。**不要顺手改**。
+
+**回滚**：`.snapshot\browser-brand-backup\{omni.ja.bak, camoufox.exe.bak}`（原版，含 Camoufox）。
+
 ## 2026-11-30 13:3x · v1.12.0 发版（用户点头后做完）
 
 **发版三步已走完**：`package.json` 1.12.0 → commit `f98b1a1` → `tag -a v1.12.0`；
