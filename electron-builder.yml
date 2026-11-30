@@ -1,5 +1,9 @@
 appId: com.xnowpost.app
 productName: XNOWPost
+# ⚠️ 本机 electron-builder 每次都会去 GitHub 下 electron-v43.0.0-win32-x64.zip（150 MB / 8 分片），
+# 而 %LOCALAPPDATA%\electron\Cache 里只有 v33/v41，下载到第 4 分片就 `Access is denied` →
+# app-builder 退出码 1，打不出包（2026-11-30 实测）。指到本地已装好的 dist 就完全跳过下载。
+electronDist: build/electron-dist
 directories:
   output: release
 files:

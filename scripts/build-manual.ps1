@@ -42,6 +42,20 @@ Copy-Item $sourceExe (Join-Path $wu 'XNOWPost.exe') -Force
 Remove-Item (Join-Path $wu 'resources\default_app.asar') -Force -ErrorAction SilentlyContinue
 Write-Host '  ✅ XNOWPost.exe（图标/版本沿用已部署的那个）'
 
+Write-Host '=== 2b. 把 exe 的版本号改成 package.json 的版本 ==='
+# 为什么要手改：这里复用的是"已部署那个 exe"来省掉 rcedit 造图标，但它身上烙的是旧版本号。
+# 不改的话，右键属性 = 1.11.15、界面顶栏（app.getVersion() 读 asar 里的 package.json）= 1.12.0，
+# 两个数对不上，用户会以为装错了。rcedit 从 electron-builder 的缓存里直接调用（零下载）。
+$rcedit = Join-Path $env:LOCALAPPDATA 'electron-builder\Cache\winCodeSign\winCodeSign-2.6.0\rcedit-x64.exe'
+if (Test-Path $rcedit) {
+  $newVer = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
+  & $rcedit (Join-Path $wu 'XNOWPost.exe') --set-file-version $newVer --set-product-version $newVer | Out-Null
+  $got = (Get-Item (Join-Path $wu 'XNOWPost.exe')).VersionInfo
+  Write-Host "  ✅ exe 版本 $($got.FileVersion) / $($got.ProductVersion)（目标 $newVer）"
+} else {
+  Write-Host "  ⚠️ 没找到 rcedit，exe 文件属性仍是旧版本号（界面里的版本号是对的）"
+}
+
 Write-Host '=== 3. 搭 app.asar 源目录 ==='
 foreach ($d in @('electron', 'dist', 'src', 'assets')) {
   $s = Join-Path $root $d

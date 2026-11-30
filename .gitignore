@@ -60,3 +60,6 @@ out/
 
 # === agent 工具的工作区/会话目录（与本项目无关，别进版本库）===
 .dsh-switchman/
+
+# 打包用的 Electron 运行时副本（build-manual.ps1 / electronDist 指向它），357 MB
+build/
