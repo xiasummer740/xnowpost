@@ -7,6 +7,12 @@
         {{ list.length }} 个环境 · 已登录 {{ loggedCount }} 个<template v-if="needLoginCount"> · 需登录 {{ needLoginCount }} 个</template><template v-if="badStateCount"> · <b class="bad-hint">账号异常 {{ badStateCount }} 个</b></template>
       </span>
       <span class="x-spacer"></span>
+      <!-- 2026-12-01 审查 P0-3：加号常驻。以前这一页只有「导入文件 / 批量登录 / 扫码加号」，
+           日常想补一个号没有入口，只能去环境页手工建环境再回来绑。 -->
+      <button class="x-btn" :disabled="!hasIpc || busyAll || adding" @click="showNew = !showNew">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+        {{ adding ? '正在新建…' : '新建账号' }}
+      </button>
       <button class="x-btn" :disabled="!hasIpc" @click="pickFile">
         <svg viewBox="0 0 24 24"><path d="M12 3v12" /><path d="m7 12 5 5 5-5" /><path d="M4 19h16" /></svg>
         {{ fileName || '导入账号文件' }}
@@ -23,6 +29,27 @@
         </svg>
         扫码加号
       </button>
+    </div>
+
+    <!-- 新建账号面板（2026-12-01 审查 P0-3）：选平台 → 建环境 + 绑平台，一步到位 -->
+    <div v-if="showNew" class="x-card new-acc">
+      <div class="x-card-body">
+        <p class="na-title">给哪个平台加一个号？</p>
+        <div class="na-plats">
+          <button
+            v-for="p in platList"
+            :key="p.key"
+            class="x-btn"
+            :disabled="adding"
+            @click="addOne(p.key)"
+          >+ {{ p.name }}</button>
+        </div>
+        <p class="na-hint">
+          会自动做三件事：从 SK5 台账挑一条**空闲出口**、建指纹环境、绑到这个平台。
+          没有空闲 SK5 时会直接拦下（绝不让两个号共用出口）；建好后在下面列表里点「登录」。
+        </p>
+        <button class="x-mini" @click="showNew = false">收起</button>
+      </div>
     </div>
 
     <!-- 环境不可用提示 -->
@@ -156,7 +183,7 @@
             </th>
             
             <th style="width: 64px">状态</th>
-            <th style="width: 92px">出口 / 活动</th>
+            <th style="width: 132px">出口 IP</th>
             <th style="width: 110px">最后发布</th>
             <!-- 操作列 238 → 300：多了「删除」以后 5 个按钮在 238px 里会换行（2026-11-13 实测「启动」被挤到上一行） -->
             <th style="width: 300px; text-align: right">操作</th>
@@ -251,7 +278,7 @@
               <span v-else class="status unknown"><i></i>{{ row.note || '未知' }}</span>
             </td>
             <td>
-              <div class="ip" :title="row.proxy">{{ shortProxy(row.proxy) }}</div>
+              <div class="ip" :title="row.exitIp ? `出口 IP ${row.exitIp}（本地中继 ${row.proxy || ''}）` : row.proxy">{{ shortProxy(row) }}</div>
               <div class="ip sub" :title="`最近活动 ${ago(row.lastActive)}前 · ${row.cookies} 条 TikTok cookie`">{{ ago(row.lastActive) }}前</div>
             </td>
             <td>
@@ -310,14 +337,35 @@
         </div>
         <div class="pbody">
           <p class="fhint" style="margin-top: 0">
-            这会清掉四样东西：<b>浏览器环境（连带 cookie）</b>、<b>配置里的账号记录</b>、
-            <b>资料缓存</b>、<b>头像</b>。删完这个号就彻底没了，要重新登录才能再用。
+            这会清掉五样东西：<b>浏览器环境（连带 cookie、指纹、登录态）</b>、<b>配置里的账号记录</b>、
+            <b>资料缓存</b>、<b>头像</b>、<b>密码 / 2FA 密钥</b>。
+            <b>不留备份</b>，删完彻底没了，要重新登录才能再用。
           </p>
           <p class="fhint">
             账号：<b>{{ removeTarget.username || '(没登记用户名)' }}</b>
             · 平台：<b>{{ platformLabel(platformOf(removeTarget)) }}</b>
             <template v-if="removeTarget.accountState === 'suspended'"> · <b style="color:var(--danger)">已被平台停用</b></template>
           </p>
+          <!--
+            2026-11-30 用户口径：「SK5 为什么不会空出来，我需要它释放出来」。
+            删账号会自动把这条环境占的 SK5 摘出台账（回到闲置池，新环境能分到）。
+            下面这个勾选决定「这条 SK5 本身要不要也从清单里删掉」——
+            IP 被平台标记过、以后也不想再用时才勾，否则留着还能给新号用。
+          -->
+          <label class="frow" style="align-items: flex-start; cursor: pointer">
+            <input
+              type="checkbox"
+              v-model="removeDropSk5"
+              style="margin: 3px 8px 0 0; flex: 0 0 auto"
+            />
+            <span style="font-size: 13px">
+              连这条 SK5 一起删掉
+              <span class="x-tip" style="display: block; margin-top: 2px">
+                不勾：只把出口还回闲置池，以后新建的号还能用它。<br />
+                勾上：从 SK5 清单里彻底删掉这条（IP 被标记过、不想再用时选这个；去供应商那边记得退掉）。
+              </span>
+            </span>
+          </label>
           <label class="frow">
             <!--
               环境名点一下就「复制 + 填入」（用户 2026-11-14：「要输入的内容点击复制 可以吗」）。
@@ -345,7 +393,7 @@
           <p v-if="removeSteps.length" class="fhint" style="white-space: pre-line">{{ removeSteps.join('\n') }}</p>
         </div>
         <div class="pf">
-          <span class="x-tip">删除前会自动备份一份配置到 data\backups\</span>
+          <span class="x-tip">彻底删除，不留备份</span>
           <span class="x-spacer"></span>
           <button class="x-mini" @click="closeRemove()">取消</button>
           <button
@@ -606,6 +654,8 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+// 平台清单（和「平台」页、后端 PREFIX 共用一份，见 src/renderer/platforms.js）
+import { allPlatforms } from '../platforms.js';
 
 const POLL_MS = 6000; // 浏览器被手动关掉后，最多这么久界面就会自己同步过来
 const hasIpc = typeof window !== 'undefined' && !!window.xnowpost?.listAccounts;
@@ -621,6 +671,35 @@ const avatars = ref({});
 const revealedSet = ref([]); // 展开密码的环境名
 const showAll = ref(false);
 const toast = ref('');
+/* 2026-12-01 审查 P0-3：账号页的「新建账号」入口（选平台 → 建环境 + 绑平台） */
+const showNew = ref(false);
+const adding = ref(false);
+const platList = allPlatforms();
+
+async function addOne(platform) {
+  if (adding.value) return;
+  const api = window.xnowpost;
+  if (!api || typeof api.addPlatformAccount !== 'function') {
+    toast.value = '当前版本不支持新建账号，请更新应用后再试';
+    return;
+  }
+  adding.value = true;
+  try {
+    const r = await api.addPlatformAccount({ platform });
+    if (r && r.ok) {
+      const node = r.exit && r.exit.host ? `（出口 ${r.exit.host}）` : '';
+      toast.value = `已新建环境 ${r.env}${node} —— 在下面列表里点「登录」`;
+      showNew.value = false;
+      await refresh(true);
+    } else {
+      toast.value = `新建失败：${r?.message || '未知原因'}`;
+    }
+  } catch (e) {
+    toast.value = `新建异常：${String(e.message || e)}`;
+  } finally {
+    adding.value = false;
+  }
+}
 let toastTimer = null;
 
 const running = ref(false); // 登录/资料任务是否在跑（含自动同步）
@@ -633,12 +712,19 @@ const removeConfirm = ref('');    // 用户输入的环境名
 const removing = ref(false);
 const removeMsg = ref('');
 const removeSteps = ref([]);
+/**
+ * 2026-11-30：是否「连这条 SK5 一起删掉」。
+ * 不勾 = 只从台账摘掉，SK5 回到闲置池给新号用（默认，省额度）；
+ * 勾上 = 从 SK5 清单里彻底删（IP 被平台标记过才需要）。
+ */
+const removeDropSk5 = ref(false);
 
 function openRemove(row) {
   removeTarget.value = row;
   removeConfirm.value = '';
   removeMsg.value = '';
   removeSteps.value = [];
+  removeDropSk5.value = false;
 }
 function closeRemove() {
   if (removing.value) return;
@@ -646,6 +732,7 @@ function closeRemove() {
   removeConfirm.value = '';
   removeMsg.value = '';
   removeSteps.value = [];
+  removeDropSk5.value = false;
 }
 /** 点环境名：复制到剪贴板 + 直接填进确认框（一步到位，2026-11-14 用户要求） */
 async function copyAndFillRemove() {
@@ -704,7 +791,12 @@ async function doRemove() {
   removing.value = true;
   removeMsg.value = '';
   try {
-    const r = await window.xnowpost.removeAccount({ env: row.env, confirm: removeConfirm.value.trim() });
+    const r = await window.xnowpost.removeAccount({
+      env: row.env,
+      confirm: removeConfirm.value.trim(),
+      // 2026-11-30：把「这条 SK5 要不要一起删」带给主进程（默认 false = 只释放回闲置池）
+      dropNode: !!removeDropSk5.value,
+    });
     if (!r || r.ok === false) {
       removeMsg.value = r?.message || '删除失败';
       removeSteps.value = r?.steps || [];
@@ -728,6 +820,12 @@ async function doRemove() {
 }
 const taskKind = ref('login');
 const lines = ref([]);
+/**
+ * 2026-12-02 新增：登录进度改由脚本用 `@@PROGRESS i/N ENV 阶段` 主动报。
+ * 原来数日志里 ✅/❌ 的行数 —— 脚本一个号打两行（结论 + 汇总），
+ * 再加「✅ 已登录」「✅ 这步完成了」这类过程行，进度会跳成 20/10 甚至直接 96% 卡住。
+ */
+const prog = ref({ done: 0, total: 0, phase: '', env: '' });
 const drawerOpen = ref(false);
 const logBox = ref(null);
 let offProgress = null;
@@ -801,8 +899,13 @@ const filtered = computed(() => {
   );
 });
 
-const doneCount = computed(() => lines.value.filter((l) => /✅|❌/.test(l)).length);
+/** 优先用脚本报的 @@PROGRESS（准）；老脚本没这行时退回数 ✅/❌ 行（会双计，仅兜底） */
+const doneCount = computed(() => {
+  if (prog.value.total) return Math.min(prog.value.done, prog.value.total);
+  return lines.value.filter((l) => /✅|❌/.test(l)).length;
+});
 const totalCount = computed(() => {
+  if (prog.value.total) return prog.value.total;
   const t = lines.value.join('\n');
   const m = t.match(/合计：要跑\s*(\d+)/) || t.match(/目标\s*(\d+)\s*个环境/);
   return m ? Number(m[1]) : 0;
@@ -814,9 +917,10 @@ const progressPct = computed(() => {
 });
 const summary = computed(() => {
   if (busyAll.value) {
-    return totalCount.value
-      ? `已完成 ${doneCount.value} / ${totalCount.value}，可随时中止`
-      : '正在准备…';
+    if (!totalCount.value) return prog.value.phase ? `${prog.value.env} ${prog.value.phase}` : '正在准备…';
+    // 正在跑第 done+1 个 —— 让用户一眼看出「第几个 / 共几个 / 这个号在干什么」
+    const cur = Math.min(totalCount.value, doneCount.value + 1);
+    return `正在跑第 ${cur} / ${totalCount.value} 个${prog.value.env ? `：${prog.value.env} ${prog.value.phase}` : ''}，可随时中止`;
   }
   const ok = lines.value.filter((l) => /✅/.test(l)).length;
   const bad = lines.value.filter((l) => /❌/.test(l)).length;
@@ -850,7 +954,16 @@ async function copy(text, label = '内容') {
   notify(`已复制${label}：${v.length > 28 ? v.slice(0, 26) + '…' : v}`);
 }
 
-function shortProxy(p) {
+/**
+ * 出口显示（2026-11-30 用户口径：「这些端口的显示我觉得有些多余」）。
+ *
+ * 原来显示 `本地 1103` —— 那是浏览器进内核的本地入口，看不出「这个号从哪个 IP 出去」。
+ * 现在优先用台账里的出口 IP（`accounts:list` 的 `exitIp`），拿不到才退回原来的写法。
+ */
+function shortProxy(row) {
+  const ip = String(row?.exitIp || '').trim();
+  if (ip) return ip;
+  const p = row?.proxy;
   if (!p) return '直连';
   // 表格里只留 host:port，协议放 title —— 否则整列都被 "socks5 " 吃掉
   const raw = String(p).replace(/^(socks5|socks4|http|https):\/\//i, '');
@@ -1152,6 +1265,22 @@ function closeDrawer() {
 }
 
 function push(text) {
+  /**
+   * 2026-12-02：脚本用 `@@` 开头的行报「机器可读状态」，不往日志里写（写了用户也看不懂）。
+   *   @@PROGRESS 3/10 TK05 正在登录   → 正在跑第 3 个
+   *   @@RESULT ok|bad TK05            → 这个号跑完了，完成数 +1
+   */
+  const m = /^@@(\w+)\s+(.+)$/.exec(String(text || '').trim());
+  if (m) {
+    const [, kind, rest] = m;
+    if (kind === 'PROGRESS') {
+      const mm = /^(\d+)\/(\d+)\s+(\S+)\s*(.*)$/.exec(rest);
+      if (mm) prog.value = { done: Math.max(0, Number(mm[1]) - 1), total: Number(mm[2]), env: mm[3], phase: mm[4] || '' };
+    } else if (kind === 'RESULT') {
+      prog.value = { ...prog.value, done: Math.min(prog.value.total || 1e9, prog.value.done + 1) };
+    }
+    return;
+  }
   lines.value.push(text);
   nextTick(() => {
     if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight;
@@ -1183,6 +1312,16 @@ async function startLogin(only) {
     plat = platformOf(row);
   } else if (platformFilter.value !== 'all') {
     plat = platformFilter.value;
+  }
+  /**
+   * 2026-12-02 补：批量登录只有 TikTok / Instagram 有脚本。
+   * 以前筛到 YouTube / Facebook / X 点「批量登录」，会被静默派给 TikTok 脚本，
+   * 开一堆 TikTok 登录页（2026-11-15 用户踩过「点登录却开 TikTok」）。
+   */
+  const BATCH_PLATFORMS = ['tiktok', 'instagram'];
+  if (!onlyEnv && !BATCH_PLATFORMS.includes(plat)) {
+    notify(`${platformLabel(plat)} 没有批量登录，只能一个个登：请点号后面的「登录」；要批量请把顶部筛选切到 TikTok 或 Instagram`);
+    return;
   }
   if (plat !== 'tiktok' && typeof window.xnowpost.runAccountLogin === 'function') {
     push(`  登录平台：${platformLabel(plat)}`);
@@ -1220,6 +1359,7 @@ async function startLogin(only) {
   taskKind.value = 'login';
   running.value = true;
   lines.value = [];
+  prog.value = { done: 0, total: 0, phase: '', env: '' };
   drawerOpen.value = true;
   push('  正在启动登录任务…');
   try {
@@ -1319,7 +1459,11 @@ async function syncProfiles(only) {
 
 async function cancelTask() {
   const r = await window.xnowpost.cancelAccountLogin();
-  push(r.ok ? '  ⚠️ 已请求中止' : `  ${r.message}`);
+  /**
+   * 2026-12-02：中止不再是硬杀 —— 主进程先写「请停」标记，脚本自己关窗口、写报告再退，
+   * 最多等 20 秒。所以这里按回执文案说，别再说「已请求」让用户以为点错了。
+   */
+  push(r.ok ? `  ⚠️ ${r.message || '已请求中止'}` : `  ${r.message}`);
 }
 
 /* ───────── 资料修改：单个 / 批量 ───────── */
@@ -1522,6 +1666,11 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* 2026-12-01：新建账号面板（P0-3 加号入口常驻） */
+.new-acc { border-color: color-mix(in srgb, var(--brand) 28%, transparent); }
+.na-title { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+.na-plats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.na-hint { margin: 0 0 8px; color: var(--text-3); font-size: 12px; line-height: 1.7; }
 .accounts-page { display: flex; flex-direction: column; gap: 14px; }
 
 .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
@@ -1719,7 +1868,8 @@ tbody tr:hover { background: rgba(44, 61, 80, 0.16); }
 .state-fix { font-size: 9.5px; color: var(--text-3); margin-top: 2px; line-height: 1.25; }
 .bad-hint { color: var(--danger); font-weight: 600; }
 
-.ip { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-3); display: block; overflow: hidden; text-overflow: ellipsis; }
+/* 出口 IP：15 个字符（205.238.145.123），9.5px 放不下会被省略号吃成 157.238.145… */
+.ip { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ip.sub { font-size: 9.5px; opacity: 0.75; margin-top: 1px; }
 
 /* 最后发布时间：上面是日期时间，下面是「x 分钟前」 */

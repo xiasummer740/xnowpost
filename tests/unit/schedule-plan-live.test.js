@@ -12,6 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { detectRunningRound, isRoundEndLine, matchRunningJobId, isBatchStartLabel } from '../../electron/lib/schedule-plan-live.js';
+import { buildInterruptLine } from '../../electron/lib/interrupted-run.js';
 
 const T = (hhmmss, msg) => `[2026-11-15 ${hhmmss}] ${msg}`;
 
@@ -135,4 +136,75 @@ test('matchRunningJobId：非批量按任务名 + 计划时间', () => {
   assert.equal(matchRunningJobId({ at: '01:02', label: '养号' }, jobs), 28);
   assert.equal(matchRunningJobId({ at: '02:00', label: '养号' }, jobs), 23);
   assert.equal(matchRunningJobId(null, jobs), null);
+});
+
+/**
+ * 2026-12-01 真机：13:03 应用重启打断批量轮，调度器写
+ *   `⏸️ 上一轮「批量 · 账号 07（7/11）」（02:20 开始）被中断（应用重启）…`
+ * 老实现不认这行是收尾 → 首页从 13:03 起一直显示「执行中」，
+ * 而且整轮起点被回溯到 02:20 养号那一轮（用户看到的「02:20 开始」）。
+ */
+test('detectRunningRound：应用重启打断 → 不算还在执行', () => {
+  const lines = [
+    T('02:20:00', '🚀 养号 · 账号 01（1/11） 任务开始（超时预算 2700s）'),
+    T('05:56:00', '✅ 养号 完成'),
+    T('11:58:01', '🚀 批量 · 账号 01（1/11） 任务开始（超时预算 2700s）'),
+    T('13:00:55', '🚀 批量 · 账号 07（7/11） 任务开始（超时预算 2700s）'),
+    T('13:03:38', '⏸️ 上一轮「批量 · 账号 07（7/11）」（02:20 开始）被中断（应用重启）—— 已记为 interrupted，不是任务失败'),
+  ];
+  assert.equal(detectRunningRound(lines), null);
+});
+
+test('detectRunningRound：批量轮的起点不回溯到上一轮养号的 🚀', () => {
+  const lines = [
+    T('02:20:00', '🚀 养号 · 账号 01（1/11） 任务开始（超时预算 2700s）'),
+    T('05:56:00', '✅ 养号 完成'),
+    T('12:17:18', '🚀 批量 · 账号 03（3/11） 任务开始（超时预算 2700s）'),
+    T('12:38:33', '🚀 批量 · 账号 05（5/11） 任务开始（超时预算 2700s）'),
+  ];
+  const r = detectRunningRound(lines);
+  assert.ok(r, '批量还在跑，必须报执行中');
+  assert.equal(r.at, '12:17', '整轮起点取批量自己的第一行，不能跨到 02:20 养号那轮');
+});
+
+/**
+ * 2026-12-01 真机漏（界面卡「执行中 · 11:58 开始」8 小时）：
+ * 中断行原来只进 app 日志，scheduler 日志里**一行收尾都没有** → 界面永远收不掉。
+ * 下面三条钉住「写进 scheduler 日志的那一行」必须真的能收尾。
+ */
+test('buildInterruptLine：前缀是调度器同款 [YYYY-MM-DD HH:mm:ss]', () => {
+  const now = new Date(2026, 11, 1, 19, 22, 30); // 本地时间，避开时区漂移
+  const line = buildInterruptLine({ label: '批量 · 账号 07（7/11）', at: '11:58', now });
+  assert.match(line, /^\[2026-12-01 19:22:30\] ⏸️ 上一轮/);
+  assert.match(line, /「批量 · 账号 07（7\/11）」/, '要点名被打断的那一轮');
+  assert.match(line, /（11:58 开始）/, '要带整轮起点');
+});
+
+test('buildInterruptLine：写出的行被 isRoundEndLine 认成整轮收尾（批量轮也一样）', () => {
+  const line = buildInterruptLine({
+    label: '批量 · 账号 07（7/11）',
+    at: '11:58',
+    now: new Date(2026, 11, 1, 19, 22, 30),
+  });
+  assert.equal(isRoundEndLine(line, '批量 · 账号 07（7/11）'), true);
+});
+
+test('buildInterruptLine：接在今天真实日志尾部 → 界面不再显示执行中', () => {
+  // 形状照抄 scheduler-2026-12-01.log：11:58 批量跑到 07 时被掐死，之后一条收尾都没有
+  const lines = [
+    T('02:20:00', '🚀 养号 任务开始（超时预算 16680s）'),
+    T('05:56:00', '✅ 养号 完成'),
+    T('11:58:01', '🚀 批量 · 账号 01（1/11） 任务开始（超时预算 2700s）'),
+    T('12:51:40', '🚀 批量 · 账号 06（6/11） 任务开始（超时预算 2700s）'),
+    T('13:00:55', '🚀 批量 · 账号 07（7/11） 任务开始（超时预算 2700s）'),
+    T('13:01:07', '✂️ 1 镜中文超过 16 字（最长 18 字），重写中...'),
+  ];
+  const before = detectRunningRound(lines);
+  assert.deepEqual(before, { at: '11:58', label: '批量 · 账号 07（7/11）' }, '掐死前确实是执行中，起点 11:58');
+
+  const after = detectRunningRound([
+    ...lines,
+    buildInterruptLine({ label: before.label, at: before.at, now: new Date(2026, 11, 1, 13, 3, 38) }),
+  ]);
+  assert.equal(after, null, '补了中断行就必须收尾；否则界面会一直挂「执行中」');
 });

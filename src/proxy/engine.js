@@ -13,15 +13,24 @@ import fs from 'fs-extra';
 import net from 'net';
 import path from 'path';
 import tls from 'tls';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { buildXrayConfig, buildMultiXrayConfig, findOrphanEnvs, DEFAULT_PORTS } from './xray-config.js';
 import { parseProxyUri, describeNode } from './node.js';
 import { nodeOutbound, describeSocks, publicNode } from './socks-list.js';
+// 凭据文件透明加密（2026-12-01）：读自动兼容明文/密文，写只在开了开关时加密。
+// 单点改这里 = SK5 清单的全部调用方（主进程/采集子进程）自动生效。
+import { readSecureJson, writeSecureJson, encryptionEnabled } from '../secure-store.js';
 // 到期日：落盘前统一成 YYYY-MM-DD 或空串（界面按本地日历日算剩余天数）
 import { normalizeExpiry } from './expiry.js';
+import { writeJsonAtomicSync } from '../fs-atomic.js';
 
 let child = null;
 let currentPorts = [];
+// 2026-12-02 审查 P2-14：内核日志流必须留一个模块级句柄。
+// 原来 createWriteStream 只赋给 startEngine 里的局部变量，重启 N 次就有 N 个流没关，
+// 旧内核的 stdout 监听也还挂着 → 文件句柄泄漏；更麻烦的是轮转时 fs.moveSync 会因为
+// 旧流还开着文件而在 Windows 上失败（占用中）。
+let currentLogStream = null;
 
 export const ENGINE_PORTS = DEFAULT_PORTS;
 
@@ -60,7 +69,7 @@ export function resolveXrayBin({ resourcesPath = '', devRoot = '' } = {}) {
 
 export function readNode(dataDir) {
   try {
-    const doc = fs.readJsonSync(nodeFile(dataDir));
+    const doc = readSecureJson(nodeFile(dataDir), null, { dataDir });
     if (doc && doc.outbound) return doc;
     return null;
   } catch (_) {
@@ -70,12 +79,13 @@ export function readNode(dataDir) {
 
 /** 保存节点（原文一起留着，方便界面回显/改） */
 export function saveNode(dataDir, { node, outbound, url }) {
-  fs.ensureDirSync(path.dirname(nodeFile(dataDir)));
-  fs.writeJsonSync(
-    nodeFile(dataDir),
-    { savedAt: new Date().toISOString(), node, outbound, url: String(url || '') },
-    { spaces: 2 },
-  );
+  const singleDoc = { savedAt: new Date().toISOString(), node, outbound, url: String(url || '') };
+  if (encryptionEnabled(dataDir)) {
+    writeSecureJson(nodeFile(dataDir), singleDoc, { dataDir });
+  } else {
+    fs.ensureDirSync(path.dirname(nodeFile(dataDir)));
+    fs.writeJsonSync(nodeFile(dataDir), singleDoc, { spaces: 2 });
+  }
   return nodeFile(dataDir);
 }
 
@@ -90,7 +100,7 @@ export function clearNode(dataDir) {
 /** 读 SK5 清单（没有就返回空数组，绝不 throw —— 界面要能空白显示） */
 export function readNodes(dataDir) {
   try {
-    const doc = fs.readJsonSync(nodesFile(dataDir));
+    const doc = readSecureJson(nodesFile(dataDir), null, { dataDir });
     const nodes = Array.isArray(doc?.nodes) ? doc.nodes.filter((n) => n && n.host && n.port) : [];
     return { savedAt: doc?.savedAt || '', raw: doc?.raw || '', nodes };
   } catch (_) {
@@ -159,7 +169,9 @@ export function saveNodes(dataDir, { nodes = [], raw = '' } = {}) {
   fs.ensureDirSync(path.dirname(file));
   // 先备份再覆盖：这是唯一的后悔药
   const backup = backupBeforeOverwrite(dataDir, file, 'proxy-nodes');
-  fs.writeJsonSync(file, { savedAt: new Date().toISOString(), raw: String(raw || ''), nodes: list }, { spaces: 2 });
+  const nodesDoc = { savedAt: new Date().toISOString(), raw: String(raw || ''), nodes: list };
+  if (encryptionEnabled(dataDir)) writeSecureJson(file, nodesDoc, { dataDir });
+  else fs.writeJsonSync(file, nodesDoc, { spaces: 2 });
   return backup ? { file, backup } : { file };
 }
 
@@ -328,15 +340,48 @@ export function enginePid() {
   return isRunning() ? child.pid : 0;
 }
 
+/**
+ * 这个 PID 现在还是不是 xray？（2026-12-02 审查 P1-10）
+ *
+ * 为什么必须有这一步：pid 文件记录的是**上一次**内核进程的 PID。内核退出后 PID 被系统
+ * 回收，下一个拿到同一个号的可能是 Electron 子进程、camoufox、甚至 PowerShell。
+ * 原来这里 `process.kill(pid, 0)` 探到「还在」就直接 SIGKILL —— 等于**随机打死一个无关进程**。
+ *
+ * Windows 用 tasklist 查进程名（约 50ms，只在启动内核时跑一次）；
+ * 其它平台读 /proc/<pid>/cmdline。查不出来一律返回 false（宁可留下孤儿，也不误杀）。
+ */
+function looksLikeXray(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    if (process.platform === 'win32') {
+      const r = spawnSync('tasklist', ['/FI', `PID eq ${n}`, '/NH', '/FO', 'CSV'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+      });
+      return /xray/i.test(String((r && r.stdout) || ''));
+    }
+    return /xray/i.test(fs.readFileSync(`/proc/${n}/cmdline`, 'utf8'));
+  } catch (_) {
+    return false;
+  }
+}
+
 function killStaleByPidFile(dataDir) {
   try {
     const pid = Number(fs.readFileSync(pidFile(dataDir), 'utf8').trim());
     if (pid > 0) {
-      try {
-        process.kill(pid, 0); // 还在 → 上一个实例没退干净
-        process.kill(pid, 'SIGKILL');
-      } catch (_) {
-        /* 已经不在了 */
+      // 先确认这个 PID 现在真的是 xray，再动手（PID 会被系统复用，见 looksLikeXray 注释）
+      if (looksLikeXray(pid)) {
+        try {
+          process.kill(pid, 0); // 还在 → 上一个实例没退干净
+          process.kill(pid, 'SIGKILL');
+        } catch (_) {
+          /* 已经不在了 */
+        }
+      } else {
+        console.warn(`[engine] pid 文件里记的 ${pid} 已经不是 xray 进程（PID 被系统复用），不杀它，只清掉记录`);
       }
     }
   } catch (_) {
@@ -387,7 +432,10 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
   const cfg = configFile(dataDir);
   fs.ensureDirSync(path.dirname(cfg));
   fs.ensureDirSync(path.dirname(logFile(dataDir)));
-  fs.writeFileSync(cfg, JSON.stringify(doc, null, 2), 'utf8');
+  // 2026-12-02 审查 P2-15：项目里其它状态文件全走 writeJsonAtomicSync，唯独内核配置
+  // 用裸 writeFileSync。宿主超时/power loss 期间正在写这 128 个 inbound 的大 JSON，
+  // 很容易留下截断文件 → 下次 xray run -c 直接解析失败、内核全灭，还没有上一份可退。
+  writeJsonAtomicSync(cfg, doc, 2);
 
   // 台账没覆盖的端口会被 xray 兜底到 0 号节点（= 跟别人共用出口）。
   // 2026-11-28：YT01 的 :1104 不在台账里，静默跟 INS08 共用 157.238.145.123，
@@ -407,7 +455,10 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
   killStaleByPidFile(dataDir);
 
   // xray 自己会写日志；这里再兜一层 stdout/stderr（配置错时错误只在 stderr）
+  // 2026-12-02 审查 P2-14：开新流之前先把上一次的关掉，否则重启 N 次就是 N 个句柄
+  closeLogStream();
   const logStream = fs.createWriteStream(logFile(dataDir), { flags: 'a' });
+  currentLogStream = logStream;
   logStream.write(
     useMulti
       ? `\n===== ${new Date().toISOString()} 启动内核：SK5 清单 ${savedNodes.length} 条，已分配 ${
@@ -445,6 +496,14 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
       child = null;
       currentPorts = [];
     }
+    // 2026-12-02 审查 P2-14：这个内核的日志流在这里收尾（上面那行写完再 end，队列会 flush）。
+    // 不收尾的话，重启一次就多一个悬挂的句柄 + 一个还挂在旧 stdout 上的监听。
+    try { logStream.end(); } catch (_) { /* 忽略 */ }
+    if (currentLogStream === logStream) currentLogStream = null;
+    // 2026-12-02 审查 P1-10：内核走了就把 pid 文件删掉。
+    // 不删的话下次启动会读到这个历史 PID，而它可能已经属于别的进程
+    // （PID 被系统复用）—— 见 looksLikeXray 的注释。
+    try { fs.removeSync(pidFile(dataDir)); } catch (_) { /* 忽略 */ }
   });
   try {
     fs.writeFileSync(pidFile(dataDir), String(p.pid), 'utf8');
@@ -464,8 +523,20 @@ export async function startEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound
   return { ok: false, message: `内核起来了但 ${ports[0]} 端口没监听（配置可能有问题）` };
 }
 
+/**
+ * 关掉当前内核日志流（重复调用安全）。
+ * 2026-12-02 审查 P2-14：开新流前、停内核时、轮转前都要调 —— 否则句柄与 stdout 监听会累积。
+ */
+function closeLogStream() {
+  if (!currentLogStream) return;
+  try { currentLogStream.end(); } catch (_) { /* 忽略 */ }
+  currentLogStream = null;
+}
+
 export async function stopEngine() {
   const p = child;
+  // 停之前记下在听的端口，杀完要等它们真的释放（见函数末尾）
+  const portsToFree = Array.isArray(currentPorts) ? [...currentPorts] : [];
   if (!p) return { ok: true };
   try {
     p.kill('SIGTERM');
@@ -484,7 +555,20 @@ export async function stopEngine() {
   }
   child = null;
   currentPorts = [];
-  return { ok: true };
+  // 2026-12-02 审查 P1-10：主动停的时候也要清掉 pid 文件（p.on('exit') 里那份可能因为
+  // 进程被 SIGKILL、事件来不及触发而漏掉）。留着 = 下次启动拿它去 kill 一个无关进程。
+  try { fs.removeSync(pidFile(dataDir)); } catch (_) { /* 忽略 */ }
+  // 2026-12-02 审查 P0-A4：原来到这里就直接返回了。但 SIGKILL 发出 ≠ 进程已退出、
+  // 端口已释放 —— Windows 上内核回收要几十到几百毫秒。restartEngine 紧接着
+  // startEngine 绑同一批端口就会 EADDRINUSE，表现是「换完节点内核起不来、
+  // 所有环境一瞬间全部断网」，而且日志只说「没监听」，看不出是端口没腾出来。
+  // 这里显式等到端口空出来（最多再等 3 秒）。
+  const portsFreed = await waitPortsFree(portsToFree, 3000);
+  // 2026-12-02 审查 P2-14：等 p.on('exit') 走完，再兜底关流。
+  // 顺序很重要 —— **不能**在 kill 之后立刻关：exit 回调里还要写「内核退出」那行，
+  // 提前 end 会把那行吞掉（第一次真起内核验证时就是这么发现的）。
+  closeLogStream();
+  return { ok: true, portsFreed };
 }
 
 /** 重启（换节点、改端口后调用） */
@@ -510,8 +594,31 @@ export function portListening(port, host = '127.0.0.1', timeout = 1500) {
     s.setTimeout(timeout);
     s.once('connect', () => fin(true));
     s.once('timeout', () => fin(false));
-    s.once('error', () => fin(false));
+    // 用 on 而不是 once：对端在连接建立后立刻 reset 时会连发 error（ECONNRESET），
+    // 用 once 只能接住第一个，后面的会变成**未捕获异常直接崩主进程**。
+    // 2026-12-02 审查 P0-A4 验证时实测踩到（server 端 close 时）。
+    // fin 里有 done 守卫，重复回调只会 resolve 一次。
+    s.on('error', () => fin(false));
   });
+}
+
+/**
+ * 等到这批端口全部没人监听（最多 timeoutMs）。
+ * 2026-12-02 审查 P0-A4：stopEngine 杀完内核后调它，避免 restartEngine 立刻
+ * startEngine 撞 EADDRINUSE。并发探测（127.0.0.1，连接被拒会立刻返回），
+ * 128 个端口一起探也不会拖慢。
+ * @returns {Promise<boolean>} true = 都腾出来了；false = 等到超时还有人在听
+ */
+export async function waitPortsFree(ports, timeoutMs = 3000) {
+  const list = Array.isArray(ports) ? ports.filter((p) => Number.isInteger(p) && p > 0) : [];
+  if (!list.length) return true;
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const hits = await Promise.all(list.map((p) => portListening(p, '127.0.0.1', 300)));
+    if (!hits.some(Boolean)) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  } while (Date.now() < deadline);
+  return false;
 }
 
 /**

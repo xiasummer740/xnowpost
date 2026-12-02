@@ -17,13 +17,15 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { captureLaunchFailure, truncateValue } from './launch-diagnostics.js';
+// 内核数据目录 / API 根地址统一解析（2026-12-01 审查 P0-1：不再写死 E:/software）
+import { resolveFoxDataDir, resolveFoxApiBase } from '../paths.js';
 
-const DEFAULT_BASE = 'http://127.0.0.1:8000/api/v1';
+const DEFAULT_BASE = resolveFoxApiBase();
 const NAME_SEG = (name) => encodeURIComponent(String(name || ''));
 
 /** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 function foxDataDir() {
-  return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
+  return resolveFoxDataDir();
 }
 
 /** 接口地址（配置里可覆盖，默认本机 8000 端口） */

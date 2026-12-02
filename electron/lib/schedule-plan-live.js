@@ -32,6 +32,14 @@ export function isRoundEndLine(line, startLabel) {
   if (!l) return false;
   if (/进程结束/.test(l)) return true;
   if (/批量任务跑完/.test(l)) return true;
+  /**
+   * 2026-12-01 界面卡「执行中」的根因：应用重启打断这一轮时，调度器写的是
+   *   `⏸️ 上一轮「批量 · 账号 07（7/11）」（02:20 开始）被中断（应用重启）—— 已记为 interrupted，不是任务失败`
+   * `⏸️` 不在下面的 STATUS_HEAD 里 → 这行**不算收尾** → 界面从 13:03 起一直显示"执行中"，
+   * 而且往下回溯整轮起点时把 02:20 养号那轮的 🚀 当成了本轮开始（用户看到的「02:20 开始」）。
+   * 中断就是这一轮的终点，必须先于批量分支判掉。
+   */
+  if (/被中断|已记为\s*interrupted/.test(l)) return true;
   // 批量：逐号完成/失败都不算整轮结束（后面还有别的号）
   if (isBatchStartLabel(label)) return false;
   const m = l.match(STATUS_HEAD);
@@ -77,8 +85,15 @@ export function detectRunningRound(lines = []) {
   for (let k = idx - 1; k >= 0; k--) {
     const l = list[k];
     if (/批量任务跑完|进程结束/.test(l)) break;
-    if (!batch && isRoundEndLine(l, label)) break;
-    if (START.test(l)) startIdx = k;
+    // 上一轮的任何收尾（含「被中断」）都是边界 —— 原来只在 `!batch` 时才查，
+    // 于是批量轮会一路往回跨过中断行，把 02:20 养号那轮的 🚀 当成本轮起点。
+    if (isRoundEndLine(l, label)) break;
+    if (!START.test(l)) continue;
+    const pm = l.match(START);
+    const plabel = String(pm ? pm[2] : '').trim();
+    // 只沿同一类任务往前找：批量轮不该把养号那轮的 🚀 当成本轮起点
+    if (isBatchStartLabel(plabel) !== batch) break;
+    startIdx = k;
   }
   const sm = list[startIdx].match(START);
   const at = (sm ? sm[1] : m[1]).slice(11, 16);

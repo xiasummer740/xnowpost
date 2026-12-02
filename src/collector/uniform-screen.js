@@ -14,16 +14,50 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+// 内核数据目录解析（2026-12-01 审查 P0-1：不再写死开发机的 E:/software 路径）
+import { resolveFoxDataDir, resolveDataDir } from '../paths.js';
 
 export const DATA_ROOTS = [
-  process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data',
+  resolveFoxDataDir(),
   path.join(process.env.LOCALAPPDATA || '', 'FoxProfile', 'camoufox_data'),
-];
+].filter(Boolean);
 
 /** 默认口径：窗口 1292x994，模拟屏 1292x1024 —— 和 10 个老环境的指纹一字不差
  *  （老环境是 10-18 那次批量写的，screen=1292x1024；不要改成 1366x1024，
  *   那会让新号的指纹跟老号差一档）。 */
 export const DEFAULT_SCREEN = { avail: '1292x994', screen: '1292x1024' };
+
+/**
+ * 用户自定义窗口大小（2026-12-02 老板要求「窗口大小要能记住、自己定」）。
+ *
+ * 存在 `config/user.json` 的 `foxWindow` 字段，格式 `宽x高`，例如 `"1440x900"`。
+ * 不写、写错、文件读不到 —— 一律退回 `1292x994`（老口径），绝不因为配置坏了就打不开窗口。
+ *
+ * 一个值管两处，必须联动：
+ *   · `avail` = Camoufox 真正开窗的尺寸（它读 fingerprint.json 的 screen.avail*）
+ *   · `screen` 高 = avail 高 + 30（沿用老口径 994 → 1024 的差）
+ * 只改 avail 不改 screen，页面 JS 会读到「窗口比屏幕还高」这种自相矛盾的指纹 ——
+ * 那是反自动化检测最容易抓的点，所以两个一起写。
+ */
+export function userScreen() {
+  let w = 1292;
+  let h = 994;
+  try {
+    const f = path.join(resolveDataDir(), 'config', 'user.json');
+    if (fs.existsSync(f)) {
+      const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+      const m = String((raw && raw.foxWindow) || '')
+        .trim()
+        .toLowerCase()
+        .match(/^(\d{3,5})\s*[x*×]\s*(\d{3,5})$/);
+      if (m) {
+        w = Number(m[1]);
+        h = Number(m[2]);
+      }
+    }
+  } catch (_) { /* 配置读不到就用默认 — 绝不能因为这个让人开不了环境 */ }
+  return { avail: `${w}x${h}`, screen: `${w}x${h + 30}`, label: `${w}x${h}` };
+}
 
 export function resolveDataRoot() {
   return DATA_ROOTS.find((p) => p && fs.existsSync(p)) || '';
@@ -57,8 +91,10 @@ function blocks(aw, ah, sw, sh) {
  */
 export function applyUniformScreen(env, opts = {}) {
   const root = opts.root || resolveDataRoot();
-  const [aw, ah] = String(opts.avail || DEFAULT_SCREEN.avail).split('x').map(Number);
-  const [sw, sh] = String(opts.screen || DEFAULT_SCREEN.screen).split('x').map(Number);
+  // 默认取用户自定义值（config/user.json 的 foxWindow），没配就是老的 1292x994 / 1292x1024
+  const want = userScreen();
+  const [aw, ah] = String(opts.avail || want.avail || DEFAULT_SCREEN.avail).split('x').map(Number);
+  const [sw, sh] = String(opts.screen || want.screen || DEFAULT_SCREEN.screen).split('x').map(Number);
   const after = `avail ${aw}x${ah} / screen ${sw}x${sh}`;
   const out = { env, before: '无', after, ok: false };
   if (!root) return { ...out, note: '找不到 camoufox_data' };

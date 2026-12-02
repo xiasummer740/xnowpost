@@ -38,6 +38,10 @@ export function pickCatchUpJobs({ jobs = [], runsToday = [], nowMin = 0, minAgeM
   const list = Array.isArray(jobs) ? jobs : [];
   const ran = new Set(
     (Array.isArray(runsToday) ? runsToday : [])
+      // 2026-12-02 审查 P1-8：deferred:true = 「等锁超时被放弃」的那一轮，它**没跑**。
+      // 原来这里不分青红皂白只要有记录就算跑过，于是当天 cron 被去重拦住、补跑也跳过，
+      // 这条内容当天彻底没机会发。现在把它排除，让补跑真的补上。
+      .filter((r) => !(r && r.deferred === true))
       .map((r) => Number(r && r.jobId))
       .filter((n) => Number.isFinite(n) && n > 0),
   );

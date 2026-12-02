@@ -129,7 +129,7 @@ export function saveContent(content, strategy) {
  * 另外旧实现遇到第一个过阈值的就 return，日志打出来的是"第一个"而不是"最像的"：
  * 11-21 那条日志写 70%，真实最高是 100%，排查时被这份日志带偏了半小时。
  */
-export function findDuplicate(title, threshold = 0.45, window = 30) {
+export function findDuplicate(title, threshold = 0.65, window = 30) {
   const h = loadHistory();
   const recent = h.titles.slice(-window);
   let best = { dup: false, sim: 0, title: '' };
@@ -141,7 +141,7 @@ export function findDuplicate(title, threshold = 0.45, window = 30) {
   return best;
 }
 
-export function isDuplicate(title, threshold = 0.45) {
+export function isDuplicate(title, threshold = 0.65) {
   return findDuplicate(title, threshold).dup;
 }
 

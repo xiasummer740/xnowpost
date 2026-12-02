@@ -63,3 +63,13 @@ out/
 
 # 打包用的 Electron 运行时副本（build-manual.ps1 / electronDist 指向它），357 MB
 build/
+
+# === 运行时产物（2026-12-02 补：41 个新增里有 8.8 MB 这类数据，不该进仓库）===
+# .dev-profile / .electron-data 是 Electron 每次启动都会重写的浏览器数据（各 4.4 MB / 50 文件）
+.dev-profile/
+.electron-data/
+# e2e 截图输出（19 张 15 MB；*.png 已被上面规则忽略，这里连目录一起挡）
+e2e-shots/
+# 临时调试脚本
+_mon*.ps1
+scripts/_tmp_ocr_captcha.ps1

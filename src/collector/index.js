@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import fs from 'fs-extra';
-import { dataPath } from '../paths.js';
+import { dataPath, resolveDataDir } from '../paths.js';
+// 凭据加密（2026-12-01）：读取自动兼容明文/密文；本进程只读不写
+import { readSecureJson } from '../secure-store.js';
 import { writeJsonAtomicSync } from '../fs-atomic.js';
 import { todayStr } from '../organizer.js';
 import { openBitProfile, closeBitProfile, closeAllBitProfiles, connectBrowser, closeBrowser } from './browser.js';
@@ -185,7 +187,7 @@ export async function collectAll(filterAccounts = null, opts = {}) {
   let envAccounts = {};
   try {
     const p = dataPath('data', 'env-accounts.json');
-    if (fs.existsSync(p)) envAccounts = fs.readJsonSync(p);
+    envAccounts = readSecureJson(p, {}, { dataDir: resolveDataDir() }) || {};
   } catch (_) {}
   // 整个采集过程共用一个连接：每个账号采集完立刻原子落盘（db.persist）
   const db = await openDB(DB_PATH);
@@ -227,8 +229,9 @@ export async function collectAll(filterAccounts = null, opts = {}) {
         continue;
       }
 
+      let page = null;
       try {
-        const page = await context.newPage();
+        page = await context.newPage();
         console.log(`  📡 ${acc.platform}: 开始采集...`);
         // ⚠️ 进采集器**之前**就要把已知用户名带上（2026-11-07）。
         // TikTok 的 Studio 分析页不显示 @handle，`pickAtUsername` 常常抓空；
@@ -268,11 +271,14 @@ export async function collectAll(filterAccounts = null, opts = {}) {
           console.log(`  ⚠️ ${acc.name}: 无数据（未登录或页面结构变化，详见上方日志）`);
           failures.push({ account: acc.name, platform: acc.platform, reason: '未解析到指标' });
         }
-        await page.close();
       } catch (err) {
         console.error(`  ❌ ${acc.name}: ${err.message}`);
         failures.push({ account: acc.name, platform: acc.platform, reason: err.message });
       } finally {
+        // 2026-12-02 审查 P2-13：page.close() 原来写在 try 末尾，抓取函数一抛错就跳过，
+        // 这个号的标签页会一直留在 context 里（继续截图/写日志），11 个号连着跑越跑越卡。
+        // 现在统一在 finally 关，成功失败都关得掉；关不掉也不许盖住真正的错误。
+        if (page) await page.close().catch(() => {});
         // 无论成功失败都要关闭浏览器窗口，防止堆积
         if (useFox) await closeFoxProfile(envId, foxApi);
         else await closeBitProfile(envId, bitApiKey);
@@ -403,8 +409,9 @@ async function collectLegacy(date) {
 
   try {
     for (const [name, fn] of Object.entries(SCRAPERS)) {
+      let page = null;
       try {
-        const page = await context.newPage();
+        page = await context.newPage();
         console.log(`  📡 ${name}: 开始采集...`);
         const { stats } = normalizeResult(await fn(page, { account: 'default', username: '' }));
         if (stats) {
@@ -415,10 +422,12 @@ async function collectLegacy(date) {
           console.log(`  ⚠️ ${name}: 无数据`);
           failed.push(name);
         }
-        await page.close();
       } catch (err) {
         console.error(`  ❌ ${name}: ${err.message}`);
         failed.push(name);
+      } finally {
+        // 同 P2-13：失败也要关标签页
+        if (page) await page.close().catch(() => {});
       }
     }
 

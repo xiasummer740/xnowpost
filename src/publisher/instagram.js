@@ -50,6 +50,10 @@ function resolveUsernameForEnv(envId) {
 import {
   createDeadline, envBudgetMs, BudgetExceededError, MIN_RETRY_BUDGET_MS,
 } from './waits.js';
+// 拟人化：间隔带抖动、落点不踩正中、鼠标分段移动（固定节奏是行为指纹）
+import { humanPause, jitterPoint, mouseGlide } from './humanize.js';
+// 风控停手：命中即不可重试，交给调度器熔断 / 人工
+import { assertNoRisk, WindControlError } from './risk-guard.js';
 
 /**
  * 发布器打开 Ins 的入口 —— **必须带 `?hl=en`**（2026-11-14）。
@@ -143,6 +147,11 @@ const INS_AVOID = ['Discard', 'Delete', 'Cancel post', 'Remove', '丢弃', '删�
  * 判断错误能不能重试。铁律：已经点过 Share 的一律不重试。
  */
 export function isRetryableInsError(err) {
+  /**
+   * 平台风控（要验证 / 限流 / 停用）→ **一律不重试**。
+   * 现在是「要验证」，重试几次就变 rate-limit，再敲就是 suspended —— 那一步不可逆。
+   */
+  if (err instanceof WindControlError || err?.name === 'WindControlError') return false;
   if (err instanceof BudgetExceededError || err?.name === 'BudgetExceededError') return false;
   if (err?.posted === true) return false;          // 已点 Share：重试 = 重复发帖
   const msg = String(err?.message || '').toLowerCase();
@@ -292,7 +301,7 @@ async function dismissPopups(page, log, { rounds = 4, log_ = null } = {}) {
     //    用包含匹配会点到 "excelokafor" 这类用户名链接（2026-11-13 真机真的跳到了别人主页）
     const r = await clickLabel(page, INS_DISMISS, { log: say, avoid: INS_AVOID, timeoutMs: 900, exact: true });
     if (!r.clicked) return i;      // 没有弹窗了
-    await page.waitForTimeout(1200);
+    await humanPause(page, 1200);
   }
   return rounds;
 }
@@ -342,7 +351,10 @@ const HAS_TEXT = ({ texts }) => {
 async function clickBySelector(page, sels, { log = () => {}, what = '按钮' } = {}) {
   const target = await page.evaluate(FIND_BY_SELECTOR, { sels }).catch(() => null);
   if (!target) return { clicked: false, why: `找不到${what}` };
-  await page.mouse.click(target.cx, target.cy);
+  // 拟人化：落点抖 ±8px + 鼠标分段走过去（直跳正中是最容易抓的指纹）
+  const p = jitterPoint(target.cx, target.cy);
+  await mouseGlide(page, p.x, p.y);
+  await page.mouse.click(p.x, p.y);
   log(`  🖱️ 点了${what}（${target.sel} @${target.cx},${target.cy}）`);
   return { clicked: true, sel: target.sel };
 }
@@ -367,7 +379,7 @@ async function waitUntil(page, probe, { timeoutMs = 20000, intervalMs = 400, wha
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     if (await probe()) return true;
-    await page.waitForTimeout(intervalMs);
+    await humanPause(page, intervalMs);
   }
   return false;
 }
@@ -400,6 +412,10 @@ async function withInsRetry(options, attempt = 1, maxRetries = 2) {
   try {
     return await publishToInstagramCore(options);
   } catch (err) {
+    // 风控命中：只喊一声就走人（这行日志是给人工看的，说明为什么这轮不重试）
+    if (err instanceof WindControlError || err?.name === 'WindControlError') {
+      console.log(`  ⛔ 触发风控（${err.kind || 'unknown'}）：不重试，已交给人工/熔断`);
+    }
     if (attempt <= maxRetries && isRetryableInsError(err)) {
       const d = options.deadline;
       if (d && d.remaining() < MIN_RETRY_BUDGET_MS) {
@@ -505,7 +521,7 @@ async function publishToInstagramCore(options) {
     // ── 0. 打开 Ins 首页 ────────────────────────────────
     log('  🌐 打开 instagram.com...');
     await page.goto(INS_HOME, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(4000);
+    await humanPause(page, 4000);
 
     // 未登录：Ins 会把首页换成登录页（有 Log in / 用户名密码框）
     const loggedOut = await hasText(page, ['Log in', 'Log In', 'Sign up', '登录', '注册'])
@@ -520,7 +536,7 @@ async function publishToInstagramCore(options) {
     const dismissed = await dismissPopups(page, log, { log_: log });
     if (dismissed) {
       log(`  🧹 先清掉 ${dismissed} 个引导弹窗（通知/登录信息之类，只点"稍后"那一侧）`);
-      await page.waitForTimeout(800);
+      await humanPause(page, 800);
     }
 
     log('  ➕ 点左侧「新建」...');
@@ -531,7 +547,7 @@ async function publishToInstagramCore(options) {
         + `页面按钮: ${st.buttons.slice(0, 12).join(' / ') || '无'}。`
         + '如果 Ins 又改了入口结构，把这一行发我，我加一个选择器就行');
     }
-    await page.waitForTimeout(2500);
+    await humanPause(page, 2500);
 
     // 点完「新建」再清一次：有时点是点到了，但立刻又弹一个引导框盖在 Create 弹窗上
     await dismissPopups(page, log, { log_: log, rounds: 2 });
@@ -544,7 +560,7 @@ async function publishToInstagramCore(options) {
       const reel = await clickLabel(page, INS_SELECTORS.chooseReel, { log, avoid: INS_AVOID, exact: true });
       if (reel.clicked) {
         log('  🎬 选了 Reel（竖屏视频优先）');
-        await page.waitForTimeout(2000);
+        await humanPause(page, 2000);
       }
     }
 
@@ -588,7 +604,7 @@ async function publishToInstagramCore(options) {
       // 兜底：有些版本要先点「Select from computer」把 input 挂出来
       log('  ↻ 没找到可用的 file input，改点「Select from computer」再找一次...');
       await clickLabel(page, INS_SELECTORS.selectFromComputer, { log, avoid: INS_AVOID });
-      await page.waitForTimeout(2500);
+      await humanPause(page, 2500);
       for (const sel of INS_SELECTORS.fileInputs) {
         try {
           if (await doUpload(sel)) {
@@ -655,7 +671,7 @@ async function publishToInstagramCore(options) {
           break;
         }
       }
-      await page.waitForTimeout(2000);
+      await humanPause(page, 2000);
 
       // 进了文案页就有 caption 输入框了 → 这两页走完了
       if (await exists(page, INS_SELECTORS.caption)) {
@@ -684,7 +700,7 @@ async function publishToInstagramCore(options) {
         await page.keyboard.press('Control+a');
         await page.keyboard.press('Delete');
         await page.keyboard.insertText(finalCaption);
-        await page.waitForTimeout(800);
+        await humanPause(page, 800);
         // 读回校验：文案真的进去了才算
         const got = await page.evaluate(({ s }) => {
           const el = document.querySelector(s);
@@ -713,6 +729,11 @@ async function publishToInstagramCore(options) {
       writeMarker({ note: 'dry-run', confirmed: false });
       return '';
     }
+
+    // ── 6.5 🛑 上传完成、还没点 Share —— 唯一该看风控的时机 ──────
+    // 命中就抛 WindControlError（不 catch）：withInsRetry 判它不可重试，直接收尾交给人工。
+    // 继续重试只会把「要验证」推成「停用」，那一步不可逆。
+    await assertNoRisk(page);
 
     // ── 7. 点 Share ────────────────────────────────────
     log('  🚀 点 Share...');
@@ -753,7 +774,7 @@ async function publishToInstagramCore(options) {
         failText = `Ins 报错（页面按钮: ${btns.slice(0, 8).join(' / ')}）`;
         break;
       }
-      await page.waitForTimeout(1500);
+      await humanPause(page, 1500);
       // 每 20 秒留一张证据：出问题时能看清"点完 Share 之后页面到底变成了什么"
       if ((Date.now() - t0) / 1000 > shotRound * 20 + 20) {
         shotRound += 1;
@@ -788,7 +809,7 @@ async function publishToInstagramCore(options) {
       const me = resolveUsernameForEnv(envId);
       if (me) {
         await page.goto(`https://www.instagram.com/${encodeURIComponent(me)}/?hl=en`, { waitUntil: 'domcontentloaded' });
-        await page.waitForTimeout(3500);
+        await humanPause(page, 3500);
         const first = await page.evaluate(() => {
           for (const a of document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]')) {
             const r = a.getBoundingClientRect();

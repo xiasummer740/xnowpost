@@ -79,9 +79,9 @@
         <!-- 采集定时：和闹钟共用顶部「保存全部」（这里以前有个独立「保存」，会用磁盘旧数据盖掉未保存的闹钟改动） -->
         <div class="crow top-line">
           <span class="lbl">每日定时采集</span>
-          <TimePicker v-model="collectTime" />
+          <TimePicker v-model="collectTime" @update:model-value="collectManaged = true" />
           <label class="auto-toggle">
-            <input type="checkbox" v-model="collectAuto" />
+            <input type="checkbox" v-model="collectAuto" @change="collectManaged = true" />
             <span>启用</span>
           </label>
           <span v-if="collectSchedActive" class="x-tag brand">每天 {{ collectTime }} 执行</span>
@@ -353,6 +353,18 @@ const collectMsg = ref('')
 const collectMsgKind = ref('info') // info | ok | err
 const collectTime = ref('21:00')
 const collectAuto = ref(true)
+/**
+ * 采集面板是否**真的在管一条 collect 任务**（2026-12-02 审查 P0 修）。
+ *
+ * 事故：以前 `save()` 的判据是 `if (collectTime.value)`，而 `collectTime` 初值是
+ * `'21:00'`（TimePicker 的 modelValue 是 required，不能给空串，否则按钮显示空白）——
+ * 于是这个条件**恒真**。用户只是去改一条普通闹钟、点了「保存全部」，
+ * 就凭空多出一条「每天 21:00 自动采集全部账号」，白占带宽、白开 22 个浏览器。
+ *
+ * 现在的口径：磁盘上本来有 collect（加载时回填）→ 真；用户在面板上动了时间/开关 → 真。
+ * 两者都不是 → 保存时不生成 collect 任务。
+ */
+const collectManaged = ref(false)
 // 采集任务在 jobs 里是否存在，决定「每天自动采集」是否真的在跑
 const collectSchedActive = computed(() => {
   const j = jobs.value.find((x) => x.mode === 'collect')
@@ -458,11 +470,16 @@ onMounted(async () => {
   }
   // 检测现有 collect 定时任务（失败不影响闹钟卡片本身）
   try {
-    const sched = await window.xnowpost.getSchedules()
+    // 2026-12-01：预览模式（无 preload 桥）下按「没有定时任务」处理，别抛 undefined 报错
+    const sched = (!window.xnowpost || typeof window.xnowpost.getSchedules !== 'function')
+      ? []
+      : await window.xnowpost.getSchedules()
     const collectJob = (sched || []).find(j => j.mode === 'collect')
     if (collectJob) {
       collectTime.value = collectJob.time || '21:00'
       collectAuto.value = collectJob.enabled !== false
+      // 磁盘上已有 collect 任务 → 采集面板从这一刻起真的在管它，保存时要原样写回
+      collectManaged.value = true
       // 恢复上一次勾选的账号
       if (collectJob.collectAccounts) {
         collectSelection.value = collectJob.collectAccounts.split(',').filter(Boolean)
@@ -828,6 +845,12 @@ function onDocClick(e) {
 // ===== 闹钟管理 =====
 
 async function load() {
+  // 2026-12-01：浏览器里预览（没有 preload 桥）时别抛 undefined 报错，直接按「没有闹钟」处理
+  if (!window.xnowpost || typeof window.xnowpost.getSchedules !== 'function') {
+    jobs.value = []
+    resetDefaults()
+    return
+  }
   try {
     jobs.value = await window.xnowpost.getSchedules()
   } catch (e) {
@@ -870,6 +893,34 @@ function addJob() {
     account: '',
     platform: 'tiktok',   // 新闹钟默认 TikTok；卡片上点平台标签可切（2026-11-14）
   })
+}
+
+/**
+ * 同一分钟的两个闹钟会互相抢同一个指纹环境（P1-6，2026-12-01 审查）。
+ *
+ * 为什么不能只靠调度器的串行队列：串行只保证不"同时跑"，不保证不互相打断——
+ * 前一个跑到一半，后一个在同一分钟进队，前一个的浏览器环境会被 openFoxPage 关掉。
+ * 保存时把同一分钟的成对闹钟挑出来，让用户错开。
+ */
+function findTimeConflicts (list) {
+  const on = (list || []).filter((j) => j && j.enabled === true && j.time)
+  const bad = []
+  for (let i = 0; i < on.length; i += 1) {
+    for (let k = i + 1; k < on.length; k += 1) {
+      const a = on[i]
+      const b = on[k]
+      if (a.time !== b.time) continue
+      const namesOf = (j) => String(j.account || j.warmupAccounts || j.collectAccounts || '')
+        .split(',').map((s) => s.trim()).filter(Boolean)
+      const sa = new Set(namesOf(a))
+      const overlap = namesOf(b).filter((x) => sa.has(x))
+      const samePlat = a.platform && a.platform === b.platform
+      if (overlap.length || samePlat) {
+        bad.push({ time: a.time, accounts: overlap, labels: [a.label || a.mode, b.label || b.mode] })
+      }
+    }
+  }
+  return bad
 }
 
 // modeLabelMap imported from constants.js
@@ -1022,8 +1073,12 @@ async function save() {
      * 以前采集面板有独立的「保存」：它自己 getSchedules() 读**磁盘**再写回，
      * 用户在闹钟卡片上的改动还在内存里没保存 → 被磁盘旧数据整体盖掉，改动静默丢失。
      * 现在只有一个「保存全部」，两边一起写。
+     *
+     * ⚠️ 2026-12-02 审查 P0：判据以前是 `if (collectTime.value)`，而 collectTime 初值
+     * `'21:00'` 非空 → 恒真 → 改任何闹钟点保存都凭空建一条采集。改看 collectManaged
+     * （磁盘上已有 collect，或用户在采集面板上动过）。
      */
-    if (collectTime.value) {
+    if (collectManaged.value && collectTime.value) {
       const existing = jobs.value.find((j) => j.mode === 'collect')
       /**
        * 采集也要记平台（2026-11-13）：没勾具体账号时，调度器靠 `job.platform` 决定
@@ -1071,10 +1126,34 @@ async function save() {
       const mixed = raw.filter((j) => (j.mode === 'warmup' || j.mode === 'batch' || j.mode === 'collect')
         && !j.platform
         && (j.mode === 'collect' ? String(j.collectAccounts || '').split(',').filter(Boolean).length : warmList(j).length) > 1)
-      saveError.value = mixed.length
-        ? `已保存。但有 ${mixed.length} 个闹钟混了多个平台的账号（${mixed.map((j) => j.time).join('、')}）—— 到点会被跳过，请按平台分开建闹钟`
-        : ''
-      saved.value = mixed.length === 0
+      /**
+       * 2026-12-01 审查补的两道闸（P1-5 / P1-6）：
+       *   ① 全部关着 = 配了也永远不会跑。老实现只回一句「已保存」，用户第二天发现什么都没发生。
+       *   ② 两个闹钟卡在同一分钟会互相抢同一个指纹环境（openFoxPage 会关掉对方浏览器）。
+       */
+      const enabledCount = finalJobs.filter((j) => j.enabled === true).length
+      const nearDup = findTimeConflicts(finalJobs)
+      const warns = []
+      if (mixed.length) {
+        warns.push(`${mixed.length} 个闹钟混了多个平台的账号（${mixed.map((j) => j.time).join('、')}）—— 到点会被跳过，请按平台分开建闹钟`)
+      }
+      if (!enabledCount) {
+        warns.push('所有闹钟都是关闭状态 —— 到点不会跑。打开开关后再保存一次')
+      }
+      if (nearDup.length) {
+        warns.push(`${nearDup.length} 组闹钟卡在同一分钟（${nearDup.map((d) => d.time).join('、')}）—— 会互相抢同一个环境，请错开至少 30 分钟`)
+      }
+      /**
+       * P1-3（2026-12-01 审查）：图文 + 指定账号 = **整轮跳过**。
+       * scheduler.js:788 那里已经拦住了（TikTok 没有相册/图片自动发布通道），
+       * 但用户是"配完第二天发现什么都没发生"才知道。保存时就直说。
+       */
+      const postJobs = finalJobs.filter((j) => j.mode === 'post' && String(j.account || '').trim() && j.enabled === true)
+      if (postJobs.length) {
+        warns.push(`${postJobs.length} 个「仅图文 + 指定账号」的闹钟会整轮跳过 —— 图文没有自动发布通道，请把账号去掉（只生成）或删掉这个闹钟`)
+      }
+      saveError.value = warns.join('；')
+      saved.value = warns.length === 0
       // 保存成功后把内存里的 collect 条目对齐磁盘，避免下次保存重复发号
       const collectJob = raw.find((j) => j.mode === 'collect')
       const idx = jobs.value.findIndex((j) => j.mode === 'collect')

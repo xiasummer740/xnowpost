@@ -67,6 +67,8 @@ const val = (k, d = '') => {
 };
 const FILE = val('file', path.join(ROOT, 'ins.txt'));
 const PREFIX = val('env-prefix', 'INS').toUpperCase();
+/** --envs INS08,INS09,INS10：按顺序把账号分到指定环境（不传就沿用 INS01/INS02… 自动编号） */
+const ENVS = val('envs').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
 const DRY = has('dry-run');
 const NO_CREATE = has('no-create');
 const NO_CONFIG = has('no-config');
@@ -237,6 +239,73 @@ async function createProfile(name) {
 
 /* ───────────── 页面工具 ───────────── */
 
+/**
+ * 把 `page.mouse` / `page.keyboard` 换成 evaluate 实现。
+ *
+ * 2026-12-02 实测（INS04/INS05/INS06 三个新环境真登录时）：这台机上浏览器内核的
+ * pw 动作链（`locator(...).fill()`、`.click()`、`mouse.click()`、`keyboard.*`）
+ * 一律卡到 30 秒 TimeoutError；同一时刻 `/page/evaluate` 秒回、值也稳定。
+ * 探针脚本 `scripts/_tmp_probe_fill.mjs` 的实测输出就是证据：
+ *   注入前 email=空 → 注入后 email=lazyuaha5，1.5 秒、4 秒复查都不回弹。
+ * 所以这里只替换这两组动作，脚本里其余调用点（kit.click、2FA 逐字符输入、提交）无需改动。
+ */
+function installFastInput(pg) {
+  if (!pg || pg.__fastInput) return pg;
+  const prevMouse = pg.mouse || {};
+  const prevKb = pg.keyboard || {};
+
+  pg.mouse = {
+    ...prevMouse,
+    click: async (x, y) => pg.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y)?.closest('a,button,[role="button"],input,label,div,span') || document.elementFromPoint(x, y);
+      if (!el) return false;
+      const opt = { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window };
+      try { el.dispatchEvent(new PointerEvent('pointerdown', opt)); } catch (_) { /* ignore */ }
+      el.dispatchEvent(new MouseEvent('mousedown', opt));
+      el.dispatchEvent(new MouseEvent('mouseup', opt));
+      el.dispatchEvent(new MouseEvent('click', opt));
+      try { el.click(); } catch (_) { /* ignore */ }
+      // 点输入框要真的拿到焦点，后面的 keyboard.type 才能往里写
+      try { if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) el.focus(); } catch (_) { /* ignore */ }
+      return true;
+    }, { x, y }).catch(() => false),
+  };
+
+  pg.keyboard = {
+    ...prevKb,
+    type: async (text) => pg.evaluate((t) => {
+      const el = document.activeElement;
+      if (!el || el.tagName !== 'INPUT') return false;
+      const d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+      d.set.call(el, String(el.value || '') + String(t));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }, String(text)).catch(() => false),
+    press: async (key) => {
+      if (!/^(enter|return)$/i.test(String(key))) return null;
+      return pg.evaluate(() => {
+        const vis = (b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 4 && r.height > 4;
+        };
+        const btn = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
+          .filter(vis)
+          .find((b) => /log ?in|登录|next|下一步|submit|确认|继续/i.test(`${b.innerText || ''} ${b.value || ''}`));
+        if (btn) { btn.click(); return 'button'; }
+        const form = document.querySelector('form');
+        if (form) {
+          if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+          return 'form';
+        }
+        return 'none';
+      }).catch(() => 'error');
+    },
+  };
+
+  pg.__fastInput = true;
+  return pg;
+}
+
 function makeKit(page, env) {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   let seq = 0;
@@ -294,18 +363,50 @@ function makeKit(page, env) {
     return true;
   };
 
+  /**
+   * 填输入框 —— 全部走 `page.evaluate`（内核的 `/page/evaluate`），**不用 pw 链**。
+   *
+   * 2026-12-02 两次实测（INS06）：
+   *   ① 老写法（点一下 → Ctrl+A → Backspace → 逐字 type）留下 `lazyuaha5lazyuaha5`：
+   *      键盘只改了 DOM，React state 里还是旧值，提交时按 state 走 → 用户名错 → 登录必失败。
+   *   ② 改用 `locator(...).fill()` 也不行：这台机上 pw 链（locator/fill/click/mouse）
+   *      一律 30 秒 TimeoutError（浏览器内核的 pw 动作卡住），而 evaluate 通道是好的。
+   *   ③ evaluate + 原生 value setter + input/change/blur 事件 → 值稳定，
+   *      1.5 秒 / 4 秒后复查都不回弹（scripts/_tmp_probe_fill.mjs 的实测输出）。
+   */
   const fill = async (box, value) => {
-    await page.mouse.click(box.x, box.y);
-    await page.waitForTimeout(250);
-    await page.keyboard.press('Control+a');
-    await page.keyboard.press('Backspace');
-    // Ins 的 React 输入框对 type 敏感；逐字输入最稳
-    await page.keyboard.type(String(value), { delay: 40 });
+    const wanted = String(value);
+    const res = await page.evaluate(({ name, type, y, wanted }) => {
+      const all = Array.from(document.querySelectorAll('input')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 4 && r.height >= 4;
+      });
+      let el = name ? all.find((i) => i.name === name) : null;
+      if (!el) {
+        el = all.find((i) => {
+          const r = i.getBoundingClientRect();
+          return i.type === type && Math.abs(r.top + r.height / 2 - y) < 20;
+        });
+      }
+      if (!el) return { ok: false, why: 'no-input' };
+      const d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+      el.focus();
+      d.set.call(el, wanted);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+      try { el.blur(); } catch (_) { /* ignore */ }
+      return { ok: true, val: el.type === 'password' ? '***' : el.value, len: el.value.length };
+    }, { name: box.name || '', type: box.type, y: box.y, wanted }).catch(() => null);
+
+    if (!res?.ok) return false;
     await page.waitForTimeout(400);
     const st = await state();
-    const same = st.inputs.find((i) => i.type === box.type && Math.abs(i.y - box.y) < 16);
+    const same = (box.name && st.inputs.find((i) => i.name === box.name))
+      || st.inputs.find((i) => i.type === box.type && Math.abs(i.y - box.y) < 16);
     const got = same?.val ?? '';
-    return got === String(value) || (box.type === 'password' && got === '***');
+    if (box.type === 'password') return got === '***';
+    return got === wanted;
   };
 
   return { shot, state, click, fill };
@@ -380,6 +481,7 @@ async function loginEnv(env, acct) {
     return res;
   }
   const page = opened.page;
+  installFastInput(page);
   const kit = makeKit(page, env);
 
   try {
@@ -434,19 +536,25 @@ async function loginEnv(env, acct) {
           const t = norm(el.innerText);
           if (!t || t.length > 24) continue;
           if (bad.test(t)) continue;
-          if (!/^(log ?in|login|sign ?in|登录|登入)\b/.test(t)) continue;
+          // 中文「登录 或 注册」：JS 的 \b 在非 ASCII 字符后不成立，老正则 `^(...|登录)\b`
+          // 永远匹配不到它（INS05 落地页实测：按钮文字就是「登录 或 注册」）→ 这里不再用 \b 收尾
+          if (!/^(log ?in|login|sign ?in|log ?in or sign ?up|登录|登入)/.test(t)) continue;
           if (Array.from(el.children).some((c) => norm(c.innerText) === t)) continue;
           const r = el.getBoundingClientRect();
           const area = r.width * r.height;
           if (!best || area < best.area) {
-            best = { area, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), t };
+            best = { area, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), t, el };
           }
         }
-        return best;
+        // 直接在页面里点（pw 链的 mouse.click 走内核动作会卡 30s，evaluate 里 el.click() 是秒回）
+        if (best) {
+          best.el.click();
+          return { t: best.t, x: best.x, y: best.y };
+        }
+        return null;
       }).catch(() => null);
 
       if (clicked) {
-        await page.mouse.click(clicked.x, clicked.y);
         console.log(`  🖱️ 点了「${clicked.t}」(${clicked.x},${clicked.y})`);
         await page.waitForTimeout(3500);
         res.shots.push(await kit.shot('after-click-login'));
@@ -495,14 +603,53 @@ async function loginEnv(env, acct) {
 
     // ⑤ 逐轮处理：弹窗 / 2FA / 验证 / 错误
     let totpTried = 0;
-    for (let round = 1; round <= 8; round++) {
+    for (let round = 1; round <= 14; round++) {
       st = await kit.state();
       const body = st.text;
       const url = st.url;
       console.log(`  第 ${round} 轮 | ${url.slice(0, 56)} | 输入框: ${st.inputs.map((i) => i.name || i.type).join(',') || '无'}`);
 
       // 已登录
+      /**
+       * 「将登录信息保存到 Instagram？」——老板 2026-12-02 实拍：这个弹窗必须点「保存」。
+       * 以前脚本只认 Not now / 稍后（见下面那个 skip 分支），碰上这个弹窗要么一直挡着，
+       * 要么点了「以后再说」= 登录信息没存，下次还得重新登。
+       * 只在 onetap 页或文案明确是「保存登录信息」时才点，避免误点其它页面的「保存」。
+       */
+      const isOnetap = /onetap/i.test(url) || /保存.*登录信息|save your login|save login info/i.test(body);
+      if (isOnetap) {
+        const saveBtn = st.buttons.find((b) => /^(save|保存|保存登录信息|save info)$/i.test(String(b.t || '').trim()));
+        if (saveBtn) {
+          await page.mouse.click(saveBtn.x, saveBtn.y);
+          console.log('  🖱️ 点了「保存」—— 登录信息存进这个环境');
+          await page.waitForTimeout(2500);
+          res.shots.push(await kit.shot('saved-login'));
+          continue;
+        }
+      }
+
       if ((await loggedIn(page, env)).yes) break;
+
+      /**
+       * 2026-12-02 实测（INS06 真登录）：密码对了之后 Ins 会跳到
+       * `/accounts/login/two_step_verification?encrypted_context=...`，
+       * 但这个页面第一次打开经常是「出错了 出现问题，页面无法加载。 重新加载页面」——
+       * 点一下就恢复正常（验证码输入框 + 「信任这台设备」都出来了）。
+       * 不点它就一直卡在这一页，脚本会误判成"登录没完成"。
+       */
+      if (/页面无法加载|出现问题/.test(body)) {
+        console.log('  2FA/验证页显示「页面无法加载」→ 点「重新加载页面」');
+        const ok = await page.evaluate(() => {
+          const b = Array.from(document.querySelectorAll('button,a,[role="button"]'))
+            .find((x) => /重新加载|reload|再试|retry/i.test(x.innerText || ''));
+          if (!b) return false;
+          b.click();
+          return true;
+        }).catch(() => false);
+        if (!ok) await page.reload().catch(() => null);
+        await page.waitForTimeout(9000);
+        continue;
+      }
 
       // 密码错
       if (/password you entered is incorrect|incorrect password|sorry, your password was incorrect|密码错误/i.test(body)) {
@@ -536,9 +683,36 @@ async function loginEnv(env, acct) {
           console.log(`  ⚠️ ${res.note}`);
           return res;
         }
-        if (totpTried >= 3) throw new Error('2FA 验证码连续不对（密钥可能不匹配或时钟偏差太大）');
-        const code = totp(acct.totpSecret, totpTried);
+        if (totpTried >= 2) throw new Error('2FA 验证码连续不对（试满 2 次即停手，别再撞把号锁了）');
+        /**
+         * 2026-12-02 踩的坑：原来重试用 `totp(secret, totpTried)` —— offset+1 算的是
+         * **下一个 30 秒窗口**的码，而服务器只认当前窗口，所以第 2、3 次必然错，
+         * 白送失败次数、还让 Ins 以为有人在暴力猜码。正确做法：等当前窗口过去，仍用 offset 0。
+         */
+        if (totpTried > 0) {
+          const wait = totpLeft() + 1;
+          console.log(`  ⏳ 等 ${wait} 秒进入下一个验证码窗口再试（不跳窗口）`);
+          await page.waitForTimeout(wait * 1000);
+        }
+        // 余量不足 10 秒就先等新窗口：INS06 首次填码时只剩 4 秒，填完就过期，Ins 回「验证码无效」
+        if (totpLeft() < 10) {
+          const wait = totpLeft() + 1;
+          console.log(`  ⏳ 验证码只剩 ${totpLeft()} 秒 → 等 ${wait} 秒到新窗口再填`);
+          await page.waitForTimeout(wait * 1000);
+        }
+        const code = totp(acct.totpSecret, 0);
         console.log(`  2FA 验证码 ${code.slice(0, 2)}****（剩余 ${totpLeft()} 秒）`);
+        // 「信任这台设备，今后跳过此步」：勾上以后这个 profile 再登就不用 2FA（INS06 实测有效）
+        const trust = await page.evaluate(() => {
+          const cb = Array.from(document.querySelectorAll('input[type="checkbox"]')).find((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          });
+          if (!cb) return null;
+          if (!cb.checked) cb.click();
+          return cb.checked;
+        }).catch(() => null);
+        if (trust !== null) console.log(`  信任这台设备: ${trust ? '已勾选 ✓' : '勾选失败'}`);
         const boxes = await page.evaluate(() => document.querySelectorAll('input[maxlength="1"]').length).catch(() => 0);
         const codeBox = st.inputs.find((i) => /code|verif/i.test(`${i.name} ${i.ph} ${i.aria}`)) || st.inputs.find((i) => i.type !== 'password');
         if (boxes >= 6) {
@@ -555,7 +729,35 @@ async function loginEnv(env, acct) {
             await page.keyboard.type(code);
           }
         } else if (codeBox) {
-          await kit.fill(codeBox, code);
+          /**
+           * 2026-12-02 截图实证：键盘输入在这个框里会叠成 12 位（958619958619），
+           * Ins 直接回 "Please check the security code and try again" —— 跟码本身对不对无关。
+           * 根因是 camoufox 里 Control+a 不全选，Backspace 只删一位，再 type 就叠上去了。
+           * 改用原生 setter 直接写值（React 受控组件的标准注入法），并打印填完的真实值自证。
+           */
+          const setNative = async (v) => {
+            try {
+              return String(await page.evaluate(`(() => {
+                const el = document.elementFromPoint(${Math.round(codeBox.x)}, ${Math.round(codeBox.y)});
+                if (!el || !('value' in el)) return '';
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                setter.call(el, ${JSON.stringify(v)});
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return String(el.value);
+              })()`) || '');
+            } catch { return ''; }
+          };
+          let got = await setNative(code);
+          if (got !== code) {
+            // 兜底：原生注入没吃进去，再退回键盘输入
+            await kit.fill(codeBox, code);
+            got = await setNative(code);
+          }
+          console.log(`  填入 ${code} → 框里实际 "${got}"（${got.length} 位）${got === code ? ' ✓' : ' ✗ 长度不对'}`);
+          if (got !== code) {
+            throw new Error(`验证码没填进去（框里是 "${got}"，${got.length} 位）—— 停手等人工`);
+          }
         } else {
           await page.keyboard.type(code);
         }
@@ -569,8 +771,23 @@ async function loginEnv(env, acct) {
         res.shots.push(await kit.shot(`totp-${totpTried}`));
         continue;
       }
+      /**
+       * 「打开通知 / Turn on notifications」弹窗 → 必须点「打开」，不能点「以后再说」（老板 2026-12-02 要求）。
+       * 点「以后再说」等于把互动通知关掉，之后有人点赞评论都收不到。
+       * 放在下面那个「Not now」兜底之前，否则会被兜底先点掉。
+       */
+      if (/打开通知|turn on notifications?|开启通知|enable notifications?/i.test(body)) {
+        const onBtn = st.buttons.find((b) => /^(打开|打开通知|turn on|开启|allow|允许)$/i.test(String(b.t || '').trim()));
+        if (onBtn) {
+          await page.mouse.click(onBtn.x, onBtn.y);
+          console.log(`  🖱️ 点「${onBtn.t}」—— 开启通知`);
+          await page.waitForTimeout(2500);
+          res.shots.push(await kit.shot('notif-on'));
+          continue;
+        }
+      }
       // 「保存登录信息」「开启通知」这类弹窗：一律 Not now / 稍后
-      const skip = st.buttons.find((b) => /^(not now|not now\.|稍后|稍后再说|later|skip)$/i.test(b.t));
+      const skip = st.buttons.find((b) => /^(not now|not now\.|稍后|稍后再说|以后再说|later|skip|maybe later)$/i.test(String(b.t || '').trim()));
       if (skip) {
         await page.mouse.click(skip.x, skip.y);
         console.log(`  🖱️ 点掉了弹窗「${skip.t}」`);
@@ -592,6 +809,17 @@ async function loginEnv(env, acct) {
 
     const fin = await loggedIn(page, env);
     if (fin.yes) {
+      // 收尾：还停在「将登录信息保存到 Instagram？」就点「保存」，别让弹窗留着挡页面
+      const tail = await kit.state().catch(() => null);
+      if (tail && (/onetap/i.test(tail.url) || /保存.*登录信息|save your login/i.test(tail.text || ''))) {
+        const sb = tail.buttons.find((b) => /^(save|保存|保存登录信息|save info)$/i.test(String(b.t || '').trim()));
+        if (sb) {
+          await page.mouse.click(sb.x, sb.y).catch(() => null);
+          console.log('  🖱️ 收尾：点了「保存」');
+          res.shots.push(await kit.shot('saved-login-final'));
+          await page.waitForTimeout(2000);
+        }
+      }
       res.ok = true;
       res.step = 'done';
       res.note = fin.why;
@@ -721,11 +949,11 @@ async function main() {
   // 分配环境名 + 断档检查
   // ⚠️ 账号名直接用环境名（INS01…），不要用 01/02/03：
   // 配置里 TikTok 那批就叫 01–11，用序号会给数据安全埋雷（2026-11-12 真的踩了）。
-  const plan = rows.map((acct, idx) => ({
-    ...acct,
-    name: `${PREFIX}${String(idx + 1).padStart(2, '0')}`,
-    env: `${PREFIX}${String(idx + 1).padStart(2, '0')}`,
-  }));
+  const plan = rows.map((acct, idx) => {
+    const fallback = `${PREFIX}${String(idx + 1).padStart(2, '0')}`;
+    const env = ENVS[idx] || fallback;
+    return { ...acct, name: env, env };
+  });
   const todo = ONLY ? plan.filter((p) => p.env === ONLY) : plan;
   if (ONLY && !todo.length) {
     console.error(`❌ --only ${ONLY}：没有这个环境（这批是 ${plan.map((p) => p.env).join(', ')}）`);

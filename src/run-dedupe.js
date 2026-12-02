@@ -54,7 +54,9 @@ export function checkRun({ job, day, fired, allowRerun = false }) {
  * 例如 `2026-11-18-1737-27.json` → 27。解析不出来返回 null（老文件/手写文件不参与去重）。
  */
 export function jobIdFromRunFile(fileName) {
-  const m = /^\d{4}-\d{2}-\d{2}-\d{4}-(\d{1,3})\.json$/.exec(String(fileName || ''));
+  // 2026-12-02 审查 P2-18：原来是 `(\d{1,3})`，jobId 到 1000 以上（或者配置里拿时间戳当 id）
+  // 就解析失败 → seedFiredToday 还原不出来 → 重启后同一闹钟当天能再跑一轮，发布类 = 重复上传。
+  const m = /^\d{4}-\d{2}-\d{2}-\d{4}-(\d+)\.json$/.exec(String(fileName || ''));
   if (!m) return null;
   const id = Number(m[1]);
   return Number.isInteger(id) && id > 0 ? id : null;

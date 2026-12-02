@@ -1,0 +1,422 @@
+/**
+ * 浏览器内核（FoxProfile）的探测、定位、拉起 —— 纯逻辑，不碰 Electron。
+ *
+ * 抽成独立模块的原因：主进程、界面「体检」和单测要的是同一套判断。
+ * 以前散在 collector/foxprofile.js 与 electron/main.js 里的结果是
+ * 三处各写一遍「内核在哪 / 通不通」，客户机上端口改了或者装在别处，
+ * 界面说「正常」而采集说「连不上」。这里只保留一份口径。
+ *
+ * 本模块的硬约定：
+ *   - 任何函数都不抛异常（失败一律用返回值表达），调用方不用包 try；
+ *   - 不打日志（主进程有自己的日志通道，界面要的是能显示的字符串）。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn as nodeSpawn } from 'node:child_process';
+
+import { resolveFoxApiBase, resolveFoxDataDir, resolveFoxHome } from './paths.js';
+
+/** 内核健康接口的默认根地址；装了别处或改了端口由 FOXPROFILE_API 覆盖 */
+const DEFAULT_BASE = 'http://127.0.0.1:8000/api/v1';
+/** 探测单次 HTTP 超时。内核在启动时端口会 listen 但不回包，所以不能等太久 */
+const PROBE_TIMEOUT_MS = 3000;
+/** 拉起后的轮询间隔。内核冷启动实测 3~15 秒，1.5 秒一次既不迟滞也不打满 CPU */
+const POLL_MS = 1500;
+/** 默认最长等待。启动脚本里 playwright 的逻辑最多能磨到 90 秒 */
+const DEFAULT_BOOT_TIMEOUT_MS = 90000;
+/** 老开发机的内核安装位置；仅当目录真的存在才会被选中 */
+const LEGACY_HOME = 'E:/software/FoxProfile';
+
+/** 取一个安全的文本值：环境变量 / 入参可能是 null、对象、带空白的串 */
+function text(value) {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+/** 异常转一行中文可读文本（多行 stderr 只留第一行，界面放不下） */
+function errText(err) {
+  const raw = err && (err.message || err.code) ? (err.message || err.code) : String(err || '未知错误');
+  return String(raw).split('\n')[0].trim() || '未知错误';
+}
+
+/** 存在性判断，路径非法（null / 含非法字符）时当不存在，而不是抛 */
+function exists(target) {
+  const p = text(target);
+  if (!p) return false;
+  try {
+    return fs.existsSync(p);
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 存在且是目录 */
+function isDir(target) {
+  if (!exists(target)) return false;
+  try {
+    return fs.statSync(target).isDirectory();
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 请求超时信号；老 Node 没有 AbortSignal.timeout 时不带信号，功能不因此中断 */
+function timeoutSignal(ms) {
+  try {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return AbortSignal.timeout(ms);
+    }
+  } catch (_) { /* 落回无信号 */ }
+  return undefined;
+}
+
+/** base 归一化：空值走默认，去掉尾部斜杠（否则会拼出 //browser） */
+function normalizeBase(base) {
+  const raw = text(base) || DEFAULT_BASE;
+  return raw.replace(/\/+$/, '') || DEFAULT_BASE;
+}
+
+/** timeoutMs 归一化：非正数、NaN、字符串一律回到默认值 */
+function normalizeTimeout(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * 探测内核服务通不通。
+ *
+ * 只看 `/browser` 的 `running` 数组：这个接口的 200 也代表 FastAPI 活着，
+ * 而内核装上没起、端口被别的程序占着时，200 之外什么都不说明。
+ * 所以「HTTP 通了但返回体没有 running」也算不健康 —— 那种状态下的
+ * `/launch` 必然 404，界面报「内核正常」只会误导人。
+ */
+export async function probeKernel(options = {}) {
+  // 收成 options 再解构：IPC / 配置文件传过来的可能是 null，解构 null 会直接崩，
+  // 而探测函数恰恰是「拿不到参数也要能回答」的角色。
+  const opts = options && typeof options === 'object' ? options : {};
+  const target = normalizeBase(opts.base);
+  const ms = normalizeTimeout(opts.timeoutMs, PROBE_TIMEOUT_MS);
+  const failed = (error) => ({ ok: false, base: target, running: [], error });
+
+  try {
+    const res = await fetch(`${target}/browser`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: timeoutSignal(ms),
+    });
+    if (!res || !res.ok) return failed(`HTTP ${res && res.status ? res.status : '无响应'}`);
+
+    let body = null;
+    try {
+      body = await res.json();
+    } catch (_) {
+      return failed('内核返回的不是 JSON（端口可能被别的程序占了）');
+    }
+
+    const list = body && Array.isArray(body.running) ? body.running : null;
+    if (!list) return failed('内核返回体里没有 running 数组');
+    // 不同内核版本里 running 里放的是字符串或 { name }，两种都收下
+    const running = list
+      .map((item) => (typeof item === 'string' ? item.trim() : text(item && (item.name || item.id))))
+      .filter(Boolean);
+    return { ok: true, base: target, running, error: '' };
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      return failed(`探测超时（${ms}ms）`);
+    }
+    return failed(errText(e));
+  }
+}
+
+/** 内核入口是否就位。不同版本结构不同：src/main.py、src/main/__init__.py、src/main.js */
+function hasKernelSrc(home) {
+  const dir = text(home);
+  if (!dir) return false;
+  const entries = [
+    path.join(dir, 'src', 'main.py'),
+    path.join(dir, 'src', 'main', '__init__.py'),
+    path.join(dir, 'src', 'main.js'),
+  ];
+  return entries.some((p) => exists(p));
+}
+
+/** 内核自带 venv 的解释器。优先 pythonw：它不弹控制台窗口，也不持有父进程的 stdout */
+function findVenvPython(home) {
+  const dir = text(home);
+  if (!dir) return null;
+  const candidates = [
+    path.join(dir, '.venv', 'Scripts', 'pythonw.exe'),
+    path.join(dir, '.venv', 'Scripts', 'python.exe'),
+    path.join(dir, '.venv', 'bin', 'python3'),
+    path.join(dir, '.venv', 'bin', 'python'),
+  ];
+  return candidates.find((p) => exists(p)) || null;
+}
+
+/**
+ * 按优先级列出候选家目录。
+ *
+ * 顺序：① FOXPROFILE_HOME（FOXPROFILE_DATA 的上一级也算）② 调用方显式传入
+ * ③ %LOCALAPPDATA%\FoxProfile ④ 老开发机路径。
+ * 只有目录真的存在才会被选中 —— 环境变量指向一个已卸载的旧位置时，
+ * 继续往下找比直接报错更有用（客户机常见）。
+ */
+function candidateHomes(explicitHome) {
+  const list = [];
+  const seen = new Set();
+
+  const push = (home, source) => {
+    const raw = text(home);
+    if (!raw) return;
+    let abs = raw;
+    try {
+      abs = path.resolve(raw);
+    } catch (_) {
+      return;
+    }
+    // Windows 路径大小写不敏感，去重必须按小写比较，否则同一个目录会出现两次
+    const key = abs.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({ home: abs, source });
+  };
+
+  // resolveFoxHome() 在环境变量没设时会自己回落到 LOCALAPPDATA，那样就分不清
+  // 「用户指定」和「猜的路径」，所以先确认环境变量真的设了才用它。
+  const envGiven = text(process.env.FOXPROFILE_HOME) || text(process.env.FOXPROFILE_DATA);
+  if (envGiven) push(resolveFoxHome(), 'env');
+
+  push(explicitHome, 'explicit');
+
+  const localApp = text(process.env.LOCALAPPDATA);
+  if (localApp) push(path.join(localApp, 'FoxProfile'), 'localappdata');
+
+  push(LEGACY_HOME, 'legacy');
+
+  // 非 Windows / 没有 LOCALAPPDATA 的机器上，用内核数据目录的上一级兜底；
+  // 有 LOCALAPPDATA 时上面那条已经覆盖，不再重复。
+  if (!localApp) {
+    let dataDir = '';
+    try {
+      dataDir = path.dirname(resolveFoxDataDir());
+    } catch (_) { /* 兜底也失败就走 missing */ }
+    push(dataDir, 'localappdata');
+  }
+
+  return list;
+}
+
+/**
+ * 定位内核家目录与可执行文件。不抛异常。
+ *
+ * hasSrc 单独返回而不是并进 home：目录在、但版本结构不认识时，
+ * 界面要能说「找到目录却没有启动入口」，而不是笼统的「没装」。
+ */
+export function resolveKernel(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  try {
+    const found = candidateHomes(opts.explicitHome).find((c) => isDir(c.home));
+    if (!found) return { home: null, pythonExe: null, source: 'missing', hasSrc: false };
+    return {
+      home: found.home,
+      pythonExe: findVenvPython(found.home),
+      source: found.source,
+      hasSrc: hasKernelSrc(found.home),
+    };
+  } catch (_) {
+    // 任何意外（权限、坏盘符、非法字符）都收敛成「没找到」，由界面给提示
+    return { home: null, pythonExe: null, source: 'missing', hasSrc: false };
+  }
+}
+
+/** 真 sleep（单测通过 opts.sleep 注入假的，才能不花 90 秒跑超时分支） */
+function realSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 拉起内核并等它开始响应。
+ *
+ * detached + unref：内核是长驻服务，Electron 主进程退出后它还要继续活着，
+ * 否则用户关掉窗口再打开，正在跑的浏览器环境会全部断掉。
+ * stdio 全忽略：pythonw 的管道没人消费时写日志会阻塞，Windows 上表现为「起不来」。
+ * 失败时不杀子进程：内核只是慢（首次解压 camoufox 能到 40 秒），
+ * 杀了它反而让下一次启动更慢，交由调用方决定。
+ */
+export async function startKernel(options = {}, injected = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const deps = injected && typeof injected === 'object' ? injected : {};
+  const now = typeof deps.now === 'function' ? deps.now : Date.now;
+  const sleep = typeof deps.sleep === 'function' ? deps.sleep : realSleep;
+  const probe = typeof deps.probe === 'function' ? deps.probe : probeKernel;
+  const spawn = typeof deps.spawn === 'function' ? deps.spawn : nodeSpawn;
+
+  const homeText = text(opts.home);
+  const exeText = text(opts.pythonExe);
+  const budget = normalizeTimeout(opts.timeoutMs, DEFAULT_BOOT_TIMEOUT_MS);
+
+  if (!homeText || !exeText) {
+    return { ok: false, pid: null, waitedMs: 0, error: '不知道内核装在哪（家目录或 python 路径为空），没法拉起' };
+  }
+
+  let absHome = homeText;
+  try {
+    absHome = path.resolve(homeText);
+  } catch (_) { /* 用原值，spawn 报错会带出来 */ }
+
+  let child = null;
+  let spawnError = '';
+  try {
+    child = spawn(exeText, ['-m', 'src.main'], {
+      cwd: absHome,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } catch (e) {
+    return { ok: false, pid: null, waitedMs: 0, error: `拉起内核失败：${errText(e)}` };
+  }
+
+  // ENOENT（venv 被删了、python.exe 不存在）是异步事件，不同步抛，必须监听
+  if (child && typeof child.on === 'function') {
+    child.on('error', (e) => { spawnError = `拉起内核失败：${errText(e)}`; });
+  }
+  if (child && typeof child.unref === 'function') {
+    try {
+      child.unref();
+    } catch (_) { /* unref 失败不影响服务本身 */ }
+  }
+
+  const rawPid = child ? Number(child.pid) : NaN;
+  const pid = Number.isFinite(rawPid) && rawPid > 0 ? rawPid : null;
+
+  const startedAt = now();
+  const elapsed = () => {
+    const diff = Number(now()) - Number(startedAt);
+    return Number.isFinite(diff) && diff > 0 ? Math.round(diff) : 0;
+  };
+  // 用重试次数兜底：注入的 now 不走动时，光靠 elapsed 判断会死循环
+  const maxAttempts = Math.max(1, Math.ceil(budget / POLL_MS) + 1);
+  let lastError = '';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    await sleep(POLL_MS);
+    if (spawnError) return { ok: false, pid, waitedMs: elapsed(), error: spawnError };
+
+    let result = null;
+    try {
+      result = await probe({ base: resolveFoxApiBase(), timeoutMs: PROBE_TIMEOUT_MS });
+    } catch (e) {
+      lastError = errText(e);
+    }
+    if (result && result.ok) return { ok: true, pid, waitedMs: elapsed(), error: '' };
+    if (result && text(result.error)) lastError = text(result.error);
+    if (elapsed() >= budget) break;
+  }
+
+  return {
+    ok: false,
+    pid,
+    waitedMs: elapsed(),
+    error: lastError || `等了 ${Math.round(budget / 1000)} 秒内核还没响应（${resolveFoxApiBase()}）`,
+  };
+}
+
+/** 计数归一化：界面上不可能显示「-3 个」或「NaN 个」 */
+function count(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** 单个工具条目：ok 时 detail 给路径+版本，失败时给错误原文 */
+function toolItem(id, label, info, hint) {
+  const data = info && typeof info === 'object' ? info : {};
+  const exePath0 = text(data.path);
+  // 两个调用方形状不同：kernel-bootstrap 自己的 {ok, path, version}，
+  // 和 media-tools 的 {path, source}（没有 ok 字段）。
+  // 早先只认 data.ok，导致「media-tools 明明找到了 ffmpeg 却被首页判成没装」——
+  // 2026-12-01 真机截图抓到的（界面红条 + 路径却写着 winget 装的 ffmpeg.exe）。
+  // 口径：显式 ok:false 才算失败；否则有 path 就是装好了。
+  const ok = data.ok === false ? false : (data.ok === true || Boolean(exePath0));
+  const exePath = text(data.path);
+  const version = text(data.version);
+  const error = text(data.error);
+  const detail = ok
+    ? [exePath, version].filter(Boolean).join(' · ') || '已就绪'
+    : error || exePath || '没有找到';
+  return { id, label, ok, detail, hint: ok ? '' : hint };
+}
+
+/**
+ * 体检清单：给界面看的人话条目。
+ *
+ * 条目 id 固定七个、顺序固定，界面可以按 id 定位（比如脚本里点「修复」按钮）；
+ * 不用数组下标是因为以后加条目时下标会全错位。
+ * ok 时 hint 是空串：界面不用判断「这句话现在该不该显示」。
+ */
+export function buildHealthItems(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const k = opts.kernel && typeof opts.kernel === 'object' ? opts.kernel : {};
+  const m = opts.media && typeof opts.media === 'object' ? opts.media : {};
+
+  const running = Array.isArray(k.running) ? k.running.filter(Boolean) : [];
+  const kernelOk = Boolean(k.ok);
+  const base = text(k.base) || resolveFoxApiBase();
+  const home = text(k.home);
+  const pythonExe = text(k.pythonExe);
+  const hasSrc = Boolean(k.hasSrc);
+
+  const pythonOk = Boolean(pythonExe) && hasSrc;
+  const pythonDetail = pythonOk
+    ? pythonExe
+    : [
+      home ? `内核目录 ${home}` : '没找到内核目录',
+      hasSrc ? '' : '缺少 src/main 启动入口',
+      pythonExe ? '' : '缺少 .venv\\Scripts\\pythonw.exe',
+    ].filter(Boolean).join('；');
+
+  const sk5 = count(opts.sk5Count);
+  const accounts = count(opts.accountCount);
+  // 合成探测（edgeTtsSpeech）比 --version 更接近真相：版本对但令牌过期时
+  // --version 照常打印，真去合成才 403。有合成结果就以它为准，只补 path。
+  const tts = m.edgeTtsSpeech && typeof m.edgeTtsSpeech === 'object'
+    ? { ...(m.edgeTts && typeof m.edgeTts === 'object' ? m.edgeTts : {}), ...m.edgeTtsSpeech }
+    : m.edgeTts;
+
+  return [
+    {
+      id: 'kernel',
+      label: '浏览器内核',
+      ok: kernelOk,
+      detail: kernelOk
+        ? `${base} 正常，${running.length} 个环境在跑`
+        : text(k.error) || `${base} 没有响应`,
+      hint: kernelOk ? '' : '打开 FoxProfile 目录双击「启动 FoxProfile.bat」，或点本页的「启动内核」',
+    },
+    {
+      id: 'python',
+      label: '内核的 Python 环境',
+      ok: pythonOk,
+      detail: pythonDetail,
+      hint: pythonOk ? '' : '重装一遍 FoxProfile（默认装在 %LOCALAPPDATA%\\FoxProfile），装好后重开本软件',
+    },
+    toolItem('ffmpeg', '视频转码 ffmpeg', m.ffmpeg, '在命令行执行 winget install Gyan.FFmpeg，装完重开本软件'),
+    toolItem('ffprobe', '视频信息 ffprobe', m.ffprobe, 'ffprobe 跟 ffmpeg 一起装：winget install Gyan.FFmpeg'),
+    toolItem('edgeTts', '配音 edge-tts', tts, '在命令行执行 pip install -U edge-tts，装完重开本软件'),
+    {
+      id: 'sk5',
+      label: 'SK5 代理',
+      ok: sk5 > 0,
+      detail: sk5 > 0 ? `${sk5} 个可用` : '一条都还没加',
+      hint: sk5 > 0 ? '' : '到「SK5」页贴一条 socks5://用户:密码@主机:端口，加完回来重新体检',
+    },
+    {
+      id: 'accounts',
+      label: '账号',
+      ok: accounts > 0,
+      detail: accounts > 0 ? `${accounts} 个账号` : '还没有账号',
+      hint: accounts > 0 ? '' : '到「账号」页点「导入账号」把要发内容的账号加进来',
+    },
+  ];
+}

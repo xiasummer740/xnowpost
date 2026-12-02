@@ -160,6 +160,8 @@ contextBridge.exposeInMainWorld('xnowpost', {
 
   // 账号（批量登录可视化）
   listAccounts: () => ipcRenderer.invoke('accounts:list'),  pickAccountFile: () => ipcRenderer.invoke('accounts:pickFile'),
+  /** 账号库：需手机验证的号（读 data/need-phone-verify.txt） */
+  readAccountLibrary: () => ipcRenderer.invoke('accounts:library'),
   openAccountInbox: () => ipcRenderer.invoke('accounts:openInbox'),
   backupAccountFiles: () => ipcRenderer.invoke('accounts:backupFiles'),
   saveAccountCredentials: (payload) => ipcRenderer.invoke('accounts:saveCredentials', payload),
@@ -176,6 +178,14 @@ contextBridge.exposeInMainWorld('xnowpost', {
   parkAllEnvs: (payload) => ipcRenderer.invoke('envs:parkAll', payload),
   // 平台页一键添加账号：算下一个环境名 + 新建浏览器内核环境 + 绑定平台（2026-11-15）
   addPlatformAccount: (payload) => ipcRenderer.invoke('platforms:addAccount', payload),
+  // 首启体检（2026-12-01）：首页卡片用，只读不启动
+  healthCheck: () => ipcRenderer.invoke('health:check'),
+  startKernel: () => ipcRenderer.invoke('health:startKernel'),
+  // 凭据加密（2026-12-01）：状态 / 开关 / 口令包导出导入
+  secretsStatus: () => ipcRenderer.invoke('secrets:status'),
+  secretsSetEncryption: (on) => ipcRenderer.invoke('secrets:setEncryption', on),
+  secretsExport: (password) => ipcRenderer.invoke('secrets:export', password),
+  secretsImport: (password) => ipcRenderer.invoke('secrets:import', password),
   // 登录并在同一浏览器里抓资料，窗口保持开启（2026-11-15）
   loginAndSync: (payload) => ipcRenderer.invoke('accounts:loginAndSync', payload),
   importAccountFile: (file) => ipcRenderer.invoke('accounts:import', file),
@@ -204,4 +214,11 @@ contextBridge.exposeInMainWorld('xnowpost', {
 
   // 应用
   restartApp: () => ipcRenderer.invoke('app:restart'),
+
+  // 「我的要求」—— 界面上那段人话（2026-12-01）
+  // get 回来 { text, defaultText, isDefault }；save 空内容会返回 { ok:false, error }
+  requirementsGet: () => ipcRenderer.invoke('requirements:get'),
+  requirementsSave: (text) => ipcRenderer.invoke('requirements:save', text),
+  requirementsReset: () => ipcRenderer.invoke('requirements:reset'),
+  requirementsTranslate: (brief) => ipcRenderer.invoke('requirements:translate', brief),
 });

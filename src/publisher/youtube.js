@@ -49,6 +49,10 @@ import { defineAdapter, writePublishMarker } from './base.js';
 import { openFoxPage, closeFoxPage } from '../collector/foxpw.js';
 import { probeVideo } from '../quality.js';
 import { resolveVideoSpec, classifyVideo, describeSpec } from '../platform-spec.js';
+// 拟人化：间隔带抖动、落点不踩正中、鼠标分段移动（固定节奏是行为指纹）
+import { humanPause, jitterPoint, mouseGlide } from './humanize.js';
+// 风控停手：命中即不可重试，交给调度器熔断 / 人工
+import { assertNoRisk } from './risk-guard.js';
 
 const STUDIO_URL = 'https://studio.youtube.com/?hl=zh-CN';
 
@@ -117,7 +121,10 @@ async function clickSafe(page, el, sel, log) {
       return { x: r.x, y: r.y, width: r.width, height: r.height };
     }, sel).catch(() => null);
     if (box && Number.isFinite(box.x)) {
-      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2).catch(() => {});
+      // 拟人化：落点抖 ±8px + 鼠标分段走过去（直跳正中是最容易抓的指纹）
+      const p = jitterPoint(box.x + box.width / 2, box.y + box.height / 2);
+      await mouseGlide(page, p.x, p.y);
+      await page.mouse.click(p.x, p.y).catch(() => {});
       return true;
     }
     return false;
@@ -137,7 +144,7 @@ export async function typeIntoBox(page, index, text, log) {
   await page.keyboard.type(text, { delay: 8 }).catch(async () => {
     await page.keyboard.insertText(text).catch(() => {});
   });
-  await page.waitForTimeout(300);
+  await humanPause(page, 300);
   const got = await box.textContent().catch(() => '');
   const normalized = String(got || '').replace(/\s+/g, ' ').trim();
   if (normalized !== String(text).replace(/\s+/g, ' ').trim()) {
@@ -146,7 +153,7 @@ export async function typeIntoBox(page, index, text, log) {
     await box.click({ timeout: 5000 }).catch(() => {});
     await page.keyboard.press('Control+A').catch(() => {});
     await page.keyboard.insertText(text).catch(() => {});
-    await page.waitForTimeout(200);
+    await humanPause(page, 200);
   }
   return String(await box.textContent().catch(() => '')).replace(/\s+/g, ' ').trim();
 }
@@ -211,7 +218,7 @@ async function closeProcessingDialog(page, log = () => {}) {
   }).catch(() => '');
   if (clicked) {
     log(`    🧹 [youtube] 关掉发布弹窗（${clicked}）`);
-    await page.waitForTimeout(1200);
+    await humanPause(page, 1200);
   }
   return clicked;
 }
@@ -231,7 +238,7 @@ export async function findPublicVideoUrl(page, title, log = () => {}) {
     await page.goto(`https://www.youtube.com/channel/${cid}/${tab}?hl=zh-CN`, {
       waitUntil: 'domcontentloaded', timeout: 45_000,
     }).catch(() => {});
-    await page.waitForTimeout(6000);
+    await humanPause(page, 6000);
     const href = await page.evaluate((n) => {
       const a = Array.from(document.querySelectorAll('a'))
         .find((x) => String(x.innerText || '').replace(/\s+/g, ' ').includes(n) && /\/shorts\/|\/watch\?v=/.test(x.href || ''));
@@ -263,7 +270,7 @@ export const youtubeAdapter = defineAdapter({
     await page.goto(STUDIO_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch((e) => {
       log(`    ⚠️ [youtube] Studio 加载超时（继续尝试）: ${String(e.message || e).split('\n')[0]}`);
     });
-    await page.waitForTimeout(8000);
+    await humanPause(page, 8000);
 
     // 未登录会跳到 accounts.google.com
     const url = page.url();
@@ -321,14 +328,14 @@ export const youtubeAdapter = defineAdapter({
       const entry = await pickSelector(page, [...SEL.uploadBtn, ...SEL.createBtn]);
       if (!entry) throw new Error('[youtube] 找不到「上传视频」入口');
       await clickSafe(page, entry.el, entry.sel, log);
-      await page.waitForTimeout(1500);
+      await humanPause(page, 1500);
 
       // 走「创建」下拉时，还要点下拉里的「上传视频」
       if (SEL.createBtn.includes(entry.sel)) {
         const item = await pickSelector(page, SEL.uploadItem, { timeoutMs: 2500 });
         if (item) {
           await clickSafe(page, item.el, item.sel, log);
-          await page.waitForTimeout(1500);
+          await humanPause(page, 1500);
         }
       }
 
@@ -343,7 +350,7 @@ export const youtubeAdapter = defineAdapter({
     // 等上传开始（详情页出现标题框 = 进入编辑阶段）
     log('    ⏳ [youtube] 等上传进入编辑页...');
     for (let i = 0; i < 40; i++) {
-      await page.waitForTimeout(3000);
+      await humanPause(page, 3000);
       const t = await pickSelector(page, SEL.titleBox, { timeoutMs: 800 });
       if (t) {
         log(`    ✅ [youtube] 已进入编辑页（约 ${(i + 1) * 3} 秒）`);
@@ -388,7 +395,7 @@ export const youtubeAdapter = defineAdapter({
       const checked = await notForKids.el.getAttribute('aria-checked').catch(() => '');
       if (checked !== 'true') {
         await clickSafe(page, notForKids.el, notForKids.sel, log);
-        await page.waitForTimeout(600);
+        await humanPause(page, 600);
       }
       const nowChecked = await notForKids.el.getAttribute('aria-checked').catch(() => '');
       log(`    ✅ [youtube] 受众：不是面向儿童${nowChecked === 'true' ? '（已选中）' : '（点击后仍未选中，请人工确认）'}`);
@@ -419,7 +426,7 @@ export const youtubeAdapter = defineAdapter({
       const disabled = await nx.el.getAttribute('aria-disabled').catch(() => '');
       if (disabled === 'true') { log(`    ⚠️ [youtube] NEXT 是禁用的（当前步骤 ${stepIdx}）—— 停在这里`); break; }
       await clickSafe(page, nx.el, nx.sel, log);
-      await page.waitForTimeout(2200);
+      await humanPause(page, 2200);
       log(`    ⏭️ [youtube] 第 ${i + 1} 次 NEXT（步骤 ${stepIdx} → …）`);
     }
 
@@ -429,7 +436,7 @@ export const youtubeAdapter = defineAdapter({
       log('    ⚠️ [youtube] 没找到「公开」单选 —— 没走到公开范围那步，发布后可能仍是私享，请人工核对');
     } else {
       await clickSafe(page, pub.el, pub.sel, log);
-      await page.waitForTimeout(600);
+      await humanPause(page, 600);
       const checked = await pub.el.getAttribute('aria-checked').catch(() => '');
       log(`    ✅ [youtube] 可见性：公开${checked === 'true' ? '（已选中）' : `（读回 aria-checked=${checked || '空'}）`}`);
     }
@@ -451,6 +458,9 @@ export const youtubeAdapter = defineAdapter({
    * @returns 点击时的时间戳（`runPublishPipeline` 用它写"未确认"标记）
    */
   async post({ page, log }) {
+    // 🛑 上传完成、还没点「发布」—— 唯一该看风控的时机。
+    // 命中就抛 WindControlError（不 catch）：runPublishPipeline 记失败、不重试，交给人工。
+    await assertNoRisk(page);
     const btn = await pickSelector(page, SEL.publishBtn, { timeoutMs: 8000 });
     if (!btn) throw new Error('[youtube] 找不到发布按钮 #done-button');
     /**
@@ -468,7 +478,7 @@ export const youtubeAdapter = defineAdapter({
 
     // 点完 20 秒内应该出现发布弹窗（正在处理视频 / 分享链接），没有就先喊一声（verify 还会继续等）
     for (let i = 0; i < 10; i++) {
-      await page.waitForTimeout(2000);
+      await humanPause(page, 2000);
       const appeared = await page.evaluate(() => {
         const t = (document.body.innerText || '').replace(/\s+/g, ' ');
         return /正在处理视频|视频已发布|Video published|上传完毕/.test(t)
@@ -505,7 +515,7 @@ export const youtubeAdapter = defineAdapter({
     let waited = 0;
 
     while (Date.now() < deadline) {
-      await page.waitForTimeout(3000);
+      await humanPause(page, 3000);
       waited += 3;
       const snap = await page.evaluate(() => {
         const text = (document.body.innerText || '').replace(/\s+/g, ' ');

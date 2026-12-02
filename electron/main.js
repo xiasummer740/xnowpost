@@ -25,7 +25,7 @@ import {
 // 逐号结论流式收集（和调度器同一份实现，改之前先看 tests/unit/run-accounts.test.js）
 import { createAccountCollector } from '../src/run-accounts.js';
 // 启动时判断"上一轮是不是被应用关掉/重启打断的"（纯函数 + 单测 catch-up.test.js）
-import { detectInterruptedRun } from './lib/interrupted-run.js';
+import { detectInterruptedRun, buildInterruptLine } from './lib/interrupted-run.js';
 // 同一任务「连续失败几轮」（纯函数 + 单测 run-streak.test.js）：首页任务表打标 + 页首降级
 import { computeRunStreaks, buildStreakView } from './lib/run-streak.js';
 // 待发队列按"真有账号的平台"过滤（纯函数 + 单测 publish-queue.test.js）
@@ -47,6 +47,8 @@ import {
 // 日志行解析/分类/合并（app 日志 + 调度器日志），纯函数，单测在 tests/unit/log-lines.test.js
 import { parseLogText, mergeLogLines, dropEchoedSchedulerLines } from './lib/log-lines.js';
 import { pickLogsToPrune } from './lib/log-prune.js';
+// 配置写坏时抢救账号（2026-12-02 审查 P0-A3），单测在 tests/unit/config-recover.test.js
+import { extractAccountsFromBrokenText, reconcileAccountsOnSave } from './lib/config-recover.js';
 // AI 服务错误的人话翻译（401=Key 无效 / 402=余额 / 429=限流 / 断连 ≠ Key 坏）
 import { describeAiError } from './lib/ai-error.js';
 import { pickOldDateDirs, isCleanable, pickByPublishState } from '../src/output-retention.js';
@@ -104,12 +106,16 @@ import { nextJobId } from '../src/job-ids.js';
 // 浏览器环境（浏览器内核）托管：端口分配 / 统一窗口尺寸 / 删除等
 // —— 「浏览器环境」页就是靠这几个模块，别再写第二份端口分配逻辑。
 // ⚠️ 2026-10-28 起代理不再走 proxy_relay + SSH + 软路由：
-//    端口由内置内核 xray 一次开满 1080–1109（见 src/proxy/engine.js），
-//    这里只用 nextRelayPort 算"新环境该拿哪一条"，以及 proxyUrl 拼代理串。
-import { nextRelayPort, proxyUrl, localRelayPort, addRelayPort, ensureRelayPort } from '../src/collector/proxy-ports.js';
-import { foxCreateProfile, listFoxProfiles, ensureFoxProfile } from '../src/collector/foxprofile.js';
-import { applyUniformScreen } from '../src/collector/uniform-screen.js';
-import { applyEnvDefaults, DEFAULT_UI_LOCALE, DEFAULT_TIMEZONE } from '../src/collector/env-defaults.js';
+//    端口由内置内核 xray 一次开满 1080–1207（见 src/proxy/engine.js）。
+// ⚠️ 2026-12-01 起**不再有「自己算端口」的入口**：建环境统一走 createEnvCore，
+//    从 SK5 台账挑空闲节点 + 空闲端口。nextRelayPort/addRelayPort/ensureRelayPort
+//    已全部退役（留着只会让人再写出"绕过台账"的第三份实现）。
+import { proxyUrl, localRelayPort } from '../src/collector/proxy-ports.js';
+import { listFoxProfiles, ensureFoxProfile } from '../src/collector/foxprofile.js';
+import { applyUniformScreen, userScreen } from '../src/collector/uniform-screen.js';
+import { applyEnvDefaults } from '../src/collector/env-defaults.js';
+// 出口地区 → 时区/语言（2026-12-01 审查 P0-8：时区必须跟出口 IP 一个地区）
+import { geoForCountry } from '../src/collector/geo-defaults.js';
 // 内置代理内核（xray）：小白只需要粘一条 vless:// 链接，端口/内核全托给这一层
 import * as proxyEngine from '../src/proxy/engine.js';
 import { parseSocksList, publicNode } from '../src/proxy/socks-list.js';
@@ -125,6 +131,18 @@ import { describeNode } from '../src/proxy/node.js';
 // 等于一次断电就把所有账号的密码/2FA 从界面上清空（文件其实还在，但没人敢赌）。
 // fs-atomic.js 采集器/引擎早就在用（临时文件 + rename），这里别再各写一份。
 import { writeJsonAtomicSync, writeFileAtomicSync } from '../src/fs-atomic.js';
+// 内核数据目录统一解析（2026-12-01 审查 P0-1：不再写死开发机的 E:/software 路径）
+import { resolveFoxDataDir, resolveFoxApiBase } from '../src/paths.js';
+// 内核自启动 + 首启体检（2026-12-01 审查 P0-1 工程侧）：
+// 客户机没装内核 / 没装 ffmpeg 时，界面要能自己说清缺什么、点一下能补，
+// 而不是等用户点「一键添加」才看到一句红字。
+import { probeKernel, resolveKernel, startKernel, buildHealthItems } from '../src/kernel-bootstrap.js';
+import { probeMediaTools } from '../src/media-tools.js';
+// 日报自动推送的判断逻辑（2026-12-01 审查 P1-4）：纯函数，24 条单测在 tests/unit/daily-report-push.test.js
+import { shouldPush, pushStateFile } from '../src/daily-report-push.js';
+// 凭据文件透明加密（2026-12-01）：读永远兼容明文/密文，写只在开关打开时加密。
+// 开关是 data/.encrypt-secrets 标记文件 —— 默认关（用户口径：明文可读、换机能带走）。
+import { readSecureJson, writeSecureJson, encryptionEnabled, setEncryptionEnabled, isEncrypted, keyFile, exportPlainBundle, importPlainBundle } from '../src/secure-store.js';
 // 跨进程互斥：调度器（独立进程）与界面手动发布/采集共用一个锁文件
 import * as runLock from '../src/run-lock.js';
 
@@ -455,12 +473,59 @@ let onEngineRunDone = null;
 // 手动发布的重入保护：2026-10-19 日志里 19:11:13 和 19:11:15 各跑了一次
 // 「📤 手动发布开始」，两次都把 307 条历史会话完整扫了一遍 —— 按钮被点了两下。
 let publishInFlight = false;
+/**
+ * 手动任务（发布 / 采集 / 引擎单跑）的锁心跳定时器 —— 2026-12-01 全流程审查 P0-5。
+ *
+ * 老代码只有调度器在 `scheduler.js:863` 调 `runLock.beat`，手动任务拿锁后**不续约**。
+ * 于是手动发 3 条（>30 分钟）时锁被判 stale，调度器接管，两边同时开同一个环境：
+ * `foxStopOthers` 把发布中的浏览器关掉，账号停在「未确认」，还得人工核。
+ * 现在手动任务也每 BEAT_MS 续一次，锁只在真跑完时释放。
+ */
+let lockBeatTimer = null;
+function startManualBeat(lockFile, kind = 'job') {
+  stopManualBeat();
+  // kind 要带下去：锁文件被写坏时 beat 会用它自愈重建（见 src/run-lock.js 的 repaired 分支），
+  // 而看门狗正是靠 kind 判断「这一轮要不要保持窗口可见」。
+  lockBeatTimer = setInterval(() => { try { runLock.beat(lockFile, { kind }); } catch (_) { /* ignore */ } }, runLock.BEAT_MS);
+  if (typeof lockBeatTimer.unref === 'function') lockBeatTimer.unref();
+}
+function stopManualBeat() {
+  if (lockBeatTimer) { clearInterval(lockBeatTimer); lockBeatTimer = null; }
+}
 let publishLastAt = 0;
 let schedulerLastRun = '';     // 最近一次调度执行时间
 let consecutiveFailures = 0;   // 引擎连续失败次数
 
 // === 配置读写（带写锁防并发覆盖） ===
 let configWriteLock = Promise.resolve();
+// 2026-12-02 审查 P0-A3：配置文件读坏时的标记。
+// 原来 catch 里只 console.error 然后返回 DEFAULT_CONFIG —— 而 DEFAULT_CONFIG
+// 里**没有 accounts 字段**。只要用户随后点任何一次「保存」（保存设置、切开关、
+// 改密钥都会走 saveConfig → loadConfig 合并 → 写盘），磁盘上的 accounts
+// 就被空数组覆盖，账号库清零且不可恢复。
+// 现在：读坏时把原文备份成 user.json.broken-<时间戳>，并置标记；
+// saveConfig 见到标记会先从原文里尽力抢救 accounts 再合并。
+let configCorrupted = null;
+
+/** 读坏时的原文备份路径（同一个坏文件只备份一次） */
+function backupBrokenConfig() {
+  if (configCorrupted) return configCorrupted.backupPath || '';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupPath = `${USER_CONFIG_PATH()}.broken-${stamp}`;
+  try {
+    fs.copyFileSync(USER_CONFIG_PATH(), backupPath);
+    console.error('配置文件已损坏，原文已备份到:', backupPath);
+    return backupPath;
+  } catch (e2) {
+    console.error('配置损坏且备份失败（继续，不阻断）:', e2 && e2.message);
+    return '';
+  }
+}
+
+/**
+ * 从一段「不是合法 JSON」的配置文本里把 accounts 数组抠出来。
+ * 实现已抽到 ./lib/config-recover.js（那里能直接被单元测试导入）。
+ */
 
 function loadConfig() {
   try {
@@ -469,6 +534,7 @@ function loadConfig() {
     }
   } catch (e) {
     console.error('读取配置失败:', e);
+    configCorrupted = { error: e, backupPath: backupBrokenConfig() };
   }
   return { ...DEFAULT_CONFIG };
 }
@@ -479,6 +545,29 @@ function saveConfig(config) {
   const result = currentLink.then(() => {
     const current = loadConfig();
     const merged = { ...current, ...config };
+    // 2026-12-02 审查 P0-A3：配置文件读坏过 —— 内存里的 current 是空壳（没 accounts），
+    // 直接写盘等于把磁盘上的账号清零。先从坏文件原文里抢救 accounts：
+    //   · 抢救到 + 这次要写的 accounts 是空的 → 用抢救回来的（保住账号库）
+    //   · 抢救到 + 这次要写的 accounts 有内容 → 用这次的（用户确实在改账号）
+    //   · 抢救不到 → 保持原样（至少原文备份还在，能人工捞）
+    if (configCorrupted) {
+      let salvaged = null;
+      try {
+        const raw = fs.readFileSync(configCorrupted.backupPath || USER_CONFIG_PATH(), 'utf8');
+        salvaged = extractAccountsFromBrokenText(raw);
+      } catch (e) {
+        console.error('抢救账号失败（继续保存其他设置）:', e && e.message);
+      }
+      if (Array.isArray(salvaged)) {
+        const fixed = reconcileAccountsOnSave(merged.accounts, salvaged);
+        if (fixed.recovered) {
+          merged.accounts = fixed.accounts;
+          console.error(`配置损坏：已从原文救回 ${fixed.accounts.length} 个账号，本次保存未丢`);
+        }
+      }
+      // 本次写入已经是合法 JSON 了，标记复位，后续 loadConfig 正常
+      configCorrupted = null;
+    }
     fs.ensureDirSync(path.dirname(USER_CONFIG_PATH()));
     fs.writeJsonSync(USER_CONFIG_PATH(), merged, { spaces: 2 });
     // 同步到环境变量供引擎使用
@@ -700,24 +789,32 @@ function createWindow() {
   // 关闭时：有托盘则隐藏到系统栏，无托盘（真正退出）则正常关闭
   mainWindow.on('close', (event) => {
     saveWinState(mainWindow);
-    // 杀掉运行中的引擎子进程（含 FFmpeg / Chromium 等孙进程）
-    killProcessTree(engineProcess);
-    engineProcess = null;
     if (tray && !isQuitting) {
-      // 最小化到系统托盘，不真正关闭
+      /**
+       * 最小化到系统托盘，不真正关闭。
+       *
+       * ⚠️ 2026-12-02 审查发现（P0）：这里以前在 if 之前就 `killProcessTree(engineProcess)`，
+       * 于是点「×」收托盘 = 正在跑的生成/发布任务当场被杀，但窗口还在托盘、日志还写
+       * 「定时任务照常执行」→ 用户以为在跑，白等。收托盘必须让引擎/子进程活着，
+       * 真退出的收尾由 `before-quit` 里的 `killAllChildren()` 统一负责。
+       */
       event.preventDefault();
       mainWindow.hide();
       addLog('info', '📌 XNOWPost 已最小化到系统托盘，右键托盘图标选择"退出"可完全关闭');
-    // Windows 托盘气泡：告诉用户窗口缩到哪去了。每次会话只提示一次，别烦人。
-    if (!globalThis.__trayHintShown && tray) {
-      globalThis.__trayHintShown = true;
-      try {
-        tray.displayBalloon({
-          title: 'XNOWPost 还在后台运行',
-          content: '定时任务照常执行。单击托盘里的粉色 X 图标（或再双击桌面图标）可恢复窗口。',
-        });
-      } catch (_) { /* 有些系统不支持气泡，忽略 */ }
-    }
+      // Windows 托盘气泡：告诉用户窗口缩到哪去了。每次会话只提示一次，别烦人。
+      if (!globalThis.__trayHintShown) {
+        globalThis.__trayHintShown = true;
+        try {
+          tray.displayBalloon({
+            title: 'XNOWPost 还在后台运行',
+            content: '定时任务照常执行。单击托盘里的粉色 X 图标（或再双击桌面图标）可恢复窗口。',
+          });
+        } catch (_) { /* 有些系统不支持气泡，忽略 */ }
+      }
+    } else {
+      // 真正关闭（无托盘，或托盘菜单点了"退出"）：收掉引擎子进程（含 FFmpeg / Chromium 等孙进程）
+      killProcessTree(engineProcess);
+      engineProcess = null;
     }
     // isQuitting=true 时让默认关闭行为继续
   });
@@ -1075,7 +1172,13 @@ const xrayBin = () =>
  */
 async function startProxyEngine() {
   const saved = proxyEngine.readNode(DATA_DIR);
-  if (!saved) {
+  /**
+   * 多节点模式（proxy-nodes.json）：老的单节点文件 proxy-node.json 早就不写了，
+   * 只认 readNode() 会永远判成"未配置节点"，点「启动内核」直接失败。
+   * 2026-12-02 修：单节点没有就看多节点列表。
+   */
+  const multiForStart = proxyEngine.readNodes(DATA_DIR).nodes || [];
+  if (!saved && !multiForStart.length) {
     addLog('warning', '🔌 还没配置代理节点（配置 → 网络节点）：环境里的浏览器打不开外网');
     return { ok: false, message: '未配置节点' };
   }
@@ -1085,7 +1188,8 @@ async function startProxyEngine() {
     ports: proxyEngine.ENGINE_PORTS,
   });
   if (r.ok) {
-    addLog('success', `🔌 代理内核已启动（${describeNode(saved.node)}，端口 1080–1109）`);
+    const describe = saved ? describeNode(saved.node) : `${multiForStart.length} 个节点`;
+    addLog('success', `🔌 代理内核已启动（${describe}，端口 1080–1109）`);
   } else {
     addLog('error', `🔌 代理内核启动失败：${r.message}`);
   }
@@ -1158,6 +1262,56 @@ function watchProxyEngine(intervalMs = 30000) {
 }
 
 // === IPC 处理器 ===
+// ===== 首启体检 / 内核自启动（2026-12-01）=====
+
+/** 内核接口地址：界面里改过就用改过的，否则用默认（FOXPROFILE_API 可覆盖） */
+function foxApiBaseNow() {
+  const cfg = loadConfig();
+  return String(cfg.foxApiBase || resolveFoxApiBase()).replace(/\/+$/, '');
+}
+
+/**
+ * 体检一次，给首页卡片用。
+ * 只读，不启动任何东西 —— 用户点「重新体检」时可以反复调。
+ */
+async function healthSnapshot() {
+  const cfg = loadConfig();
+  const base = foxApiBaseNow();
+  const probe = await probeKernel({ base });
+  const k = resolveKernel({ explicitHome: cfg.foxProfileHome || '' });
+  const media = probeMediaTools({ appRoot: ROOT, resourcesPath: process.resourcesPath || '' });
+  let sk5Count = 0;
+  try { sk5Count = (proxyEngine.readNodes(DATA_DIR).nodes || []).length; } catch (_) { sk5Count = 0; }
+  const accountCount = Array.isArray(cfg.accounts) ? cfg.accounts.length : 0;
+  // kernel 一份里同时带「服务通没通」(probe) 和「目录能不能自己起」(resolveKernel)
+  const items = buildHealthItems({ kernel: { ...probe, ...k }, media, sk5Count, accountCount });
+  return { ok: items.every((i) => i.ok), base, items, checkedAt: new Date().toISOString() };
+}
+
+/**
+ * 内核没在跑就拉一次。
+ * 以前启动只起 foxprofile-guard（保活），内核本来就没开的话会一直红着，
+ * 用户以为软件坏了 —— 2026-12-01 审查把这条列成「装完即用」的头号缺口。
+ */
+async function ensureKernelUp(reason = '启动') {
+  const base = foxApiBaseNow();
+  const probe = await probeKernel({ base });
+  if (probe.ok) return { ok: true, started: false, base };
+  const k = resolveKernel({ explicitHome: loadConfig().foxProfileHome || '' });
+  if (!k.home || !k.pythonExe || !k.hasSrc) {
+    addLog('warning', `🧩 浏览器内核没在跑，也没找到能自己启动的内核目录（${k.source}）—— 首页体检卡片里会写清缺什么`);
+    return { ok: false, started: false, error: 'kernel_missing', detail: k };
+  }
+  addLog('info', `🧩 浏览器内核没在跑（${reason}），用 ${k.pythonExe} 拉起…`);
+  const r = await startKernel({ home: k.home, pythonExe: k.pythonExe, timeoutMs: 90000 });
+  if (r.ok) {
+    addLog('info', `🧩 浏览器内核已就绪（等了 ${Math.round(r.waitedMs / 1000)} 秒）`);
+  } else {
+    addLog('error', `🧩 内核没起来：${r.error || '未知原因'}（Python 与内核目录都在，可能是端口被占或依赖缺失）`);
+  }
+  return { ok: r.ok, started: r.ok, error: r.error, waitedMs: r.waitedMs };
+}
+
 function setupIPC() {
   // 获取配置
   ipcMain.handle('config:get', () => {
@@ -1171,6 +1325,190 @@ function setupIPC() {
     // 版本号下发给界面：不显示版本号的话，用户根本分不清装的是哪个包（踩过）
     out.appVersion = app.getVersion();
     return out;
+  });
+
+  // ============ 「我的要求」（2026-12-01 老板口径）============
+  // 界面上那段人话：用户看得见、能改、改坏了能一键恢复；清空不许空跑。
+  // 存在 <DATA_DIR>/config/requirements.txt —— 放数据目录而不是程序目录，
+  // 覆盖安装不会把用户改的要求冲掉（出厂原文在程序目录里，永远不动）。
+  const REQUIREMENTS_FILE = () => path.join(DATA_DIR, 'config', 'requirements.txt');
+  const REQUIREMENTS_DEFAULT_PATH = () =>
+    app.isPackaged
+      ? path.join(process.resourcesPath, 'app.asar.unpacked', 'config', 'prompts', 'requirements_default.txt')
+      : path.join(ROOT, 'config', 'prompts', 'requirements_default.txt');
+
+  /** 读「我的要求」：{ text 当前生效, defaultText 出厂原文, isDefault 是否还是出厂 } */
+  ipcMain.handle('requirements:get', () => {
+    let defaultText = '';
+    try {
+      defaultText = fs.readFileSync(REQUIREMENTS_DEFAULT_PATH(), 'utf-8').trim();
+    } catch (e) {
+      console.warn('读出厂要求失败:', e.message);
+    }
+    let text = '';
+    let isDefault = true;
+    try {
+      if (fs.existsSync(REQUIREMENTS_FILE())) {
+        const t = fs.readFileSync(REQUIREMENTS_FILE(), 'utf-8').trim();
+        if (t) {
+          // 存下来的跟出厂一字不差（以前失焦时误存过）→ 视同出厂，别标「已改动」
+          const norm = (s) => s.replace(/\s+/g, '');
+          if (defaultText && norm(t) === norm(defaultText)) {
+            isDefault = true;
+          } else {
+            text = t;
+            isDefault = false;
+          }
+        }
+      }
+    } catch {
+      /* 读不到就落回出厂 */
+    }
+    return { text: text || defaultText, defaultText, isDefault };
+  });
+
+  /** 保存用户改过的「我的要求」。空内容直接拒，把提示交给界面弹。 */
+  ipcMain.handle('requirements:save', (_event, raw) => {
+    try {
+      const text = String(raw == null ? '' : raw);
+      if (!text.trim()) return { ok: false, error: '要输入视频生成的要求' };
+      fs.ensureDirSync(path.dirname(REQUIREMENTS_FILE()));
+      writeFileAtomicSync(REQUIREMENTS_FILE(), text);
+      addLog('info', '📝 「我的要求」已保存，下一次生成按新要求走');
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
+
+  /** 恢复默认：删掉用户那份，loadRequirements 会落回出厂原文。 */
+  ipcMain.handle('requirements:reset', () => {
+    try {
+      if (fs.existsSync(REQUIREMENTS_FILE())) fs.unlinkSync(REQUIREMENTS_FILE());
+      addLog('info', '↩️ 「我的要求」已恢复出厂默认');
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
+
+  /**
+   * 把用户写的一句话，翻成完整要求（DeepSeek 干活）。
+   *
+   * 为什么要存：DeepSeek 有随机性，同一句话翻两次结果会差几个字。
+   * 老板要「另一台电脑粘同样要求生成同样视频」，所以翻完必须落盘，
+   * 生成时用的是落盘那份，不是每次重翻。
+   */
+  ipcMain.handle('requirements:translate', async (_event, brief) => {
+    const b = String(brief == null ? '' : brief).trim();
+    if (!b) return { ok: false, error: '先说一句你做什么生意，比如：我卖女装，做抖音带货' };
+    const cfg = loadConfig();
+    const apiKey = cfg.deepseekApiKey || process.env.DEEPSEEK_API_KEY || '';
+    if (!apiKey) return { ok: false, error: '还没填 DeepSeek Key：左边菜单点【配置】，把 Key 粘进去点保存，再回来点一次' };
+    const baseUrl = (cfg.deepseekBaseUrl || process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
+    const model = cfg.deepseekModel || 'deepseek-chat';
+
+    let baseText = '';
+    try {
+      baseText = fs.readFileSync(REQUIREMENTS_DEFAULT_PATH(), 'utf-8').trim();
+    } catch {
+      /* 没有出厂也能翻，靠模型自己补 */
+    }
+
+    const sys = `你是短视频广告文案策划。用户会说一句很口语的要求，你要把它翻成一份可直接执行的"视频生成要求"。
+
+出厂要求里有两类段落，处理方式完全不同，不要搞混：
+A. 业务段落 = 第 1 段开场白、【讲什么】、【讲哪个方向】、【讲给谁】
+   —— 这几段讲的是"卖什么、卖给谁"，每个人的生意都不一样。
+   **必须按用户原话的生意重写**，出厂这几段只是格式示例：里面的网址（xnow.taikon.top）、商品名（播放量/点赞/粉丝/评论/直播人气）、行业词（代运营/账号主/秒授权）一律不许照抄，除非用户原话就是做这行。
+   用户没说全的（只说卖什么、没说卖给谁），按这门生意最合理的方式补全。
+B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
+   —— 这几段是通用的拍摄方法，**逐字照抄出厂原文**，连引号、标点、换行都不要改（别把直引号改成弯引号）。
+   【绝对不许】里的红线（不写价格只写 0.03 元起、不留微信网址、不许承诺涨粉、上游服务商一律说成 XNOW）一个字都不许放宽。
+
+硬规则，违反任何一条都算失败：
+1. 用户原话里的生意必须真的成为正文的主角，出现在业务段落里。
+2. 用户说的口气、态度、想要的效果（更狠/更软/更真实/要转化）→ 写进【怎么说】的末尾追加，不要覆盖原有条目。
+3. 用户说的时长、条数、风格 → 写进【规格】或【风格】对应位置。
+4. 输出必须和底稿有实质差别。原样返回、只改标点、只换个把词，都算失败。
+5. 只输出改写后的完整要求正文，不要解释、不要"以下是"之类的话。`;
+
+    const user = baseText
+      ? `用户原话：${b}\n\n出厂要求（底稿：业务段落按用户原话重写，方法段落逐字照抄）：\n${baseText}`
+      : `用户原话：${b}\n\n请按这条要求写一份完整的视频生成要求，覆盖：讲什么业务、讲哪个方向、讲给谁、怎么说、绝对不许什么、风格、规格。`;
+
+    try {
+      // 网络抖一下就失败太脆，重试一次
+      let resp = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          resp = await fetch(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+            body: JSON.stringify({
+              model,
+              temperature: 0.3, // 低一点，减少同一句话翻出两个样
+              max_tokens: 2000,
+              messages: [
+                { role: 'system', content: sys },
+                { role: 'user', content: user },
+              ],
+            }),
+          });
+          break;
+        } catch {
+          if (attempt === 0) await new Promise(r => setTimeout(r, 1200));
+        }
+      }
+      if (!resp) {
+        return { ok: false, error: '没连上 DeepSeek，检查一下网络再点一次' };
+      }
+      if (!resp.ok) {
+        const t = await resp.text().catch(() => '');
+        return { ok: false, error: `DeepSeek ${resp.status}: ${t.slice(0, 200)}` };
+      }
+      const data = await resp.json();
+      const text = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!text) return { ok: false, error: '模型没返回内容，再试一次' };
+      // 模型偷懒：把底稿原样吐回来（只差空白/标点）→ 等于没翻，不能当成功，
+      // 否则界面会显示「已改动」但正文跟出厂一字不差，用户以为坏了。
+      if (baseText) {
+        const norm = (s) => s.replace(/\s+/g, '').replace(/[，。、；：""''！？,.:;!?"']/g, '');
+        const a = norm(text), b2 = norm(baseText);
+        const same = a === b2;
+        // 字符重合度：用长度 + 公共前缀估算，够判「没实质改动」
+        const shorter = Math.min(a.length, b2.length);
+        let common = 0;
+        for (let i = 0; i < shorter; i++) { if (a[i] === b2[i]) common++; }
+        const similar = shorter > 0 && common / shorter > 0.97;
+        if (same || similar) {
+          return { ok: false, error: 'AI 没改动内容，说得再具体点（比如：主推什么业务、卖什么、给谁看）再点一次' };
+        }
+      }
+      // 业务是否真写进去了：用户原话里的词，结果里一个都没有 → 模型八成还是抄了出厂的业务
+      {
+        const STOP = new Set(['我要', '我想', '需要', '一个', '我们', '你们', '这个', '那个', '帮我', '可以', '做一', '做点', '一下', '我的', '你的', '就是', '想要', '然后', '还有', '什么', '怎么']);
+        const cands = new Set();
+        const clean = text.replace(/\s+/g, '');
+        for (const seg of (b.match(/[\u4e00-\u9fa5]{2,}/g) || [])) {
+          for (let n = 2; n <= Math.min(4, seg.length); n++) {
+            for (let i = 0; i + n <= seg.length; i++) {
+              const w = seg.slice(i, i + n);
+              if (!STOP.has(w)) cands.add(w);
+            }
+          }
+        }
+        if (cands.size) {
+          const hit = [...cands].some(w => clean.includes(w));
+          if (!hit) {
+            return { ok: false, error: 'AI 没把你说的事写进去，把业务说明白一点（比如：卖什么、卖给谁）再点一次' };
+          }
+        }
+      }
+      return { ok: true, text };
+    } catch (e) {
+      return { ok: false, error: `翻译失败：${e.message}` };
+    }
   });
 
   // 保存配置
@@ -2306,6 +2644,7 @@ function setupIPC() {
       stage: '',
       stageText: '',
       lastRun: schedulerLastRun || '',
+      batch: null, // 批次进度 + 剩余时间（在 ②.5 里算）
     };
 
     // ① 读调度器日志尾部
@@ -2386,6 +2725,79 @@ function setupIPC() {
       }
     } catch (_) {
       /* 阶段推断失败就算了 */
+    }
+
+    // ②.5 批次进度 + 剩余时间预估（2026-12-01 加：老板要「大概还要多久跑完」）
+    //
+    // 数据源就是上面读进来的那份调度日志，批量任务每个号各写两行：
+    //   [21:02:32] 🚀 批量 · 账号 05（5/11） 任务开始（超时预算 2700s）
+    //   [21:05:50] ✅ 批量 · 账号 05（5/11） 完成
+    // 同一个号的这两行求差 = 单号耗时。剩余时间取**中位数**而不是平均值：
+    // 今天实测单号 3分18秒 ~ 13分42秒（TK06 撞上页面无响应那次），
+    // 平均值会被这一个长尾号拉高一大截，中位数更接近「下一个号大概多久」。
+    try {
+      const BATCH_RE = /批量\s*·\s*账号\s*(\d+)\s*[（(](\d+)\/(\d+)[)）]/;
+      const TS_RE = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/;
+      const bStarts = [];
+      const bEnds = [];
+      lines.forEach((line, i) => {
+        const b = line.match(BATCH_RE);
+        if (!b) return;
+        const t = line.match(TS_RE);
+        if (!t) return;
+        const rec = { idx: Number(b[1]), total: Number(b[3]), at: t[1], i };
+        if (line.includes('🚀')) bStarts.push(rec);
+        else if (/(✅|⚠️|❌|⏱️|⏭️)/.test(line)) bEnds.push(rec);
+      });
+
+      if (bStarts.length) {
+        // 只认最后一轮：优先从「(1/N)」那一行往后算；日志尾部没截到开头就用现有的
+        let firstK = 0;
+        for (let k = bStarts.length - 1; k >= 0; k--) {
+          if (bStarts[k].idx === 1) { firstK = k; break; }
+        }
+        const round = bStarts.slice(firstK);
+        const cur = round[round.length - 1];
+        const toMs = (s) => new Date(s.replace(' ', 'T')).getTime();
+        const endOf = (s) => bEnds.find((x) => x.idx === s.idx && x.i > s.i);
+
+        const durs = [];
+        for (const s of round) {
+          const e = endOf(s);
+          if (e) durs.push(Math.round((toMs(e.at) - toMs(s.at)) / 1000));
+        }
+        durs.sort((a, b) => a - b);
+        // 没有可比的历史就按 210 秒（3.5 分钟）估 —— 今天 11 个号跑出来的中位数
+        const med = durs.length ? durs[Math.floor(durs.length / 2)] : 210;
+
+        const doneCount = new Set(round.filter((s) => endOf(s)).map((s) => s.idx)).size;
+        const curElapsed = Math.max(0, Math.round((Date.now() - toMs(cur.at)) / 1000));
+        const curFinished = !!endOf(cur);
+        // 当前号的剩余 + 后面每个号的（中位数）
+        const etaSec = (curFinished ? 0 : Math.max(0, med - curElapsed)) +
+          Math.max(0, cur.total - cur.idx) * med;
+        // 进度：已完成的整号占大头，当前号按「跑了多久 / 单号中位数」补小数
+        const inCur = curFinished ? 1 : Math.min(1, curElapsed / med);
+        const percent = Math.min(100, Math.round(((cur.idx - 1 + inCur) / cur.total) * 100));
+
+        const etaAt = new Date(Date.now() + etaSec * 1000);
+        const hhmm = `${String(etaAt.getHours()).padStart(2, '0')}:${String(etaAt.getMinutes()).padStart(2, '0')}`;
+
+        out.batch = {
+          index: cur.idx,
+          total: cur.total,
+          doneCount,
+          percent,
+          medSec: med,
+          elapsedSec: Math.max(0, Math.round((Date.now() - toMs(round[0].at)) / 1000)),
+          curElapsedSec: curElapsed,
+          curFinished,
+          etaSec,
+          etaText: etaSec > 0 ? `约 ${Math.max(1, Math.round(etaSec / 60))} 分钟 · ${hhmm} 左右` : '马上结束',
+        };
+      }
+    } catch (_) {
+      /* 批次信息算不出来不影响其它进度 */
     }
 
     // ③ 接下来的闹钟（按距现在多久排序）
@@ -4210,6 +4622,10 @@ function setupIPC() {
     return {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
+      // 2026-12-02 补：登录脚本要按同一个数据目录写账号库（user.json / env-accounts.json）。
+      // 以前只传了下面四个目录，脚本自己又硬编码 %APPDATA%\xnowpost —— 生产 DATA_DIR 是
+      // E:\software\XNOWPost-data 时，登录成功也写不进账号库。
+      XNOWPOST_DATA_DIR: DATA_DIR,
       XNOWPOST_INBOX: d.inbox,
       XNOWPOST_SHOTS: d.shots,
       XNOWPOST_BACKUPS: d.backups,
@@ -4218,10 +4634,23 @@ function setupIPC() {
   };
   const accountsStateFile = () => path.join(DATA_DIR, 'data', 'env-accounts.json');
   // 浏览器内核环境数据根目录（/profiles 返回的 data_dir 优先，这里只是兜底）
-  const FOX_DATA_DIR = () => process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
+  const FOX_DATA_DIR = () => resolveFoxDataDir();
+  /**
+   * 写凭据台账（2026-12-01）。开关关着就还是老样子写明文 —— 用户口径一直是
+   * 「明文可读、换机能带走」，加密是显式选择，不是强加。
+   * 读那边永远走 readSecureJson：明文旧文件照常能读，不需要一次性迁移。
+   */
+  const writeAccountsState = (state, file = accountsStateFile()) => {
+    if (encryptionEnabled(DATA_DIR)) {
+      writeSecureJson(file, state, { dataDir: DATA_DIR });
+      return;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeFileAtomicSync(file, JSON.stringify(state, null, 2));
+  };
   const readAccountsState = () => {
     try {
-      return JSON.parse(fs.readFileSync(accountsStateFile(), 'utf8')) || {};
+      return readSecureJson(accountsStateFile(), {}, { dataDir: DATA_DIR }) || {};
     } catch (_) {
       return {};
     }
@@ -4231,6 +4660,29 @@ function setupIPC() {
   let editChild = null;
 
   // 账号列表：环境 · 用户名 · 登录态 · 出口 IP · 是否运行
+  /**
+   * 账号库：需要手机/短信验证、暂时登不上的号，统一从 data/need-phone-verify.txt 读。
+   * 格式：环境 | 用户名 | 密码 | 2FA密钥 | 卡点 | 记录时间（# 开头是注释）
+   */
+  handle('accounts:library', async () => {
+    const f = path.join(DATA_DIR, 'data', 'need-phone-verify.txt');
+    if (!fs.existsSync(f)) return { ok: true, items: [] };
+    try {
+      const text = fs.readFileSync(f, 'utf8');
+      const items = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'))
+        .map((l) => {
+          const [env = '', user = '', pass = '', secret = '', note = '', at = ''] = l.split('|').map((s) => s.trim());
+          return { env, user, pass, secret, note, at };
+        });
+      return { ok: true, items };
+    } catch (e) {
+      return { ok: false, message: String(e.message || e), items: [] };
+    }
+  });
+
   handle('accounts:list', async () => {
     const cfg = loadConfig();
     const base = String(cfg.foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
@@ -4252,6 +4704,18 @@ function setupIPC() {
         ...profileMap.keys(),
       ]);
       const envs = [...envSet].sort();
+      /**
+       * 出口 IP（2026-11-30）：账号页原来显示 `本地 1103`，用户看不出「这个号从哪个 IP 出去」。
+       * 台账一条 slot = { env, port, nodeIndex }，nodeIndex 指到 proxy-nodes.json 的某一条，
+       * 那条的 host 就是出口 IP —— 读文件即可，不发网络请求。
+       */
+      const accAssign = proxyEngine.readAssign(DATA_DIR);
+      const accNodes = proxyEngine.readNodes(DATA_DIR).nodes || [];
+      const accExitByEnv = new Map();
+      for (const s of accAssign.slots) {
+        const n = accNodes[Number(s.nodeIndex)];
+        if (n && n.host) accExitByEnv.set(String(s.env).toUpperCase(), String(n.host));
+      }
       // 诊断快照：界面显示「0 个环境」时先看这个文件，能立刻分清是主进程没拿到
       // 浏览器内核数据、还是渲染层没拿到 IPC 结果。
       const debug = { base, profiles: profileMap.size, cfgAccounts: cfgAccounts.length, envs: envs.length };
@@ -4369,6 +4833,8 @@ function setupIPC() {
           avatarRevertedAt: info.avatarRevertedAt || '',
           hasAvatar: !!info.avatarFile && fs.existsSync(info.avatarFile),
           proxy: prof.proxy || '',
+          // 台账里的出口 IP（没分配过是空串，界面退回显示本地端口）
+          exitIp: accExitByEnv.get(env) || '',
           exists: profileMap.has(env),
           running: running.has(env),
           loggedIn: null,
@@ -4645,11 +5111,23 @@ function setupIPC() {
      * opts.platform 由界面按当前筛选平台传入；不传就按 tiktok（历史行为）。
      */
     const loginPlat = String(opts.platform || 'tiktok').toLowerCase();
+    /**
+     * 2026-12-02 补：平台白名单兜底。
+     * 以前只有 `instagram ? ins : tk` 两档 —— 筛到 YouTube / Facebook / X 点「批量登录」，
+     * 会被静默派给 TikTok 脚本，开一堆 TikTok 登录页（用户 2026-11-15 踩过「点登录却开 TikTok」）。
+     * 现在没脚本的平台直接报错，不再静默跑错。
+     */
+    const LOGIN_SCRIPTS = { tiktok: 'tk-login-batch.mjs', instagram: 'ins-login-batch.mjs' };
+    const scriptName = LOGIN_SCRIPTS[loginPlat];
+    if (!scriptName) {
+      return {
+        ok: false,
+        message: `${loginPlat} 没有批量登录脚本（目前只有 TikTok / Instagram 支持批量），请用行尾「登录」按钮逐个登`,
+      };
+    }
     const script = app.isPackaged
-      ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts',
-        loginPlat === 'instagram' ? 'ins-login-batch.mjs' : 'tk-login-batch.mjs')
-      : path.join(ROOT, 'scripts',
-        loginPlat === 'instagram' ? 'ins-login-batch.mjs' : 'tk-login-batch.mjs');
+      ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts', scriptName)
+      : path.join(ROOT, 'scripts', scriptName);
     if (!fs.existsSync(script)) return { ok: false, message: `找不到 ${loginPlat} 的登录脚本：${script}` };
     const args = [script];
     // 扫码模式（opts.qr）：没有账号密码的号，靠手机 TikTok 扫二维码登录，不需要账号文件
@@ -4773,7 +5251,7 @@ function setupIPC() {
         mapping.push({ env: target, username: row.username });
       });
       fs.mkdirSync(path.dirname(accountsStateFile()), { recursive: true });
-      writeFileAtomicSync(accountsStateFile(), JSON.stringify(state, null, 2));
+      writeAccountsState(state);
       // 凭据一变就重写当天加密包，别等启动/备份 cookie 那个时机
       try {
         autoBackupSecrets();
@@ -4809,7 +5287,7 @@ function setupIPC() {
       };
       state[env] = next;
       fs.mkdirSync(path.dirname(accountsStateFile()), { recursive: true });
-      writeFileAtomicSync(accountsStateFile(), JSON.stringify(state, null, 2));
+      writeAccountsState(state);
       // 凭据改了立刻重写加密备份（这就是「一键更新备份」：不用再点一次备份按钮）
       let backup = null;
       try {
@@ -5179,9 +5657,33 @@ function setupIPC() {
     return { ok: lastCode === 0 || lastCode === 3, code: lastCode };
   });
 
-  ipcMain.handle('accounts:cancel', () => {
+  ipcMain.handle('accounts:cancel', async () => {
     if (!loginChild && !syncChild && !editChild) return { ok: false, message: '没有正在进行的任务' };
-    for (const c of [loginChild, syncChild, editChild]) {
+    /**
+     * 2026-12-02 改（上次判「做不了」的地方，这次换路子做成）：
+     * 以前直接 child.kill() —— Windows 上是 TerminateProcess，脚本收不到 SIGTERM、
+     * finally 不执行：浏览器窗口留在桌面上，报告和状态文件都不落，用户以为软件卡住了。
+     * 现在先写 run-cancel.flag（脚本每 2~3 秒轮询一次），它会自己关窗口、写报告、退出；
+     * 等 20 秒还不退才兜底硬杀（脚本卡在内核调用里时只能这样）。
+     */
+    const flag = path.join(DATA_DIR, 'run-cancel.flag');
+    try { fs.writeFileSync(flag, new Date().toISOString()); } catch (_) { /* 目录没了就退化成硬杀 */ }
+    if (loginChild) {
+      const c = loginChild;
+      const exited = await new Promise((resolve) => {
+        let done = false;
+        const finish = (v) => { if (!done) { done = true; resolve(v); } };
+        c.once('close', () => finish(true));
+        setTimeout(() => finish(false), 20000);
+      });
+      try { if (fs.existsSync(flag)) fs.unlinkSync(flag); } catch (_) {}
+      if (!exited) {
+        try { c.kill(); } catch (_) { /* 已退出 */ }
+        return { ok: true, message: '20 秒内没自己退（可能卡在内核），已强制结束；窗口如果还开着，到「环境」页手动关一下' };
+      }
+      return { ok: true, message: '已停止：浏览器窗口已关、报告已写' };
+    }
+    for (const c of [syncChild, editChild]) {
       if (!c) continue;
       try {
         c.kill();
@@ -5268,21 +5770,27 @@ function setupIPC() {
                 SUM(CASE WHEN host LIKE '%tiktok%'
                           AND name IN ('sessionid','sessionid_ss','sid_tt','sid_guard') THEN 1 ELSE 0 END) AS tk_session,
                 SUM(CASE WHEN host LIKE '%instagram%' THEN 1 ELSE 0 END) AS ins_total,
-                SUM(CASE WHEN host LIKE '%instagram%' AND name = 'sessionid' THEN 1 ELSE 0 END) AS ins_session
+                SUM(CASE WHEN host LIKE '%instagram%' AND name = 'sessionid' THEN 1 ELSE 0 END) AS ins_session,
+                SUM(CASE WHEN host LIKE '%youtube%' OR host LIKE '%google%' THEN 1 ELSE 0 END) AS yt_total,
+                SUM(CASE WHEN (host LIKE '%youtube%' OR host LIKE '%google%')
+                          AND name IN ('SID','SAPISID','__Secure-3PSID','__Secure-1PSID','SSID','HSID') THEN 1 ELSE 0 END) AS yt_session
                FROM moz_cookies
-              WHERE host LIKE '%tiktok%' OR host LIKE '%instagram%'`,
+              WHERE host LIKE '%tiktok%' OR host LIKE '%instagram%' OR host LIKE '%youtube%' OR host LIKE '%google%'`,
           )
           .get();
         const tkTotal = Number(row?.tk_total || 0);
         const tkSession = Number(row?.tk_session || 0);
         const insTotal = Number(row?.ins_total || 0);
         const insSession = Number(row?.ins_session || 0);
-        out.cookies = tkTotal + insTotal;
+        const ytTotal = Number(row?.yt_total || 0);
+        const ytSession = Number(row?.yt_session || 0);
+        out.cookies = tkTotal + insTotal + ytTotal;
         out.tiktokCookies = tkTotal;
         out.instagramCookies = insTotal;
+        out.youtubeCookies = ytTotal;
         // 任一平台有 session cookie 就算已登录
-        out.loggedIn = tkSession > 0 || insSession > 0;
-        out.platform = insSession > 0 ? 'instagram' : (tkSession > 0 ? 'tiktok' : '');
+        out.loggedIn = tkSession > 0 || insSession > 0 || ytSession > 0;
+        out.platform = insSession > 0 ? 'instagram' : (tkSession > 0 ? 'tiktok' : (ytSession > 0 ? 'youtube' : ''));
         if (!out.loggedIn) out.note = '需登录';
       } finally {
         db.close();
@@ -5340,10 +5848,34 @@ function setupIPC() {
     // 端口活不活，现在由内置内核说了算（1080–1109 一条环境一条），
     // 不再读 proxy_relay 的配置文件 —— 那个链路要软路由+SSH，小白配不出来。
     const engineRunning = proxyEngine.isRunning();
-    const enginePorts = engineRunning
-      ? new Set(proxyEngine.ENGINE_PORTS)
-      : new Set(await listeningEnginePorts());
+    const liveEnginePorts = await listeningEnginePorts();
+    /**
+     * xray 若是上一次运行留下的实例（本进程没 spawn 过它），isRunning() 里那个模块级
+     * child 是 null → 判成"没在跑" → 环境页常挂「代理内核没在跑」横幅，可端口明明全在听、
+     * 出口实测也通。2026-12-02 修：端口有人在听就算内核活着（同上文 proxyPortsListening 的口径）。
+     */
+    const engineAlive = engineRunning || liveEnginePorts.length > 0;
+    const enginePorts = new Set(engineAlive ? proxyEngine.ENGINE_PORTS : []);
     const engineNode = proxyEngine.readNode(DATA_DIR);
+
+    /**
+     * 出口 IP 从台账直接算出来（2026-11-30）—— **秒出、不发网络请求**。
+     *
+     * 用户口径「这些端口的显示我觉得有些多余」：他想看的是「这个号从哪个 IP 出去」，
+     * 不是 127.0.0.1:1080 这种本地入口。台账一条 slot = { env, port, nodeIndex }，
+     * nodeIndex 指到 proxy-nodes.json 的某一条，那条的 host 就是出口 IP。
+     * 「测出口」按钮仍然保留 —— 它验证的是**实际**出口和台账对不对得上
+     * （SK5 到期 / 被封 / 上游换了 IP 时两者会不一致，那时才需要它）。
+     *
+     * 台账里没有这个环境（没分配过）→ 留空，界面显示「未分配」，不编一个 IP 出来。
+     */
+    const assignTicket = proxyEngine.readAssign(DATA_DIR);
+    const nodeList = proxyEngine.readNodes(DATA_DIR).nodes || [];
+    const exitByEnv = new Map();
+    for (const s of assignTicket.slots) {
+      const n = nodeList[Number(s.nodeIndex)];
+      if (n && n.host) exitByEnv.set(String(s.env).toUpperCase(), String(n.host));
+    }
 
     const envs = await Promise.all(
       profiles.map(async (prof) => {
@@ -5381,6 +5913,8 @@ function setupIPC() {
           lastActive: cookie.lastActive,
           passwordSet: !!st.password,
           totpSet: !!st.totpSecret,
+          // 台账里的出口 IP（没分配过就是空串 —— 界面显示「未分配」，别拿 0 号兜底糊弄人）
+          exitIp: exitByEnv.get(env.toUpperCase()) || '',
         };
       }),
     );
@@ -5392,9 +5926,17 @@ function setupIPC() {
       serviceNote,
       base: foxBase(),
       proxy: {
-        configured: !!engineNode,
-        running: engineRunning,
-        describe: engineNode ? describeNode(engineNode.node) : '未配置',
+        /**
+         * 多节点模式（proxy-nodes.json）下 readNode() 读的是老的单节点文件 proxy-node.json
+         * —— 那个文件早就不写了，于是 configured 永远 false，环境页顶部常挂
+         * 「还没有配置网络节点」（实际 32 个节点、23 个端口都在跑）。
+         * 2026-12-02 修：单节点没有就看多节点列表。
+         */
+        configured: !!(engineNode || nodeList.length),
+        running: engineAlive,
+        describe: engineNode
+          ? describeNode(engineNode.node)
+          : (nodeList.length ? `${nodeList.length} 个节点` : '未配置'),
         exitIp: '',
         ports: proxyEngine.ENGINE_PORTS.length,
         logFile: proxyEngine.logFile(DATA_DIR),
@@ -5404,7 +5946,12 @@ function setupIPC() {
       loggedCount: envs.filter((e) => e.loggedIn).length,
     };
   });
-  const TARGET_SCREEN = '1292x994';
+  /**
+   * 窗口大小的「应该长什么样」—— 用户可在「配置」页改（存 config/user.json 的 foxWindow）。
+   * 2026-12-02 老板要求：窗口大小要能记住、能自己定，不要每次都 1292x994。
+   * 这里只负责「比对用的字符串」；真正写指纹的是 applyUniformScreen（它自己也读同一份配置）。
+   */
+  const TARGET_SCREEN = () => userScreen().label;
 
   /** 界面语言（config/user.json 的 uiLocale，默认 zh-CN） */
   const uiLocale = () => {
@@ -5425,13 +5972,15 @@ function setupIPC() {
    *   · 界面语言 → **浏览器内核 profile 的 `locale`**（HTTP PATCH）——
    *     实测改 fingerprint.json 里的 locale **不生效**（navigator.language 仍是 en-US）。
    */
-  const applyEnvDefaultsHere = async (env) => {
+  const applyEnvDefaultsHere = async (env, opts = {}) => {
     try {
       const axios = (await import('axios')).default;
       return await applyEnvDefaults(env, {
         base: foxBase(),
         axios,
-        locale: uiLocale(),
+        // 2026-12-01 审查 P0-8：允许调用方按出口地区覆盖这两项
+        locale: opts.locale || uiLocale(),
+        timezone: opts.timezone || '',
         applyScreen: applyUniformScreen,
       });
     } catch (_) {
@@ -5441,8 +5990,21 @@ function setupIPC() {
   };
 
 
-  /** 新建环境：分配一条独立中继端口 + 统一窗口尺寸（必须在**第一次启动之前**写指纹） */
-  handle('envs:create', async (_e, payload = {}) => {
+  /**
+   * 建环境的**唯一实现**：`envs:create`（环境页「新建环境」）和
+   * `platforms:addAccount`（平台页「+ 加号」）都走这一个函数。
+   *
+   * 为什么必须统一（2026-12-01 全流程审查 P0-2）：
+   * `platforms:addAccount` 原来自己算端口（`nextRelayPort`），不读 SK5 台账、
+   * 不占节点序号 —— 建出来的环境在 xray 里没有绑定，静默兜底到 0 号节点，
+   * 于是新号跟 0 号节点使用者共用同一个出口 IP（2026-11-28 事故：YT01 与 INS08
+   * 同 IP 157.238.145.123）。现在只有一个入口：台账里还有空闲 SK5 才建，
+   * 没有就**直接报错拒绝**，绝不静默兜底。
+   *
+   * @param {object} payload { name, platform, timezone, locale, port }
+   * @param {object} opts    { accountName } 写进 accounts 的名字（TikTok 用「01」序号）
+   */
+  const createEnvCore = async (payload = {}, opts = {}) => {
     const name = String(payload.name || '').trim();
     if (!/^[A-Za-z0-9_-]{2,24}$/.test(name)) {
       return { ok: false, message: '环境名只能是字母/数字/下划线，2–24 位（例：TK12）' };
@@ -5467,15 +6029,45 @@ function setupIPC() {
       return { ok: false, message: `环境 ${name} 已经存在` };
     }
 
-    // 端口：一条环境一条，新号从 1090 起顺序递增（绝不能和别的号共用）
-    const port = Number(payload.port) || nextRelayPort(profiles);
-    if (!(port >= 1080 && port <= 1109)) {
+    /**
+     * 端口 + 出口节点**一起**分配（2026-11-30 用户口径：「新建环境这个坑修掉」）。
+     *
+     * 老写法只看端口（`nextRelayPort` = 现有最大端口 + 1），不看节点 ——
+     * 新建的环境在 `data/proxy-assign.json` 台账里没有它，xray 就把它静默兜底到 0 号节点，
+     * 于是新号和老号共用一条出口 IP。本机 YT01 与 INS08 同 IP 157.238.145.123 就是这么来的
+     * （`src/proxy/xray-config.js:114-125` 那段注释记着同一个事故）。
+     *
+     * 现在：从台账里挑「没被任何环境占用的 SK5 序号」，端口也挑台账里没用的，
+     * 建完环境写回台账、重启内核让新映射生效 —— 一条环境 = 一条 SK5 = 一个端口。
+     */
+    const ticket = proxyEngine.readAssign(DATA_DIR);
+    const nodeDoc = proxyEngine.readNodes(DATA_DIR);
+    const allNodes = Array.isArray(nodeDoc?.nodes) ? nodeDoc.nodes : [];
+    if (!allNodes.length) {
+      return { ok: false, message: '还没有 SK5 清单（去「SK5」页粘一条）：一条环境必须一条出口，不能共用' };
+    }
+    const usedPorts = new Set(ticket.slots.map((s) => Number(s.port)).filter(Boolean));
+    const usedNodeIdx = new Set(ticket.slots.map((s) => Number(s.nodeIndex)).filter((n) => n >= 0));
+    const freeNodeIndex = allNodes.findIndex((_, i) => !usedNodeIdx.has(i));
+    if (freeNodeIndex < 0) {
       return {
         ok: false,
-        message: `端口 ${port} 超出内置内核范围（1080–1109）。最多 30 条，先删掉不用的环境。`,
+        message: `SK5 已经全部分完了（共 ${allNodes.length} 条，${ticket.slots.length} 个环境在用）：`
+          + '再建环境要先补 SK5 清单，或者删掉不用的账号把出口释放回来',
       };
     }
-    // 端口是内核一启动就全开好的（1080–1109 一次开满），这里只需要确保内核在跑
+    const portPool = proxyEngine.ENGINE_PORTS;
+    const port = Number(payload.port) || portPool.find((p) => !usedPorts.has(p));
+    if (!port || !portPool.includes(port)) {
+      return {
+        ok: false,
+        message: `本地端口池用满了（${portPool[0]}–${portPool[portPool.length - 1]}，共 ${portPool.length} 条）：先删掉不用的环境`,
+      };
+    }
+    if (usedPorts.has(port)) {
+      return { ok: false, message: `端口 ${port} 已经被别的环境占着，换一个（或留空自动分配）` };
+    }
+    // 端口是内核一启动就全开好的，这里只需要确保内核在跑
     const eng = await startProxyEngine();
     if (!eng.ok) {
       return { ok: false, message: `代理内核没起来（${eng.message}）：先去「配置 → 网络节点」粘一条节点链接` };
@@ -5511,8 +6103,12 @@ function setupIPC() {
     /**
      * 新建环境**一次性把默认值设全**（2026-11-13 用户口径：
      * 「以后所有的新建环境 窗口 都要是一样，不要我每个都要你重复做」）：
-     * 窗口 1292x994 + 界面语言中文，统一走 applyEnvDefaultsHere。
+     * 窗口 1292x994（可被配置里的 foxWindow 覆盖）+ 界面语言 en-US，统一走 applyEnvDefaultsHere。
      * 此刻环境还没启动过，改 locale 立刻生效（不需要重启浏览器）。
+     *
+     * 2026-12-02：语言默认值改成 en-US（原注释写「中文」，实际默认值一直是 en-US）。
+     * 理由是隔离 —— 美国出口 IP 配中文界面是自相矛盾的信号，比语言本身更容易被
+     * 平台判成"用代理的中国用户"。下面那段还会按出口国家再校准一次。
      */
     let defaults = { screen: '', locale: '', changed: [] };
     try {
@@ -5520,12 +6116,49 @@ function setupIPC() {
     } catch (_) { /* 设默认值失败不该拦着环境创建 */ }
 
     /**
+     * 2026-12-01 全流程审查 P0-8：时区必须和出口地区一致。
+     *
+     * 上面那次统一用写死的 `America/Los_Angeles` —— 出口是东京/法兰克福/圣保罗的号，
+     * 浏览器却报洛杉矶时区，这是平台判"伪装/机房号"最廉价的一条信号；
+     * 而且几十个号时区一字不差，跨号关联立刻成立。
+     *
+     * 这里问一次**这个环境自己的**出口归属（浏览器内核 `/profiles/<env>/ip-check`），
+     * 认得出国家就把时区改成当地。查不到就保持原样，绝不拦着建环境。
+     *
+     * 语言（locale）：2026-12-02 起 `config/user.json` 里默认开 `geoMatchLocale: true`，
+     * 也就是语言也跟出口国家走（美国出口 → en-US）。关闭它就退回写死 en-US。
+     * 历史：2026-11-13 用户曾要求界面中文，2026-12-02 为隔离一致性改成跟出口走。
+     */
+    let geo = null;
+    try {
+      const ipc = await foxReq({ url: `/profiles/${encodeURIComponent(name)}/ip-check`, timeout: 25000 });
+      geo = geoForCountry(ipc.data?.country);
+      if (geo) {
+        const wantLocale = loadConfig().geoMatchLocale === true ? geo.locale : '';
+        const fixed = await applyEnvDefaultsHere(name, { timezone: geo.timezone, locale: wantLocale });
+        defaults = { ...defaults, ...(fixed || {}) };
+        addLog(
+          'info',
+          `🌍 ${name} 出口在 ${geo.country} → 时区设成 ${geo.timezone}`
+            + `${wantLocale ? ` / 语言 ${wantLocale}` : '（语言保持中文；想跟着出口改就在配置里开 geoMatchLocale）'}`,
+        );
+      }
+    } catch (_) { /* 出口查不到就保持默认，不拦创建 */ }
+
+    /**
      * 把平台写进账号配置（2026-11-13）：
      * 建完环境账号页会立刻出现这一条（`accounts:list` = 配置 ∪ 浏览器内核环境），
      * 但 platform 是空的 —— 采集/发布/启动导航都要靠它。所以创建时就把这条补上，
      * 省得用户再跑一趟配置页「添加账号」。用户名留空，登录后用「抓资料」自动识别。
      */
-    const plat = String(payload.platform || '').toLowerCase() === 'instagram' ? 'instagram' : 'tiktok';
+    /**
+     * 2026-12-01 审查修：老写法是「不是 instagram 就一律当 tiktok」，
+     * 于是建 YT / FB / X / 小红书 环境时平台被写成 tiktok —— 定时任务按 platform
+     * 反查平台，到点会跑错平台或直接被跳过。现在只认白名单，认不出才退回 tiktok。
+     */
+    const KNOWN_PLATFORMS = ['tiktok', 'instagram', 'youtube', 'facebook', 'x', 'xiaohongshu'];
+    const platRaw = String(payload.platform || '').toLowerCase();
+    const plat = KNOWN_PLATFORMS.includes(platRaw) ? platRaw : 'tiktok';
     let cfgAdded = false;
     try {
       const cfgPath = path.join(DATA_DIR, 'config', 'user.json');
@@ -5536,9 +6169,11 @@ function setupIPC() {
           .filter(Boolean).map((x) => String(x).toUpperCase()).includes(name.toUpperCase()));
         if (!exists) {
           c.accounts.push({
-            name,
+            // TikTok 的账号名叫「01」这种纯序号（定时任务靠它点名），其它平台用环境名
+            name: opts.accountName || name,
             platform: plat,
             bitEnvId: name,
+            browserEnv: name,
             username: '',
           });
           fs.writeJsonSync(cfgPath, c, { spaces: 2 });
@@ -5549,15 +6184,69 @@ function setupIPC() {
       addLog('warning', `⚠️ 环境建好了，但写账号配置失败：${String(e.message || e)}（去配置页手动加一条）`);
     }
 
+    /**
+     * 把这条分配写进台账（`data/proxy-assign.json`），再重启内核让 xray 路由生效。
+     *
+     * 重启会让**所有**环境的隧道断 2~3 秒（xray 没有热重载），所以分两种：
+     *   · 没有别的环境在跑 → 立刻重启，新号从一开始就走自己的 SK5；
+     *   · 有别的环境在跑 → 只写台账不重启（不打断正在干活的号），日志里明说
+     *     「重启应用后才走自己的出口」—— 否则它会先落到 0 号兜底，等于又撞车。
+     */
+    let assignWritten = false;
+    let assignLive = false;
+    let assignDeferred = [];
+    try {
+      const nextSlots = [...ticket.slots, { env: name, port, nodeIndex: freeNodeIndex }];
+      proxyEngine.saveAssign(DATA_DIR, { slots: nextSlots });
+      assignWritten = true;
+      try {
+        const b = await foxReq({ url: '/browser', timeout: 8000 });
+        assignDeferred = (Array.isArray(b.data?.running) ? b.data.running : [])
+          .map((x) => String(x).toUpperCase())
+          .filter((x) => x !== name.toUpperCase());
+      } catch (_) { /* 状态读不到就当没有在跑的 */ }
+      if (!assignDeferred.length) {
+        const rr = await proxyEngine.restartEngine({
+          dataDir: DATA_DIR,
+          bin: xrayBin(),
+          ports: proxyEngine.ENGINE_PORTS,
+          nodes: allNodes,
+          slots: nextSlots,
+        });
+        assignLive = !!rr.ok;
+        if (!rr.ok) {
+          addLog('warning', `⚠️ SK5 分配已写盘，但代理内核重启失败：${rr.message}（这个号暂时走不到自己的出口）`);
+        }
+      } else {
+        addLog(
+          'warning',
+          `⚠️ ${name} 的 SK5 分配已写盘；${assignDeferred.join('、')} 正在跑，代理内核没有重启`
+            + ' —— 重启应用后这个号才走自己的出口',
+        );
+      }
+    } catch (e) {
+      addLog('warning', `⚠️ 写 SK5 台账失败：${String(e.message || e)}（去「SK5」页点一次「重新分配」）`);
+    }
+
+    const nodeLabel = allNodes[freeNodeIndex]
+      ? `${allNodes[freeNodeIndex].host}:${allNodes[freeNodeIndex].port}`
+      : `第 ${freeNodeIndex + 1} 条`;
     addLog(
       'success',
-      `🧩 新建浏览器环境 ${name}（${plat} · 代理端口 ${port}`
+      `🧩 新建浏览器环境 ${name}（${plat} · 出口 ${nodeLabel}`
         + `${screen?.ok || defaults.screen ? '，窗口 1292x994' : ''}`
         + `${defaults.locale ? `，界面 ${defaults.locale}` : ''}`
         + `${cfgAdded ? '，已写入账号配置' : ''}）`,
     );
-    return { ok: true, env: name, port, screen, platform: plat, cfgAdded, defaults };
-  });
+    return {
+      ok: true, env: name, port, screen, platform: plat, cfgAdded, defaults,
+      exit: { nodeIndex: freeNodeIndex, host: allNodes[freeNodeIndex]?.host || '', nodePort: allNodes[freeNodeIndex]?.port || 0 },
+      assign: { written: assignWritten, live: assignLive, deferredBy: assignDeferred },
+    };
+  };
+
+  /** 新建环境：分配一条独立 SK5 出口 + 统一窗口尺寸（必须在**第一次启动之前**写指纹） */
+  handle('envs:create', async (_e, payload = {}) => createEnvCore(payload));
 
   /** 启动/停止：直接把浏览器内核的原话回给界面，失败不留"点了没反应" */
   handle('envs:start', async (_e, env) => {
@@ -5724,17 +6413,8 @@ function setupIPC() {
       }
     } catch (_) { /* 浏览器内核没起也要能删配置 */ }
 
-    // ② 备份 user.json
-    try {
-      const dir = path.join(DATA_DIR, 'data', 'backups');
-      fs.mkdirSync(dir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const src = path.join(DATA_DIR, 'config', 'user.json');
-      if (fs.existsSync(src)) {
-        fs.copyFileSync(src, path.join(dir, `user.before-remove-${env}-${stamp}.json`));
-        steps.push('已备份 user.json');
-      }
-    } catch (e) { steps.push(`备份失败（继续删）：${String(e.message || e)}`); }
+    // ② （2026-11-30 用户口径：「删了就彻底删除，不需要留该账号备份」）
+    //     这里原来会把 config/user.json 备份一份到 data/backups/ —— 已移除，删除不留痕。
 
     // ③ 删浏览器内核环境
     let envDeleted = false;
@@ -5784,20 +6464,96 @@ function setupIPC() {
     try {
       const stPath = path.join(DATA_DIR, 'data', 'env-accounts.json');
       if (fs.existsSync(stPath)) {
-        const st = fs.readJsonSync(stPath) || {};
+        const st = readSecureJson(stPath, {}, { dataDir: DATA_DIR }) || {};
         const keys = Object.keys(st);
         const hit = keys.filter((k) => String(k).toUpperCase() === env
           || String(st[k]?.env || '').toUpperCase() === env);
         if (hit.length) {
           for (const k of hit) delete st[k];
-          fs.writeJsonSync(stPath, st, { spaces: 2 });
+          writeAccountsState(st, stPath);
           steps.push('已清凭据记录');
         }
       }
     } catch (_) { /* ignore */ }
 
+    /**
+     * ⑧ 释放这条环境占的 SK5（2026-11-30 用户口径：
+     *    「SK5 为什么不会空出来，我需要它释放出来」）。
+     *
+     * 原来七步只管浏览器内核 + 配置 + 缓存/凭据，**完全不碰代理台账** ——
+     * 环境删了，`data/proxy-assign.json` 里那条 slot 还在、xray 里那条出站也还在，
+     * 于是这条 SK5 永远"被占着却没人用"：新环境分不到它，去供应商那边看还在扣钱。
+     *
+     * 现在两步走：
+     *   ① 从台账摘掉这条环境的 slot → 这条 SK5 回到闲置池，新环境能拿到；
+     *   ② `payload.dropNode === true` 时，连 `proxy-nodes.json` 里这条 SK5 一起删
+     *      （IP 被平台标记过、以后也不想再用的情况）。
+     *
+     * 顺序不能反：先摘台账再删节点 —— `applyDeleteNode` 对"还被环境占着"的节点是拒绝的
+     * （`node-edit.js` 里"被占用时一个字节都不写"）。
+     */
+    let released = null;
+    try {
+      const ticket = proxyEngine.readAssign(DATA_DIR);
+      const mine = ticket.slots.find((s) => String(s.env).toUpperCase() === env);
+      if (!mine) {
+        steps.push('代理台账里本来就没有它（从没分配过 SK5，所以没有可释放的）');
+      } else {
+        const nextSlots = ticket.slots.filter((s) => String(s.env).toUpperCase() !== env);
+        proxyEngine.saveAssign(DATA_DIR, { slots: nextSlots });
+        released = {
+          nodeIndex: Number(mine.nodeIndex),
+          port: Number(mine.port),
+          slotRemoved: true,
+          nodeDropped: false,
+          shifted: 0,
+        };
+        steps.push(`已释放 SK5 第 ${Number(mine.nodeIndex) + 1} 条（本地端口 ${mine.port} 回到闲置池）`);
+      }
+      if (released && payload.dropNode) {
+        const dr = applyDeleteNode({ dataDir: DATA_DIR, index: released.nodeIndex });
+        if (dr.ok) {
+          released.nodeDropped = true;
+          released.shifted = Number(dr.shifted) || 0;
+          steps.push('已从 SK5 清单里彻底删掉这条（供应商那边记得退掉）');
+          if (released.shifted) steps.push(`清单里它后面 ${released.shifted} 条的序号前移一格`);
+        } else {
+          steps.push(`SK5 清单删除没做成：${dr.message}`);
+        }
+      }
+      // 重启内核让新路由真的生效（xray 没有热重载）。有别的环境在跑就不打断它们。
+      const freshSlots = proxyEngine.readAssign(DATA_DIR).slots;
+      const freshNodes = proxyEngine.readNodes(DATA_DIR).nodes || [];
+      let others = [];
+      try {
+        const b = await foxReq({ url: '/browser', timeout: 8000 });
+        others = (Array.isArray(b.data?.running) ? b.data.running : []).map((x) => String(x));
+      } catch (_) { /* 读不到就当没有在跑的 */ }
+      if (!others.length) {
+        const rr = await proxyEngine.restartEngine({
+          dataDir: DATA_DIR,
+          bin: xrayBin(),
+          ports: proxyEngine.ENGINE_PORTS,
+          nodes: freshNodes,
+          slots: freshSlots,
+        });
+        if (rr.ok) {
+          released = released || { nodeIndex: -1, port: 0, slotRemoved: false, nodeDropped: false, shifted: 0 };
+          released.live = true;
+          steps.push('代理内核已重启，释放立刻生效');
+        } else {
+          steps.push(`代理内核重启失败（路由没改，重启应用后生效）：${rr.message}`);
+        }
+      } else if (released) {
+        released.live = false;
+        steps.push(`${others.join('、')} 正在跑，代理内核没重启 —— 释放下次启动应用后生效`);
+      }
+    } catch (e) {
+      steps.push(`释放 SK5 失败：${String(e.message || e)}（去「SK5」页手动重新分配）`);
+    }
+
     addLog('warning', `🗑️ 已删除账号 ${env}：${steps.join('；')}`);
-    return { ok: true, env, envDeleted, cfgRemoved, steps };
+    return { ok: true, env, envDeleted, cfgRemoved, steps, released };
   });
 
   handle('envs:delete', async (_e, payload = {}) => {
@@ -5823,6 +6579,24 @@ function setupIPC() {
         };
       }
       addLog('warning', `🗑️ 已删除浏览器环境 ${name}（cookie 一起删掉了）`);
+      /**
+       * 2026-12-01 全流程审查 P1-7：环境删了，`config/user.json` 里指向它的账号条目也要摘掉。
+       * 否则账号页会留一行「环境不存在」的僵尸记录，用户以为没删干净，还得手工再删一次。
+       * 注意：只摘 accounts 条目，**不动 `env-accounts.json` 凭据库** ——
+       * 密码/2FA 还在，重建同名环境后能直接登录。
+       */
+      try {
+        const cfg = loadConfig();
+        const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
+        const keep = accounts.filter((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase() !== name.toUpperCase());
+        if (keep.length !== accounts.length) {
+          cfg.accounts = keep;
+          await saveConfig(cfg);
+          addLog('info', `🧹 已同步摘掉 ${name} 的账号记录（凭据库里还留着，重建同名环境后可直接登录）`);
+        }
+      } catch (e) {
+        addLog('warning', `⚠️ 环境删了，但账号记录没摘掉：${e?.message || e}`);
+      }
       return { ok: true, env: name };
     } catch (e) {
       return { ok: false, message: e?.message || String(e) };
@@ -5918,8 +6692,14 @@ function setupIPC() {
 
   /** 只测出口（不换节点）：证明"现在的配置到底能不能出网" */
   handle('proxy:test', async () => {
+    /**
+     * 多节点模式（proxy-nodes.json）下 readNode() 读的老单节点文件 proxy-node.json 是空的
+     * —— 于是这里直接 return「还没配置节点」，界面点「启动内核」就报这个错，
+     *   而实际有 32 个节点、端口全在听。2026-12-02 修：单节点没有就看多节点列表。
+     */
     const saved = proxyEngine.readNode(DATA_DIR);
-    if (!saved) return { ok: false, message: '还没配置节点' };
+    const multiTest = proxyEngine.readNodes(DATA_DIR).nodes || [];
+    if (!saved && !multiTest.length) return { ok: false, message: '还没配置节点' };
     if (!proxyEngine.isRunning()) {
       const r = await startProxyEngine();
       if (!r.ok) return { ok: false, message: r.message };
@@ -5932,12 +6712,13 @@ function setupIPC() {
 
   handle('proxy:restart', async () => {
     const saved = proxyEngine.readNode(DATA_DIR);
-    if (!saved) return { ok: false, message: '还没配置节点' };
+    const multiRestart = proxyEngine.readNodes(DATA_DIR).nodes || [];
+    if (!saved && !multiRestart.length) return { ok: false, message: '还没配置节点' };
     const r = await proxyEngine.restartEngine({
       dataDir: DATA_DIR,
       bin: xrayBin(),
       ports: proxyEngine.ENGINE_PORTS,
-      outbound: saved.outbound,
+      outbound: saved?.outbound,
     });
     if (!r.ok) return { ok: false, message: r.message };
     const probe = await proxyEngine.probeExitIp(proxyEngine.ENGINE_PORTS[0]);
@@ -6497,8 +7278,8 @@ function setupIPC() {
    */
   const ensureWindowSizeAfterLaunch = async (env, base, axios) => {
     const before = readEnvScreen(env);
-    if (!before || before === TARGET_SCREEN) return { fixed: false, screen: before, restarted: false };
-    addLog('warning', `🪟 ${env} 启动后被 Camoufox 改了窗口尺寸（${before} → 应为 ${TARGET_SCREEN}），自动纠正并重开`);
+    if (!before || before === TARGET_SCREEN()) return { fixed: false, screen: before, restarted: false };
+    addLog('warning', `🪟 ${env} 启动后被 Camoufox 改了窗口尺寸（${before} → 应为 ${TARGET_SCREEN()}），自动纠正并重开`);
     try {
       await axios.post(`${base}/browser/${encodeURIComponent(env)}/stop`, null, { timeout: 60000, validateStatus: () => true });
       await new Promise((r) => setTimeout(r, 2500));
@@ -6506,7 +7287,7 @@ function setupIPC() {
       await axios.post(`${base}/browser/${encodeURIComponent(env)}/launch?wait=true&focus=true`, null, { timeout: 200000, validateStatus: () => true });
       await new Promise((r) => setTimeout(r, 3000));
       const after = readEnvScreen(env);
-      addLog('success', `🪟 ${env} 窗口尺寸已改回 ${after || TARGET_SCREEN}`);
+      addLog('success', `🪟 ${env} 窗口尺寸已改回 ${after || TARGET_SCREEN()}`);
       return { fixed: true, screen: after, restarted: true };
     } catch (e) {
       addLog('warning', `⚠️ ${env} 自动纠正窗口尺寸失败：${String(e.message || e)}（关掉环境再点一次「启动」即可）`);
@@ -6686,6 +7467,8 @@ function setupIPC() {
       if (!got.ok) {
         return { ok: false, message: `${runLock.describeHolder(got.holder)} 正在运行，请稍后再试` };
       }
+      // 拿到锁就开始续约（P0-5）：不发心跳的话 30 分钟后被调度器接管
+      startManualBeat(lockFile, 'publish');
     }
     publishInFlight = true;
     publishLastAt = Date.now();
@@ -6844,7 +7627,7 @@ function setupIPC() {
       return { ok: false, message: err.message };
     } finally {
       publishInFlight = false;
-      try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
+      stopManualBeat(); try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
     }
   });
 
@@ -6868,6 +7651,8 @@ function setupIPC() {
         }
         const got = runLock.tryAcquire(lockFile, { kind: 'collect' });
         if (!got.ok) return { ok: false, message: `${runLock.describeHolder(got.holder)} 正在运行，请稍后再试` };
+        // 采集同样要续约（P0-5）：一次采十几个号很容易超过 30 分钟
+        startManualBeat(lockFile, 'collect');
       }
 
       /**
@@ -6921,7 +7706,7 @@ function setupIPC() {
           settled = true;
           clearTimeout(collectTimer);
           if (collectProcess === proc) collectProcess = null;
-          try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
+          stopManualBeat(); try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
           invalidateHistoryCache();
           // 先落「已完成任务」记录，再回前端（2026-11-18：手动采集以前完全没有记录）
           const accs = collector.list();
@@ -6994,7 +7779,7 @@ function setupIPC() {
     if (!collectProcess) return { ok: false, message: '没有运行中的采集' };
     killProcessTree(collectProcess);
     collectProcess = null;
-    try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
+    stopManualBeat(); try { runLock.release(runLock.lockFile(DATA_DIR)); } catch (_) { /* ignore */ }
     addLog('warning', '采集已被用户取消');
     return { ok: true, message: '已取消' };
   });
@@ -7418,6 +8203,14 @@ function setupIPC() {
     return { ok, code, output: out.slice(-4000) };
   });
 
+  /**
+   * 「+ 加号」：算下一个环境名 → 交给 `createEnvCore`。
+   *
+   * 2026-12-01 全流程审查 P0-2 的修法：**不再自己算端口**。
+   * 老实现用 `nextRelayPort()` 拿一个没人管的本地端口就建环境，SK5 台账里没有它，
+   * xray 静默兜底到 0 号节点 → 新号与别人共用出口 IP（11-28 事故就是这么来的）。
+   * 现在走和「环境页新建」同一条路：台账有空闲 SK5 才建，没有就报错拒绝。
+   */
   ipcMain.handle('platforms:addAccount', async (_event, payload = {}) => {
     const plat = String(payload.platform || '').toLowerCase();
     // 各平台的环境名前缀（决定 YT01 / FB01 这种命名）
@@ -7434,7 +8227,7 @@ function setupIPC() {
 
     const base = foxBase();
     try {
-      // ① 现有环境名（用来算下一个 + 检查端口占用）
+      // ① 现有环境名 → 算下一个序号
       await ensureFoxProfile(base).catch(() => false);
       const profiles = await listFoxProfiles(base).catch(() => []);
       const names = profiles.map((p) => String(p.name || '').toUpperCase());
@@ -7442,36 +8235,25 @@ function setupIPC() {
       let n = 1;
       while (names.includes(prefix + String(n).padStart(2, '0'))) n += 1;
       const envName = prefix + String(n).padStart(2, '0');
+      // name：TikTok 用「01」这种纯序号（定时任务靠它点名），其它平台用环境名
+      const accountName = plat === 'tiktok' ? String(n).padStart(2, '0') : envName;
 
-      // ② 端口：绝不和任何现有环境重复
-      const port = nextRelayPort(profiles);
-      const proxy = proxyUrl(port);
-
-      addLog('info', `➕ 新建 ${plat} 环境 ${envName}（代理 ${proxy}）`);
-      await foxCreateProfile({ name: envName, proxy, timezone: DEFAULT_TIMEZONE, locale: DEFAULT_UI_LOCALE }, base);
-      addRelayPort(port);
-      await ensureRelayPort(port).catch((e) => addLog('warn', `中继 ${port} 启动失败: ${e.message}`));
-      // ③ 时区/locale 兜一次（创建时传了，但老版本忽略这些字段）
-      await applyEnvDefaults(envName, { locale: DEFAULT_UI_LOCALE, timezone: DEFAULT_TIMEZONE }).catch(() => {});
-
-      // ④ 绑到账号配置
-      const cfg = loadConfig();
-      const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
-      // name：TikTok 用「01」这种纯序号（定时任务靠它），其它平台用环境名
-      const shortName = plat === 'tiktok' ? String(n).padStart(2, '0') : envName;
-      accounts.push({
-        name: shortName,
-        platform: plat,
-        bitEnvId: envName,
-        browserEnv: envName,
-        username: '',
-        region: '',
-      });
-      cfg.accounts = accounts;
-      await saveConfig(cfg);
-
-      addLog('success', `✅ 已新建环境 ${envName} 并绑定到 ${plat}，去「账号」页点登录`);
-      return { ok: true, env: envName, port, proxy };
+      addLog('info', `➕ 新建 ${plat} 环境 ${envName}（从 SK5 台账挑一条空闲出口）`);
+      const r = await createEnvCore({ name: envName, platform: plat }, { accountName });
+      if (!r.ok) {
+        addLog('warn', `⚠️ ${envName} 没建成：${r.message || '未知原因'}`);
+        return r;
+      }
+      const nodeLabel = r.exit && r.exit.host ? `${r.exit.host}:${r.exit.nodePort}` : '已分配';
+      addLog('success', `✅ 已新建环境 ${envName} 并绑定到 ${plat}（出口 ${nodeLabel}），去「账号」页点登录`);
+      return {
+        ok: true,
+        env: r.env,
+        port: r.port,
+        proxy: proxyUrl(r.port),
+        exit: r.exit,
+        assign: r.assign,
+      };
     } catch (e) {
       addLog('error', `新建 ${plat} 环境失败: ${e.message}`);
       return { ok: false, message: String(e.message || e) };
@@ -7563,6 +8345,129 @@ function setupIPC() {
       return null;
     }
   });
+
+  // ===== 凭据加密（2026-12-01）=====
+  // 为什么要「默认关」：用户口径一直是「明文可读、换机能带走」。加密是显式选择，
+  // 打开后 KEY 在数据目录之外（<dataDir>/../.xnow-key），拷走数据目录打不开；
+  // 换机走「导出凭据包（口令加密）」→ 新机器「导入」。
+  const SECRET_RELS = ['data/env-accounts.json', 'data/proxy-nodes.json'];
+  handle('secrets:status', async () => {
+    const files = SECRET_RELS.map((rel) => {
+      const abs = path.join(DATA_DIR, rel);
+      try {
+        const raw = fs.readFileSync(abs, 'utf8');
+        return { rel, exists: true, encrypted: isEncrypted(raw), bytes: raw.length };
+      } catch (_) {
+        return { rel, exists: false, encrypted: false, bytes: 0 };
+      }
+    });
+    return { ok: true, on: encryptionEnabled(DATA_DIR), keyPath: keyFile(DATA_DIR), files };
+  });
+  handle('secrets:setEncryption', async (_e, on) => {
+    const want = on === true;
+    if (!setEncryptionEnabled(DATA_DIR, want)) {
+      return { ok: false, message: '写不了加密开关标记（数据目录不可写？）' };
+    }
+    if (!want) {
+      addLog('warn', '🔓 凭据加密已关闭：之后新写入的凭据是明文（已经加密的旧文件仍能读，下次写入才变回明文）');
+      return { ok: true, on: false, migrated: 0 };
+    }
+    // 打开就立刻把现存明文重写成密文 —— 否则用户看不出任何变化，以为没生效
+    let migrated = 0;
+    const accountsAbs = path.join(DATA_DIR, 'data', 'env-accounts.json');
+    try {
+      if (fs.existsSync(accountsAbs)) {
+        const obj = readSecureJson(accountsAbs, null, { dataDir: DATA_DIR });
+        if (obj && typeof obj === 'object') { writeSecureJson(accountsAbs, obj, { dataDir: DATA_DIR }); migrated += 1; }
+      }
+    } catch (e) { addLog('warn', `账号凭据加密迁移失败：${e.message}`); }
+    try {
+      const nodesAbs = proxyEngine.nodesFile(DATA_DIR);
+      if (fs.existsSync(nodesAbs)) {
+        const doc = proxyEngine.readNodes(DATA_DIR);
+        if (doc && Array.isArray(doc.nodes) && doc.nodes.length) {
+          writeSecureJson(nodesAbs, doc, { dataDir: DATA_DIR });
+          migrated += 1;
+        }
+      }
+    } catch (e) { addLog('warn', `SK5 清单加密迁移失败：${e.message}`); }
+    addLog('success', `🔐 凭据加密已开启（本次加密了 ${migrated} 个文件）。密钥在 ${keyFile(DATA_DIR)}，换机请用「导出凭据包」`);
+    return { ok: true, on: true, migrated, keyPath: keyFile(DATA_DIR) };
+  });
+  handle('secrets:export', async (_e, password) => {
+    const pw = String(password || '');
+    if (pw.length < 6) return { ok: false, message: '口令至少 6 位 —— 这是以后在新机器上解开的唯一办法，别用 123456' };
+    const rels = ['data/env-accounts.json', 'data/proxy-nodes.json', 'config/user.json'];
+    const files = [];
+    for (const rel of rels) {
+      const abs = path.join(DATA_DIR, rel);
+      try {
+        if (!fs.existsSync(abs)) continue;
+        const obj = rel === 'data/proxy-nodes.json'
+          ? proxyEngine.readNodes(DATA_DIR)
+          : readSecureJson(abs, null, { dataDir: DATA_DIR });
+        if (obj == null) continue;
+        files.push({ rel, content: JSON.stringify(obj, null, 2) });
+      } catch (_) { /* 单个文件读不出不影响其它 */ }
+    }
+    if (!files.length) return { ok: false, message: '没有可导出的凭据（账号/SK5 都还是空的）' };
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出凭据包（这个文件用你设的口令加密）',
+      defaultPath: path.join(app.getPath('desktop'), `xnow-凭据-${new Date().toISOString().slice(0, 10)}.xnowsecrets`),
+      filters: [{ name: '凭据包', extensions: ['xnowsecrets'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    fs.writeFileSync(r.filePath, exportPlainBundle(files, pw));
+    addLog('success', `🔐 凭据包已导出（${files.length} 个文件，口令加密）：${r.filePath}`);
+    return { ok: true, file: r.filePath, count: files.length };
+  });
+  handle('secrets:import', async (_e, password) => {
+    const pw = String(password || '');
+    if (!pw) return { ok: false, message: '要填这个凭据包的口令' };
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const r = await dialog.showOpenDialog(win, {
+      title: '选择凭据包（.xnowsecrets）',
+      properties: ['openFile'],
+      filters: [{ name: '凭据包', extensions: ['xnowsecrets'] }],
+    });
+    if (r.canceled || !r.filePaths || !r.filePaths.length) return { ok: false, canceled: true };
+    let entries = [];
+    try {
+      entries = importPlainBundle(fs.readFileSync(r.filePaths[0]), pw);
+    } catch (e) {
+      return { ok: false, message: `打不开这个包：${e.message}（口令错了，或者文件被改过）` };
+    }
+    // importPlainBundle 的口径是「错口令不抛、返回空」（对用户来说要做的事一样），
+    // 所以这里必须补一句判断，否则用户看到的会是"包里没有内容"，以为文件坏了。
+    if (!Array.isArray(entries) || !entries.length) {
+      return { ok: false, message: '打不开这个包：口令不对，或者这个文件不是 XNOW 的凭据包（也可能被改过）' };
+    }
+    const written = [];
+    for (const it of entries || []) {
+      if (!it || !it.rel) continue;
+      const abs = path.join(DATA_DIR, it.rel);
+      let obj = null;
+      try { obj = JSON.parse(it.content); } catch (_) { continue; }
+      if (obj == null) continue;
+      try {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        if (SECRET_RELS.includes(it.rel.replace(/\\/g, '/')) && encryptionEnabled(DATA_DIR)) {
+          writeSecureJson(abs, obj, { dataDir: DATA_DIR });
+        } else {
+          writeFileAtomicSync(abs, JSON.stringify(obj, null, 2));
+        }
+        written.push(it.rel);
+      } catch (e) { addLog('warn', `导入 ${it.rel} 失败：${e.message}`); }
+    }
+    addLog(written.length ? 'success' : 'warn',
+      written.length ? `🔐 已导入 ${written.length} 个文件：${written.join('、')}（重开软件后生效）` : '凭据包里没有能导入的内容');
+    return { ok: written.length > 0, written };
+  });
+
+  // 首启体检（首页卡片）：一条一条说清「缺什么、点哪里补」
+  handle('health:check', async () => healthSnapshot());
+  handle('health:startKernel', async () => ensureKernelUp('用户点按钮'));
 
   // 手动推送日报到 TG
   handle('report:push', async (_event, targetDate) => {
@@ -7678,6 +8583,54 @@ function setupIPC() {
       return { ok: false, message: err.message };
     }
   });
+
+  /**
+   * 每天到点自动推日报（2026-12-01 审查 P1-4）。
+   * 定时任务那个子进程是「跑一轮就退」，所以这件事只能挂在主进程的常驻定时器上。
+   * 判断/文案/状态文件是 src/daily-report-push.js 的纯函数，这里只做接线。
+   */
+  const reportPushFile = () => path.join(DATA_DIR, 'data', 'daily-report-push.json');
+  function readReportPushState() {
+    try {
+      const fp = reportPushFile();
+      if (!fs.existsSync(fp)) return {};
+      return JSON.parse(fs.readFileSync(fp, 'utf8')) || {};
+    } catch (_) { return {}; }
+  }
+  function writeReportPushState(obj) {
+    try {
+      const fp = reportPushFile();
+      fs.mkdirSync(path.dirname(fp), { recursive: true });
+      writeJsonAtomicSync(fp, obj);
+    } catch (e) {
+      addLog('warn', `日报推送记录没写成：${e.message}`);
+    }
+  }
+  let reportPushTimer = null;
+  function startDailyReportPush() {
+    if (reportPushTimer) return;
+    reportPushTimer = setInterval(async () => {
+      try {
+        const cfg = loadConfig().dailyReport || {};
+        const prev = readReportPushState();
+        const r = shouldPush({ now: new Date(), cfg, lastPushAt: prev.lastPushAt, lastFailAt: prev.lastFailAt });
+        if (!r.push) return;
+        addLog('info', `📮 到点了，自动推日报（${r.reason}）`);
+        const res = await ACTIONS.get('report:push')?.(null, '');
+        const nowMs = Date.now();
+        const okPush = Boolean(res && res.ok !== false);
+        writeReportPushState(pushStateFile(prev, okPush ? { ok: true, at: nowMs } : { ok: false, at: nowMs }).obj);
+        if (okPush) addLog('success', '📮 日报已自动推送');
+        else addLog('warn', `📮 日报自动推送没成：${(res && res.message) || '未知原因'}（${r.reason}）`);
+      } catch (e) {
+        addLog('warn', `📮 日报自动推送异常：${e?.message || e}`);
+      }
+    }, 60000);
+    // unref：别为了一个每分钟的判断拖住进程退出
+    if (reportPushTimer.unref) reportPushTimer.unref();
+    addLog('info', '📮 日报自动推送已就绪（每分钟看一次是否到点；去「日报」页开开关）');
+  }
+  startDailyReportPush();
 
   // === 自动更新 ===
   ipcMain.handle('update:check', () => {
@@ -8025,7 +8978,26 @@ function startBackgroundWatchdog() {
     } catch { on = true; }
     if (!on) return;   // 后台模式关 = 一律不动窗口
 
-
+    /**
+     * 发布/采集任务在跑时**绝不允许** park（2026-12-01 实测事故，代价一整轮失败）。
+     *
+     * 事故链：12:53:32 视频上传成功 → 12:53:34 本看门狗把 TK06 窗口挪到屏幕外 →
+     * 12:53:37 起页面通道连续 14 次「没响应 → 已 reload」→ 13:00:54 上传 3 分钟超时 → 整轮失败。
+     * 12:53:24 引擎明明打了「👁️ 这个任务需要你看着」，看门狗完全没看。
+     *
+     * 判据用跨进程锁 `data/run.lock` 的 kind：
+     *   · `warmup`  —— 养号，本来就该在屏幕外，照常 park
+     *   · `job` / `publish` / `collect` —— 都要看得见页面，保持窗口在原位
+     * 锁已 stale（进程死了 / 心跳过期）→ canTakeOver 判可接管 → 照常 park，不会永久卡住。
+     */
+    try {
+      const lockFile = runLock.lockFile(DATA_DIR);
+      const held = runLock.readLock(lockFile);
+      if (held && held.kind && held.kind !== 'warmup') {
+        const verdict = runLock.canTakeOver(held, { selfPid: process.pid });
+        if (!verdict.take) return;   // 有活任务占着锁且不是养号 → 窗口必须留在屏幕上
+      }
+    } catch { /* 锁读不到就按开关办事，不能因为读锁失败就不 park */ }
 
     bgWatchdogBusy = true;
     const script = app.isPackaged
@@ -8299,7 +9271,19 @@ function markInterruptedRuns() {
       logFile,
     });
     writeRunRecord(runsDir, record);
-    addLog('warning', `⏸️ 上一轮「${job.label || hit.label}」（${hit.at} 开始）被中断（应用重启）—— 已记为 interrupted，不是任务失败`);
+    const label = job.label || hit.label;
+    addLog('warning', `⏸️ 上一轮「${label}」（${hit.at} 开始）被中断（应用重启）—— 已记为 interrupted，不是任务失败`);
+    /**
+     * 2026-12-01 真机漏：这行还必须落进 **scheduler 日志**。
+     * 首页「任务表」的「执行中」判定是 `schedule-plan-live.js#detectRunningRound`，
+     * 它只读 scheduler 日志；`addLog` 写的是 app 日志。两边错位 → 批量跑到
+     * 账号 07（7/11）被掐死那次，界面从 13:03 一直挂「执行中 · 11:58 开始」，
+     * 期间 14:57、19:19 两次重启都收不掉。写进去之后下次启动
+     * `detectRunningRound` 返回 null → `detectInterruptedRun` 自然也返回 null → 不会重复写。
+     */
+    try {
+      fs.appendFileSync(logFile, `${buildInterruptLine({ label, at: hit.at })}\r\n`, 'utf8');
+    } catch (_) { /* 日志追加失败不影响记录本身 */ }
     return record;
   } catch (e) {
     addLog('warning', `⚠️ 中断检测跳过：${e.message}`);
@@ -8637,6 +9621,8 @@ app.whenReady().then(async () => {
   createWindow();
   await createTray();
   startFoxProfileGuard();
+  // 内核没开就拉一次（guard 只保活，不负责启动）；失败只记日志，不挡软件可用
+  ensureKernelUp('应用启动').catch((e) => addLog('warning', `内核自启动跳过：${e?.message || e}`));
   initUpdater(mainWindow);
   autoBackup();
   autoBackupSecrets();

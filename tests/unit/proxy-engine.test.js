@@ -18,10 +18,11 @@ import {
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'xnowpost-engine-'));
 
-test('端口池固定 1080–1109（一条环境一条，永不复用）', () => {
-  assert.equal(ENGINE_PORTS.length, 30);
+test('端口池固定 1080–1207（一条环境一条，永不复用）', () => {
+  // 2026-11-30 扩池 30 → 128（用户口径「账号上限可能几十个，可能 99+」）
+  assert.equal(ENGINE_PORTS.length, 128);
   assert.equal(ENGINE_PORTS[0], 1080);
-  assert.equal(ENGINE_PORTS[29], 1109);
+  assert.equal(ENGINE_PORTS[127], 1207);
 });
 
 test('内置内核路径：安装包 / 开发仓库 / 环境变量三种都能找到', () => {

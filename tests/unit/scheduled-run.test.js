@@ -431,3 +431,17 @@ test('pruneRunRecords：删 7 天前的记录，7 天内一个不动；days<=0 �
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('buildRunRecord：deferred 只在为 true 时落盘（P1-8，老记录不多出 false 字段）', () => {
+  const base = { job: { id: 9 }, result: 'skipped', reason: '等锁超时' };
+  const deferred = buildRunRecord({ ...base, deferred: true });
+  assert.equal(deferred.deferred, true);
+  // catch-up 靠这个字段判断「今天其实没跑」
+  assert.equal(deferred.result, 'skipped');
+
+  const normal = buildRunRecord(base);
+  assert.ok(!('deferred' in normal), '普通记录不该凭空多一个 deferred 键');
+
+  const explicitFalse = buildRunRecord({ ...base, deferred: false });
+  assert.ok(!('deferred' in explicitFalse), 'deferred:false 也不写');
+});

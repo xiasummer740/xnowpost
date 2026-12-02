@@ -9,11 +9,13 @@ const outbound = {
   streamSettings: { network: 'tcp', security: 'none' },
 };
 
-test('默认开 30 条 socks 入口（1080–1109），每个环境一条', () => {
+test('默认开 128 条 socks 入口（1080–1207），每个环境一条', () => {
+  // 2026-11-30 扩池：原来 30 条（1080–1109），用户要做 99+ 环境 → 扩到 128 条。
+  // ⚠️ 端口只是入口，真正限环境数的是 SK5 条数（见 assign.js 的 nodeCount 校验）。
   const c = buildXrayConfig({ outbound });
-  assert.equal(c.inbounds.length, 30);
+  assert.equal(c.inbounds.length, 128);
   assert.equal(c.inbounds[0].port, 1080);
-  assert.equal(c.inbounds[29].port, 1109);
+  assert.equal(c.inbounds[127].port, 1207);
   assert.deepEqual(
     c.inbounds.map((i) => i.port),
     DEFAULT_PORTS,
@@ -116,6 +118,35 @@ test('多节点：台账越界/非法端口退回 0 号节点，不让环境悄�
   assert.deepEqual(bound, { 'socks-1080': 'proxy-0', 'socks-1081': 'proxy-0' });
 });
 
+test('多节点：台账压根没提的端口走 block，不跟别人共用 0 号出口（P0-A6）', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2)],
+    ports: [1080, 1081, 1082],
+    slots: [{ port: 1080, nodeIndex: 1 }],
+  });
+  const map = {};
+  for (const r of c.routing.rules.slice(1, 4)) map[r.inboundTag[0]] = r.outboundTag;
+  assert.deepEqual(map, {
+    'socks-1080': 'proxy-1',
+    'socks-1081': 'block',
+    'socks-1082': 'block',
+  });
+  // 界面靠 unassigned 提示「少分配了一个环境」，语义不能变
+  assert.deepEqual(c.unassigned, [1081, 1082]);
+});
+
+test('多节点：台账提了但配错的端口仍走 proxy-0（坏得别太狠，且会被 unassigned 列出）', () => {
+  const c = buildMultiXrayConfig({
+    outbounds: [sk5(1), sk5(2)],
+    ports: [1080, 1081],
+    slots: [{ port: 1081, nodeIndex: 99 }],
+  });
+  const map = {};
+  for (const r of c.routing.rules.slice(1, 3)) map[r.inboundTag[0]] = r.outboundTag;
+  assert.deepEqual(map, { 'socks-1080': 'block', 'socks-1081': 'proxy-0' });
+  assert.deepEqual(c.unassigned, [1080, 1081]);
+});
+
 test('多节点：没有节点清单 / 没有端口都明确报错', () => {
   assert.throws(() => buildMultiXrayConfig({ outbounds: [], ports: [1080] }), /清单为空/);
   assert.throws(() => buildMultiXrayConfig({ outbounds: [sk5(1)], ports: [] }), /端口/);
@@ -129,7 +160,7 @@ test('多节点：原始出站不被就地改 tag', () => {
   assert.ok(!JSON.stringify(c).includes('geoip:'));
 });
 
-test('多节点：没绑定节点的端口会进 unassigned（会兜底共用 0 号，必须报出来）', () => {
+test('多节点：没绑定节点的端口会进 unassigned，且走 block（不再兜底共用 0 号）', () => {
   const c = buildMultiXrayConfig({
     outbounds: [sk5(1), sk5(2)],
     ports: [1080, 1081, 1082],
@@ -139,9 +170,12 @@ test('多节点：没绑定节点的端口会进 unassigned（会兜底共用 0 
   // 绑上的那个照旧用指定节点
   const rule = c.routing.rules.find((r) => r.inboundTag && r.inboundTag[0] === 'socks-1080');
   assert.equal(rule.outboundTag, 'proxy-1');
-  // 没绑的确实兜底到 0 号
+  // 没绑的走 block。
+  // 2026-12-02 审查 P0-A6：原来这里断言的是「兜底到 proxy-0」—— 那正是 bug 本身：
+  // 128 端口里没分配的 106 个全部指向 0 号节点的同一个出口 IP，谁用了就和别人撞车，
+  // 且撞了看不出来。现在改成黑洞，坏得明显。
   const fallback = c.routing.rules.find((r) => r.inboundTag && r.inboundTag[0] === 'socks-1081');
-  assert.equal(fallback.outboundTag, 'proxy-0');
+  assert.equal(fallback.outboundTag, 'block');
 });
 
 test('多节点：全部分配时 unassigned 为空数组', () => {

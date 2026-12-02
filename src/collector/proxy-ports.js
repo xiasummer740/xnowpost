@@ -17,14 +17,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+// 内核安装根目录统一解析（2026-12-01 审查 P0-1：不再写死 E:/software）
+import { resolveFoxHome } from '../paths.js';
 
 export const FIRST_PORT = 1090;
 export const RELAY_CONFIG =
-  process.env.FOXPROFILE_RELAY_CONFIG || 'E:/software/FoxProfile/relay_config.10ports.json';
+  process.env.FOXPROFILE_RELAY_CONFIG || path.join(resolveFoxHome(), 'relay_config.10ports.json');
 export const RELAY_PY =
-  process.env.FOXPROFILE_RELAY_PY || 'E:/software/FoxProfile/.venv/Scripts/pythonw.exe';
+  process.env.FOXPROFILE_RELAY_PY || path.join(resolveFoxHome(), '.venv', 'Scripts', 'pythonw.exe');
 export const RELAY_SCRIPT =
-  process.env.FOXPROFILE_RELAY_SCRIPT || 'E:/software/FoxProfile/proxy_relay.py';
+  process.env.FOXPROFILE_RELAY_SCRIPT || path.join(resolveFoxHome(), 'proxy_relay.py');
 
 /** 从 relay 配置的 `listen`（形如 `127.0.0.1:1080`，没有 scheme）里取端口。 */
 export function listenPort(s) {

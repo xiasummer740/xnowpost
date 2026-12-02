@@ -15,11 +15,21 @@ import {
   createDeadline, assertBudget, budgetedWait, envBudgetMs,
   BudgetExceededError, MIN_RETRY_BUDGET_MS,
 } from './waits.js';
+// 拟人化：间隔带抖动、落点不踩正中、鼠标分段移动（固定节奏是行为指纹）
+import { humanPause, jitterPoint, mouseGlide } from './humanize.js';
+// 风控停手：命中即不可重试，交给调度器熔断 / 人工
+import { assertNoRisk, WindControlError } from './risk-guard.js';
 
 /**
  * 判断错误是否为可重试类型（网络/环境/超时等临时故障）
  */
 export function isRetryableError(err) {
+  /**
+   * 平台风控（要验证 / 限流 / 停用）→ **一律不重试**。
+   * 风控是阶梯式的：现在是「要验证」，重试几次就变成 rate-limit，再敲就是 suspended，
+   * 那一步不可逆。停手交给调度器熔断 / 人工过一次验证，号还能救回来。
+   */
+  if (err instanceof WindControlError || err?.name === 'WindControlError') return false;
   // 预算耗尽 → 绝不能重试：再跑一轮只会又被宿主超时杀掉
   if (err instanceof BudgetExceededError || err?.name === 'BudgetExceededError') return false;
   // 已经点过发布按钮 → 绝不能重试：重试 = 重新上传，可能重复发布
@@ -107,6 +117,10 @@ async function publishWithRetry(options, attempt = 1, maxRetries = 3) {
   try {
     return await publishToTikTokCore(options);
   } catch (err) {
+    // 风控命中：只喊一声就走人（这行日志是给人工看的，说明为什么这轮不重试）
+    if (err instanceof WindControlError || err?.name === 'WindControlError') {
+      console.log(`  ⛔ 触发风控（${err.kind || 'unknown'}）：不重试，已交给人工/熔断`);
+    }
     const isRetryable = isRetryableError(err);
     if (attempt <= maxRetries && isRetryable) {
       const deadline = options.deadline;
@@ -503,7 +517,7 @@ async function publishToTikTokCore(options) {
       throw new Error('TikTok 未登录，请在浏览器里先登录 TikTok');
     }
 
-    await page.waitForTimeout(3000);
+    await humanPause(page, 3000);
 
     // 处理未保存草稿弹窗："过往编辑的视频未保存。继续编辑？" → 点"放弃"重新开始
     //
@@ -516,7 +530,7 @@ async function publishToTikTokCore(options) {
       if (await discardBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
         await discardBtn.click();
         console.log('  🗑️ 丢弃未保存的草稿');
-        await page.waitForTimeout(1500);
+        await humanPause(page, 1500);
         // 点完横幅的「放弃」TikTok 还会弹一层「Discard this post?」（Not now / Discard）。
         // 用户口径（2026-10-19）：「里面是草稿就该点 Discard，点 Not now 等于没丢弃，下次还会弹」。
         // ⚠️ 此刻**还没有**上传我们的视频/文案，Discard 丢的是上一轮留下的旧草稿，所以是安全的；
@@ -538,7 +552,7 @@ async function publishToTikTokCore(options) {
           const again = await handleDialogs(page, { sessionPath, tag: 'draft-discard-fallback' }).catch(() => null);
           if (again && again.total) console.log('  ⚠️ Discard 没点成，改用 Not now 收掉（旧草稿会留着，下次还会弹）');
         }
-        await page.waitForTimeout(1200);
+        await humanPause(page, 1200);
       }
     } catch (_) {
       /* 草稿弹窗处理失败不影响主流程（下面上传步骤还会再清一遍） */
@@ -677,7 +691,7 @@ async function publishToTikTokCore(options) {
           const btn = page.locator(`button:has-text("${text}")`).first();
           if (await btn.isVisible({ timeout: 300 }).catch(() => false)) {
             await btn.click(); clicked = true;
-            await page.waitForTimeout(300); break;
+            await humanPause(page, 300); break;
           }
         } catch (_) {}
       }
@@ -690,12 +704,12 @@ async function publishToTikTokCore(options) {
           // 只有"真的点掉了"才算有进展；blocked / no-match（签名误报）不算，
           // 否则这个循环会空转 10 轮、日志刷屏
           const acted = (r.actions || []).some((a) => a.kind === 'clicked' || a.kind === 'unknown-dismissed');
-          if (acted) { clicked = true; await page.waitForTimeout(300); }
+          if (acted) { clicked = true; await humanPause(page, 300); }
         } catch (_) {}
       }
       if (!clicked) break;
     }
-    await page.waitForTimeout(500);
+    await humanPause(page, 500);
 
     // 2. 展开 "显示更多" / "Show more" — 用 BrowserTracer 追踪
     await trace.step('展开显示更多', async () => {
@@ -715,7 +729,7 @@ async function publishToTikTokCore(options) {
           });
         }
       }
-      await page.waitForTimeout(1500);
+      await humanPause(page, 1500);
 
       // 保存展开后的 HTML 备用
       const html = await page.evaluate(() => document.body.innerHTML);
@@ -766,7 +780,7 @@ async function publishToTikTokCore(options) {
       //    接着白跑 force click(3s) + input.click(2s) 两个必失败的策略（每轮实测多花 6~8 秒）
       let r1 = '';
       for (let k = 0; k < 6; k++) {
-        await page.waitForTimeout(500);
+        await humanPause(page, 500);
         r1 = await page.evaluate(() => {
           const c = document.querySelector('[data-e2e="aigc_container"] .Switch__content');
           return c ? c.getAttribute('aria-checked') : 'no-element';
@@ -800,7 +814,7 @@ async function publishToTikTokCore(options) {
         }
         return 'force-set';
       });
-      await page.waitForTimeout(400);
+      await humanPause(page, 400);
       {
         const after = await page.evaluate(() => {
           const c = document.querySelector('[data-e2e="aigc_container"] .Switch__content');
@@ -813,7 +827,7 @@ async function publishToTikTokCore(options) {
       console.log('  ⚠️ JS 置位未生效，尝试 force click...');
       try {
         await content.click({ force: true, timeout: 3000 });
-        await page.waitForTimeout(500);
+        await humanPause(page, 500);
         let after = await content.getAttribute('aria-checked').catch(() => '');
         if (after === 'true') { console.log('  ✅ AI 开关已打开 (force click)'); return; }
       } catch (_) {}
@@ -827,7 +841,7 @@ async function publishToTikTokCore(options) {
           // ⚠️ 这一步必须包 try/catch：浏览器内核代理的 click 对不可见元素会直接抛
           //    `Locator.click: Element is not visible`（2026-10-18 20:38 实测把整步 trace 打成失败）
           await input.click({ force: true, timeout: 2000 });
-          await page.waitForTimeout(500);
+          await humanPause(page, 500);
           let after = await content.getAttribute('aria-checked').catch(() => '');
           if (after === 'true') { console.log('  ✅ AI 开关已打开 (input click)'); return; }
         }
@@ -858,7 +872,7 @@ async function publishToTikTokCore(options) {
         return 'retried';
       });
       if (aiState === 'retried') {
-        await page.waitForTimeout(600);
+        await humanPause(page, 600);
         const after = await page.evaluate(() => {
           const c = document.querySelector('[data-e2e="aigc_container"] .Switch__content');
           return c ? c.getAttribute('aria-checked') : 'no-element';
@@ -892,8 +906,16 @@ async function publishToTikTokCore(options) {
         // 所以先用剪贴板粘贴，再用页面上的「已用字符数 x/4000」校验，失败才退回慢速输入。
         const { pasteCaption, typeCaptionSlowly } = await import('./clipboard.js');
         let result = await pasteCaption(page, fullText);
+        // 2026-12-01 改：剪贴板偶尔被安全软件静默拦一次（21:11 TK06 实测 chars 0/268）。
+        // 隔 2 秒重试一次通常就成；慢速分段输入在页面卡顿（那会儿正连续 reload）
+        // 时同样填不进去，所以先给剪贴板第二次机会，再降级。
         if (!result.ok) {
-          console.log(`  ⚠️ 剪贴板粘贴不完整 (${result.chars}/${result.want})，改慢速分段输入`);
+          console.log(`  ⚠️ 剪贴板粘贴不完整 (${result.chars}/${result.want})，2 秒后重试一次`);
+          await new Promise((r) => setTimeout(r, 2000));
+          result = await pasteCaption(page, fullText);
+        }
+        if (!result.ok) {
+          console.log(`  ⚠️ 剪贴板仍不完整 (${result.chars}/${result.want})，改慢速分段输入`);
           result = await typeCaptionSlowly(page, fullText);
         }
         if (result.ok) {
@@ -920,7 +942,7 @@ async function publishToTikTokCore(options) {
         }).catch(() => false);
         if (hadSuggestion) {
           await page.keyboard.press('Escape');
-          await page.waitForTimeout(300);
+          await humanPause(page, 300);
         }
         await handleDialogs(page, { sessionPath, tag: 'after-title' });
       } catch (_) {}
@@ -1087,6 +1109,16 @@ async function publishToTikTokCore(options) {
       return '';
     }
 
+    /**
+     * 🛑 上传已完成、还没点 Post —— 这里是唯一该看风控的时机。
+     * 命中就抛 WindControlError（不 catch）：`publishWithRetry` 会判它不可重试直接收尾。
+     *
+     * ⚠️ 必须放在主干上、**不能放进下面 `trace.step` 的回调里**：`trace.step` 会吞掉回调抛的
+     * 异常（见 debug-trace.js 的 try/catch）—— 放进去的话风控错误会被吞成「主选择器点击失败」，
+     * 接着走兜底再点一次 Post，等于在平台已经要求验证的时候再敲一遍。
+     */
+    await assertNoRisk(page);
+
     let posted = false;
     const postStep = await trace.step('点击发布按钮', async () => {
       // 优先用精确的 data-e2e（从 DOM 分析确认）
@@ -1172,7 +1204,7 @@ async function publishToTikTokCore(options) {
           const el = document.querySelector(sel);
           if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'instant' });
         }, '[data-e2e="post_video_button"]').catch(() => {});
-        await page.waitForTimeout(600);
+        await humanPause(page, 600);
 
         const box = await page.evaluate((sel) => {
           const el = document.querySelector(sel);
@@ -1185,7 +1217,10 @@ async function publishToTikTokCore(options) {
         if (inView) {
           console.log('  🖱️ Post 已在视口内 → 按坐标点击（不滚动页面）');
           if (sense) await sense.shot('post-click');
-          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          // 拟人化：落点抖 ±8px + 鼠标分段走过去（直跳正中是最容易抓的指纹）
+          const p = jitterPoint(box.x + box.width / 2, box.y + box.height / 2);
+          await mouseGlide(page, p.x, p.y);
+          await page.mouse.click(p.x, p.y);
         } else {
           console.log(`  🖱️ 滚动后 Post 仍不在视口内（box=${box ? `${Math.round(box.x)},${Math.round(box.y)}` : 'null'}）→ 尝试 JS 点击`);
           await page.evaluate((sel) => {
@@ -1223,7 +1258,10 @@ async function publishToTikTokCore(options) {
             if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
           }, BTN_SELECTOR).catch(() => {});
           if (box && Number.isFinite(box.x)) {
-            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2).catch(() => {});
+            // 兜底点击也带抖动：这里的落点同样是「按钮几何中心」
+            const p = jitterPoint(box.x + box.width / 2, box.y + box.height / 2);
+            await mouseGlide(page, p.x, p.y);
+            await page.mouse.click(p.x, p.y).catch(() => {});
           }
         }
       }
@@ -1238,7 +1276,7 @@ async function publishToTikTokCore(options) {
         const el = document.querySelector(sel);
         if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
       }, BTN_SELECTOR).catch(() => {});
-      await page.waitForTimeout(500);
+      await humanPause(page, 500);
 
       postedYet = true;
       posted = true;
@@ -1275,6 +1313,13 @@ async function publishToTikTokCore(options) {
           const dd = await btn.getAttribute('data-disabled').catch(() => null);
           const ad = await btn.getAttribute('aria-disabled').catch(() => null);
           if (dd === 'true' || ad === 'true') continue;
+          // 2026-12-02 审查 P1-7：**先写标记、再点**。
+          // 原来是「点完再写」（L1345），中间隔着 setDialogPolicy/return，窗口有几百毫秒到几秒。
+          // 万一进程正好在这一瞬被宿主超时杀掉，.published 没落盘 → 下一轮 scanUnpublished
+          // 把同一条再发一遍（点出去收不回来）。
+          // 反过来「先写后点」的最坏情况是：标记写了、按钮却没点成 → 内容被跳过。
+          // 对发布来说，**漏发（老板能在日志里看见）远好过重发（号可能因此被限）**。
+          markPublishedNow('pre-click-fallback');
           await btn.click();
           postedYet = true;
           posted = true;
@@ -1284,6 +1329,8 @@ async function publishToTikTokCore(options) {
         }
         // 终极 fallback: evaluate JS 找按钮
         // ⚠️ 必须返回「是否真的点到」，否则会误判为发布成功
+        // 2026-12-02 审查 P1-7：同样先写标记再点（理由见上面候选选择器分支）。
+        markPublishedNow('pre-click-js-fallback');
         const clickedByJs = await page.evaluate(() => {
           const btns = Array.from(document.querySelectorAll('button'))
             .filter(b => b.offsetWidth > 0 && !b.disabled && b.textContent.toLowerCase().includes('post'));

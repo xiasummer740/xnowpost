@@ -15,6 +15,8 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+// 内核数据目录统一解析（2026-12-01 审查 P0-1：不再写死 E:/software）
+import { resolveFoxDataDir } from './paths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -58,7 +60,7 @@ export function platformFromEnvName(env) {
 
 /** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 export function foxDataDir() {
-  return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
+  return resolveFoxDataDir();
 }
 
 /** 某环境的 cookie 库路径 */

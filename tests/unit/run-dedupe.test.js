@@ -65,8 +65,13 @@ test('jobIdFromRunFile 认得调度器写的轮次文件名，坏名字返回 nu
   assert.equal(jobIdFromRunFile('2026-11-18-1737-27.json'), 27);
   assert.equal(jobIdFromRunFile('2026-11-18-0853-3.json'), 3);
   assert.equal(jobIdFromRunFile('2026-11-18-1737-999.json'), 999);
-  // id 只到三位（src/job-ids.js 的规则：1~999、永不越过四位数），四位的不认
-  assert.equal(jobIdFromRunFile('2026-11-18-1737-1000.json'), null);
+  // 约定是 1~999（src/job-ids.js:22 MAX_JOB_ID），运行时 reconcileJobIds 会把超界的
+  // 旧时间戳 id 重发号，所以正常不会出现四位。
+  // 2026-12-02 审查 P2-18：正则从 (\d{1,3}) 放宽成 (\d+)。理由是一旦出现认不出的 id，
+  // 后果是「重启后当天可以再跑一轮」（发布类 = 重复上传），而这个函数是最后一道守卫，
+  // 不值得为「本不该出现」的情况留一个静默失效的口子。
+  assert.equal(jobIdFromRunFile('2026-11-18-1737-1000.json'), 1000);
+  assert.equal(jobIdFromRunFile('2026-11-18-1737-1783852240727.json'), 1783852240727);
   assert.equal(jobIdFromRunFile('2026-11-18-1737-batch.json'), null);
   assert.equal(jobIdFromRunFile('notes.json'), null);
   assert.equal(jobIdFromRunFile(''), null);

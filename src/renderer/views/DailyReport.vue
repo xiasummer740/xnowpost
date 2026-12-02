@@ -23,6 +23,24 @@
       </div>
     </div>
 
+    <!-- 每天自动推日报（2026-12-01 审查 P1-4）：以前只有手动点「推送 TG」，
+         人一忙就忘了，或者软件开着但没人推。主进程每分钟看一次是否到点。 -->
+    <div class="auto-push">
+      <label class="ap-switch">
+        <input type="checkbox" :checked="autoPushEnabled" @change="onToggleAutoPush($event)" />
+        <span>每天自动把日报推到 Telegram</span>
+      </label>
+      <input
+        class="ap-time"
+        type="time"
+        :value="autoPushTime"
+        :disabled="!autoPushEnabled"
+        @change="onChangeAutoPushTime($event)"
+      />
+      <span class="ap-hint">{{ autoPushHint }}</span>
+      <span v-if="autoPushErr" class="ap-err">{{ autoPushErr }}</span>
+    </div>
+
     <!-- 采集结果提示：这一页显示的是"某天的数据"，当天到底采到没有必须说清楚 -->
     <div v-if="collectWarn" class="collect-warn" :class="collectWarn.tone">
       <span class="cw-icon">{{ collectWarn.tone === 'bad' ? '⚠️' : 'ℹ️' }}</span>
@@ -201,6 +219,56 @@ import { PLATFORM_EMOJI as platformEmoji, PLATFORM_NAMES as platformNames, METRI
 
 const loading = ref(true)
 const data = ref(null)
+
+// ===== 每天自动推日报（2026-12-01）=====
+// 判断逻辑在主进程（src/daily-report-push.js），这里只是开关 + 时间。
+// saveConfig 是整份覆盖，所以必须先读全量再改 dailyReport 一项，别把别的配置抹了。
+const autoPushEnabled = ref(false)
+const autoPushTime = ref('22:30')
+const autoPushErr = ref('')
+const autoPushHint = computed(() => {
+  if (typeof window === 'undefined' || !window.xnowpost) return '浏览器预览模式：开关不生效'
+  if (!autoPushEnabled.value) return '关着：要自己点「📤 推送 TG」'
+  return `开着：每天 ${autoPushTime.value} 自动推（软件要一直开着，电脑别关机）`
+})
+
+async function loadAutoPush() {
+  const api = window.xnowpost
+  if (!api || typeof api.getConfig !== 'function') return
+  try {
+    const cfg = (await api.getConfig()) || {}
+    const d = cfg.dailyReport || {}
+    autoPushEnabled.value = d.enabled === true
+    autoPushTime.value = (typeof d.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(d.time)) ? d.time : '22:30'
+  } catch (e) {
+    autoPushErr.value = `读不到配置：${(e && e.message) || e}`
+  }
+}
+
+async function saveAutoPush() {
+  const api = window.xnowpost
+  if (!api || typeof api.saveConfig !== 'function') return
+  autoPushErr.value = ''
+  try {
+    const cfg = (await api.getConfig()) || {}
+    cfg.dailyReport = { ...(cfg.dailyReport || {}), enabled: autoPushEnabled.value === true, time: autoPushTime.value || '22:30' }
+    const r = await api.saveConfig(cfg)
+    if (r && r.ok === false) autoPushErr.value = r.message || '保存失败'
+  } catch (e) {
+    autoPushErr.value = `保存失败：${(e && e.message) || e}`
+  }
+}
+
+function onToggleAutoPush(ev) {
+  autoPushEnabled.value = Boolean(ev && ev.target && ev.target.checked)
+  saveAutoPush()
+}
+
+function onChangeAutoPushTime(ev) {
+  const v = String((ev && ev.target && ev.target.value) || '')
+  if (/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) autoPushTime.value = v
+  saveAutoPush()
+}
 const curIdx = ref(0)
 const pushing = ref(false)
 
@@ -609,6 +677,12 @@ async function load(date, force = false) {
       loading.value = false
       return
     }
+    // 2026-12-01：浏览器预览（没有 preload 桥）时别抛 undefined 报错，按「没有数据」处理
+    if (!window.xnowpost || typeof window.xnowpost.getDailyReport !== 'function') {
+      data.value = null
+      loading.value = false
+      return
+    }
     const r = await window.xnowpost.getDailyReport(date)
     data.value = r
     if (r) {
@@ -661,12 +735,28 @@ async function handleExport() {
 
 // 初始化：日报 + 趋势（趋势原先定义了 loadTrend 却从未调用，图表永远不显示）
 onMounted(() => {
+  loadAutoPush()    // 自动推日报的开关状态
   load()
   loadTrend(trendDays.value)
 })
 </script>
 
 <style scoped>
+/* 每天自动推日报（2026-12-01） */
+.auto-push {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; margin: 8px 0 12px; font-size: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+}
+.ap-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.ap-time {
+  background: rgba(255, 255, 255, 0.07); color: inherit; border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px; padding: 3px 6px; font-size: 13px;
+}
+.ap-time:disabled { opacity: 0.5; }
+.ap-hint { color: #9aa4b2; }
+.ap-err { color: #ff7b7b; }
 /* =============================================
    数据日报 — 仪表盘风格 v2
    ============================================= */

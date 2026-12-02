@@ -15,6 +15,9 @@
  * 这样日志里是「点了 + 生效了」，而不是「点了（不知道有没有用）」。
  */
 
+/** 拟人化：落点抖 ±8px、鼠标分段移动（固定节奏 + 正中点击是行为指纹） */
+import { jitterPoint, mouseGlide } from './humanize.js';
+
 /** 页面内：找一个可点的目标（返回最内层、可命中的那个） */
 const FIND_TARGET = ({ labels, avoid, exact }) => {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -82,7 +85,10 @@ export async function clickLabel(page, labels, { verified = null, timeoutMs = 15
   const target = await page.evaluate(FIND_TARGET, { labels, avoid, exact }).catch(() => null);
   if (!target) return { clicked: false, why: `页面上找不到可点的「${labels.join('/')}」` };
 
-  await page.mouse.click(target.cx, target.cy);
+  // 拟人化：落点抖 ±8px + 鼠标分 3~4 段走过去，再点（直跳正中是最容易抓的指纹）
+  const p = jitterPoint(target.cx, target.cy);
+  await mouseGlide(page, p.x, p.y);
+  await page.mouse.click(p.x, p.y);
 
   if (!verified) {
     log(`  🖱️ 点了「${target.label}」(${target.cx},${target.cy})`);

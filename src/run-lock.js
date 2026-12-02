@@ -154,9 +154,41 @@ export function tryAcquire(file, { kind = 'job', pid = process.pid, fsImpl = fs,
   return { ok: true, lock };
 }
 
-export function beat(file, { pid = process.pid, fsImpl = fs, nowMs = Date.now() } = {}) {
+/**
+ * 心跳（续约）。返回 true = 已续上。
+ *
+ * 2026-12-01 实测故障：`data/run.lock` 变成 **146 字节全 0x00**（应用被强杀时 NTFS 留下的空洞），
+ * `readLock()` 解析失败返回 null，于是 beat 每次都静默 `return false` —— 调度器进程（pid 8716）
+ * 明明活着，beatAt 却停在 5 小时前，锁形同死锁，日志里一个字都没有。
+ *
+ * 现在：文件还在、但**内容不可解析**时，持锁进程用自己知道的 pid/kind 把锁重建回来。
+ * 这不会去抢别人的有效锁 —— 别人的有效锁 `readLock()` 能正常解析，走下面常规分支。
+ */
+export function beat(file, { pid = process.pid, kind = 'job', fsImpl = fs, nowMs = Date.now() } = {}) {
   const cur = readLock(file, fsImpl);
-  if (!cur || Number(cur.pid) !== Number(pid)) return false;
+  if (!cur) {
+    let exists = false;
+    try { exists = fsImpl.existsSync(file); } catch { exists = false; }
+    if (!exists) return false;   // 锁已被正常释放，不复活
+    try {
+      const now = new Date(nowMs).toISOString();
+      const lock = {
+        pid: Number(pid),
+        kind: String(kind || 'job'),
+        startedAt: now,
+        beatAt: now,
+        host: (() => { try { return os.hostname(); } catch { return ''; } })(),
+        repaired: 'unreadable-lock',   // 让日志/排查能看出这是自愈重建的
+      };
+      const tmp = `${file}.${pid}.repair.tmp`;
+      fsImpl.writeFileSync(tmp, JSON.stringify(lock, null, 2));
+      fsImpl.renameSync(tmp, file);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (Number(cur.pid) !== Number(pid)) return false;
   try {
     /**
      * 心跳也必须**原子写**（2026-11-29 修）：原来直接 `writeJsonSync(file, …)` 覆盖原文件，

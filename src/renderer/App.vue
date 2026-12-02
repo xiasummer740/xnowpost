@@ -1,6 +1,6 @@
 <template>
   <!-- 非桌面环境遮罩 -->
-  <div v-if="!isElectron" class="electron-required">
+  <div v-if="!isElectron && !previewMode" class="electron-required">
     <div class="er-card">
       <div class="er-icon">
         <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -15,6 +15,8 @@
         <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20 4v4h-4" /></svg>
         重试检测
       </button>
+      <!-- 2026-12-01：给「只想先看看界面长什么样」的人一条路（也用于界面自动化验收） -->
+      <button class="x-btn er-preview" @click="previewMode = true">仅预览界面（看不到数据）</button>
     </div>
   </div>
 
@@ -42,6 +44,10 @@
           <router-link to="/accounts" class="nav-item" :class="{ active: $route.path === '/accounts' }">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>
             账号
+          </router-link>
+          <router-link to="/accounts-library" class="nav-item" :class="{ active: $route.path === '/accounts-library' }">
+            <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z" /><path d="M8 4v16M4 8h4M4 12h4M4 16h4" /></svg>
+            账号库
           </router-link>
           <router-link to="/schedule" class="nav-item" :class="{ active: $route.path === '/schedule' }">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></svg>
@@ -234,6 +240,12 @@ onMounted(() => window.addEventListener('keydown', onGlobalKey, true));
 onUnmounted(() => window.removeEventListener('keydown', onGlobalKey, true));
 
 const isElectron = ref(!!window.xnowpost);
+/**
+ * 「仅预览界面」模式（2026-12-01 加）：
+ * 在普通浏览器里打开时会先被遮罩拦住；给一个明确的预览开关，
+ * 让「想先看界面」「做界面自动化验收」都能进去，但所有需要 IPC 的按钮保持不可用。
+ */
+const previewMode = ref(false);
 const isDev = ref(window.xnowpost?.isDev ?? false);
 function retryCheck() {
   isElectron.value = !!window.xnowpost;
@@ -604,6 +616,8 @@ nav { display: flex; flex-direction: column; gap: 14px; }
   display: flex; align-items: center; justify-content: center;
   height: 100vh; background: var(--bg0); color: var(--text);
 }
+/* 「仅预览界面」小按钮：次要样式，别抢「重试检测」的注意力 */
+.er-preview { margin-top: 10px; font-size: 12px; opacity: .8; }
 .er-card {
   text-align: center; padding: 44px; max-width: 420px;
   background: var(--bg2); border-radius: var(--r-lg); border: 1px solid var(--stroke-2);

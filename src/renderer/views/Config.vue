@@ -786,9 +786,67 @@
       </div>
     </section>
 
+    <!-- ===== 环境窗口大小（2026-12-02）=====
+         老板要求「窗口大小能记住、能自己定」。值存 config/user.json 的 foxWindow，
+         写进每个环境的指纹（fingerprint.json 的 screen.avail*）—— Camoufox 按指纹开窗，
+         所以改这里 = 改所有环境下次启动的窗口尺寸，一个值管全部，不用逐个设。 -->
+    <section class="x-card">
+      <div class="x-card-head"><h3>🪟 环境窗口大小</h3></div>
+      <p class="sec-desc">
+        所有环境统一用这一个尺寸（宽 × 高），默认 <b>1292 × 994</b>。
+        改完点保存，<b>下次打开这个环境</b>时才生效 —— 已经开着的窗口要先关掉再启动。
+      </p>
+      <div class="sec-row">
+        <input
+          v-model="form.foxWindow"
+          class="x-input mono"
+          style="width: 150px"
+          placeholder="1292x994"
+          @keyup.enter="saveFoxWindow"
+        />
+        <span style="margin-left: 10px; opacity: 0.75">宽 × 高，写成 <code>1440x900</code></span>
+        <button class="x-btn" type="button" :disabled="foxWindowBusy" style="margin-left: 12px" @click="saveFoxWindow">
+          <span>{{ foxWindowBusy ? '保存中…' : '保存' }}</span>
+        </button>
+      </div>
+      <p v-if="foxWindowMsg" class="sec-desc" style="margin-top: 8px">{{ foxWindowMsg }}</p>
+    </section>
+
     <!-- 版本号：不显示的话分不清装的是哪个包（踩过：跑了三个月的旧版还在以为是最新） -->
     <div class="version-line">当前版本 v{{ appVersionText || '—' }}</div>
   </div>
+    <!-- ===== 凭据加密（2026-12-01）=====
+         默认关：用户口径是「明文可读、换机能带走」。打开后两个凭据文件变乱码，
+         密钥放在数据目录**外面** —— 拷走数据目录打不开；换电脑走「导出凭据包」。 -->
+    <div class="x-card sec-card">
+      <div class="x-card-head"><h3>🔐 凭据加密</h3></div>
+      <p class="sec-desc">
+        账号密码 / 2FA 密钥 / SK5 密码存在两个 JSON 文件里。开启加密后它们变成乱码，
+        密钥不放在数据目录里 —— 别人只拷数据目录是打不开的。<b>换电脑请用下面的「导出凭据包」</b>，
+        用一个你自己设的口令带走。
+      </p>
+      <div class="sec-row">
+        <label class="sec-switch">
+          <input type="checkbox" :checked="secretsState.on" :disabled="secBusy" @change="onToggleSec($event)" />
+          <span>{{ secretsState.on ? '已开启加密' : '现在还是明文' }}</span>
+        </label>
+        <button class="sec-btn ghost" :disabled="secBusy" @click="loadSecrets">刷新状态</button>
+      </div>
+      <ul class="sec-files">
+        <li v-for="f in secretsState.files" :key="f.rel">
+          <span class="sec-rel">{{ f.rel }}</span>
+          <span v-if="!f.exists" class="sec-mute">还没生成</span>
+          <span v-else-if="f.encrypted" class="sec-ok">已加密（{{ f.bytes }} 字节）</span>
+          <span v-else class="sec-warn">明文（{{ f.bytes }} 字节）</span>
+        </li>
+      </ul>
+      <div class="sec-row">
+        <input class="sec-pw" type="password" v-model="secPassword" placeholder="口令（至少 6 位，换机解开就靠它）" />
+        <button class="sec-btn" :disabled="secBusy || !secPassword" @click="doExport">导出凭据包</button>
+        <button class="sec-btn" :disabled="secBusy || !secPassword" @click="doImport">从凭据包导入</button>
+      </div>
+      <div v-if="secMsg" class="sec-msg">{{ secMsg }}</div>
+    </div>
 </template>
 
 <script setup>
@@ -970,6 +1028,51 @@ async function clearProxyNode() {
   }
 }
 
+/**
+ * 环境窗口大小（2026-12-02 老板要求：记住 + 可自定义）。
+ *
+ * 值就存在 `config/user.json` 的 `foxWindow`，和别的配置同一份文件，
+ * 所以 onMounted 里 `Object.assign(form, rest)` 会自动把它读进来，不用单独拉。
+ * 独立一个保存入口，是为了不被整表单的必填校验挡住（改个窗口大小不该要求先填 Key）。
+ */
+const foxWindowBusy = ref(false)
+const foxWindowMsg = ref('')
+
+const saveFoxWindow = async () => {
+  const v = String((form && form.foxWindow) || '').trim().toLowerCase()
+  const m = v.match(/^(\d{3,5})\s*[x*×]\s*(\d{3,5})$/)
+  if (!m) {
+    foxWindowMsg.value = '❌ 格式不对：要写成「宽x高」，比如 1440x900'
+    return
+  }
+  const w = Number(m[1])
+  const h = Number(m[2])
+  if (w < 640 || h < 400 || w > 3840 || h > 2400) {
+    foxWindowMsg.value = '❌ 尺寸超范围（宽 640~3840，高 400~2400）'
+    return
+  }
+  foxWindowBusy.value = true
+  foxWindowMsg.value = ''
+  try {
+    /**
+     * ⚠️ 主进程的 config:save 是**整体覆盖**（saveConfig(incoming)），
+     * 只传 { foxWindow } 会把数据目录、API Key 全冲成空 —— 必须先读回再合并。
+     */
+    const cur = await window.xnowpost.getConfig()
+    const r = await window.xnowpost.saveConfig({ ...cur, foxWindow: `${w}x${h}` })
+    if (r && r.ok) {
+      form.foxWindow = `${w}x${h}`
+      foxWindowMsg.value = `✅ 已保存 ${w}×${h} —— 关掉环境再启动，窗口就是这个大小`
+    } else {
+      foxWindowMsg.value = '❌ ' + ((r && r.message) || '保存失败')
+    }
+  } catch (e) {
+    foxWindowMsg.value = '❌ ' + ((e && e.message) || e)
+  } finally {
+    foxWindowBusy.value = false
+  }
+}
+
 // ── 文案模型（2026-10-19）────────────────────────────────────────────
 // 背景：DeepSeek 把 `deepseek-chat` 静默路由到了 `deepseek-flash`，旗舰是 `deepseek-v4-pro`。
 // 所以这里既让人能选模型，也把"请求的"和"服务端实际跑的"分开显示 —— 否则永远看不见被换了。
@@ -1003,6 +1106,81 @@ function onModelChange() {
     form.deepseekMaxTokens = 4096
   }
 }
+
+// ===== 凭据加密（2026-12-01）=====
+const secretsState = reactive({ on: false, keyPath: '', files: [] })
+const secBusy = ref(false)
+const secPassword = ref('')
+const secMsg = ref('')
+
+async function loadSecrets() {
+  const api = window.xnowpost
+  if (!api || typeof api.secretsStatus !== 'function') return
+  try {
+    const r = await api.secretsStatus()
+    if (r) {
+      secretsState.on = r.on === true
+      secretsState.keyPath = r.keyPath || ''
+      secretsState.files = r.files || []
+    }
+  } catch (e) {
+    secMsg.value = `读不到状态：${(e && e.message) || e}`
+  }
+}
+
+async function onToggleSec(ev) {
+  const want = Boolean(ev && ev.target && ev.target.checked)
+  const api = window.xnowpost
+  if (!api || typeof api.secretsSetEncryption !== 'function') return
+  secBusy.value = true
+  secMsg.value = ''
+  try {
+    const r = await api.secretsSetEncryption(want)
+    if (r && r.ok) secMsg.value = want ? `已开启（本次加密了 ${r.migrated} 个文件）` : '已关闭：之后新写入的是明文'
+    else secMsg.value = (r && r.message) || '操作失败'
+    await loadSecrets()
+  } catch (e) {
+    secMsg.value = `失败：${(e && e.message) || e}`
+  } finally {
+    secBusy.value = false
+  }
+}
+
+async function doExport() {
+  const api = window.xnowpost
+  if (!api || typeof api.secretsExport !== 'function') return
+  secBusy.value = true
+  secMsg.value = ''
+  try {
+    const r = await api.secretsExport(secPassword.value)
+    if (r && r.ok) secMsg.value = `已导出到 ${r.file}（${r.count} 个文件）。这个包自己存好，忘了口令打不开`
+    else if (r && r.canceled) secMsg.value = '取消了导出'
+    else secMsg.value = (r && r.message) || '导出失败'
+  } catch (e) {
+    secMsg.value = `导出失败：${(e && e.message) || e}`
+  } finally {
+    secBusy.value = false
+  }
+}
+
+async function doImport() {
+  const api = window.xnowpost
+  if (!api || typeof api.secretsImport !== 'function') return
+  secBusy.value = true
+  secMsg.value = ''
+  try {
+    const r = await api.secretsImport(secPassword.value)
+    if (r && r.ok) secMsg.value = `已导入：${(r.written || []).join('、')}（重开软件后生效）`
+    else if (r && r.canceled) secMsg.value = '取消了导入'
+    else secMsg.value = (r && r.message) || '导入失败'
+    await loadSecrets()
+  } catch (e) {
+    secMsg.value = `导入失败：${(e && e.message) || e}`
+  } finally {
+    secBusy.value = false
+  }
+}
+setTimeout(loadSecrets, 200)   // 进页面就读一次状态（不依赖 mounted 时机）
 
 const saving = ref(false)
 const errorMsg = ref('')
@@ -1092,6 +1270,8 @@ onMounted(async () => {
     // hasXxxApiKey / appVersion 是主进程下发的派生字段，只用于 UI 判断，不回写进表单/配置文件
     const { hasDeepseekApiKey, hasSiliconflowApiKey, appVersion, ...rest } = config || {}
     Object.assign(form, rest)
+    // 窗口大小从没配过 → 输入框里显示默认值（就是环境实际在用的 1292x994）
+    if (!form.foxWindow) form.foxWindow = '1292x994'
     if (appVersion) appVersionText.value = appVersion
     applyKeyState(config)
   } catch (e) {
@@ -1262,6 +1442,28 @@ function restartApp() {
 </script>
 
 <style scoped>
+/* 凭据加密卡片（2026-12-01） */
+.sec-card { margin-top: 16px; }
+.sec-desc { font-size: 13px; line-height: 1.85; color: #b9c0cc; margin: 6px 0 12px; }
+.sec-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; font-size: 13px; }
+.sec-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.sec-files { list-style: none; padding: 0; margin: 0 0 12px; font-size: 12.5px; line-height: 2; }
+.sec-rel { color: #9aa4b2; margin-right: 8px; }
+.sec-mute { color: #8b8b8b; }
+.sec-ok { color: #5bd67d; }
+.sec-warn { color: #ffb84d; }
+.sec-pw {
+  min-width: 260px; padding: 5px 8px; font-size: 13px; border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(255, 255, 255, 0.06); color: inherit;
+}
+.sec-btn {
+  padding: 5px 11px; font-size: 12.5px; border-radius: 6px; cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(255, 255, 255, 0.06); color: inherit;
+}
+.sec-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.13); }
+.sec-btn:disabled { opacity: 0.5; cursor: default; }
+.sec-btn.ghost { border-color: rgba(255, 255, 255, 0.14); }
+.sec-msg { font-size: 12.5px; color: #7fb3ff; margin-top: 4px; word-break: break-all; }
 /* 页面容器：卡片之间 14px */
 .config-page {
   display: flex;

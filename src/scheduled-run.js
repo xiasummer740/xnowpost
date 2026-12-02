@@ -139,6 +139,9 @@ export function buildRunRecord({
   logFile = '',
   accounts = [],
   planned = [],
+  // 2026-12-02 审查 P1-8：这一轮是「等锁超时被放弃」的（没真跑）。
+  // 落进 runs 记录，catch-up 见到它就当作「今天还没跑」，当天还能补。
+  deferred = false,
 } = {}) {
   const startedAt = Number(startedAtMs) || Date.now();
   const finishedAt = Number(finishedAtMs) || startedAt;
@@ -173,6 +176,8 @@ export function buildRunRecord({
     logFile: String(logFile || ''),
     accounts: accs,
     planned: plan,
+    // 只有 true 才写盘：老的记录文件没有这个键，别让它们凭空多个 false 字段
+    ...(deferred === true ? { deferred: true } : {}),
   };
 }
 
@@ -182,8 +187,14 @@ export function buildRunRecord({
  */
 export function runRecordFileName(record) {
   const r = record || {};
-  const d = new Date(Number(r.startedAtMs) || 0);
-  const date = r.date || (Number.isFinite(d.getTime()) ? d.toLocaleDateString('sv-SE') : 'nodate');
+  const startMs = Number(r.startedAtMs) || 0;
+  const d = new Date(startMs);
+  // 2026-12-02 审查 P2-19：日期必须以 startedAtMs 为准，r.date 只做兜底。
+  // r.date 是引擎 📅 那行解析出来的「会话日期」（scheduler.js 的 pickSession），
+  // 跨午夜时它可能是新的一天：23:50 起跑、0:20 结束的批量文件名会落到 12-01，
+  // 而 startedAtMs 是 11-30 → seedFiredToday('2026-12-01') 把 #27 登记成「今天跑过」，
+  // 12-01 当天那一轮就被静默跳过。会话日期仍保留在记录的 date/session 字段里备查。
+  const date = startMs > 0 ? d.toLocaleDateString('sv-SE') : (r.date || 'nodate');
   const hm = localHHMM(r.startedAtMs).replace(':', '') || '0000';
   const id = r.jobId === null || r.jobId === undefined ? 'x' : String(r.jobId);
   return `${date}-${hm}-${id}.json`;
@@ -286,6 +297,11 @@ export function describeScheduledRun(record, ev = {}) {
         if (short) bits.push(`${short} 个数据不足（分析页只有「--」占位）`);
         if (failN) bits.push(`${failN} 个失败`);
         return `✅ 定时轮次完成${where}：${bits.join('，')}${withTook()}。`;
+      }
+      // 养号这轮本来就不产成片、不发布：落到下面「没看到成片」的兜底话术就是假警报
+      // （2026-12-01 05:56 实测踩到：11 个号全养成，却回报「没看到成片」）。
+      if (r.mode === 'warmup') {
+        return `✅ 定时轮次完成${where}：养号跑完了，看视频/点赞都是真做的${sessionPrefix ? `（最后一个是 ${sessionPrefix.trim()}）` : ''}${withTook()}。`;
       }
       if (evidence.hasVideo) return `📦 定时轮次完成${where}：${sessionPrefix}成片好了（video.mp4），这次没发布${withTook()}。`;
       if (evidence.hasText) return `📝 定时轮次完成${where}：${sessionPrefix}只出了文案，没有成片${withTook()}。`;

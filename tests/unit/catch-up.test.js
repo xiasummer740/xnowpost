@@ -50,6 +50,29 @@ test('pickCatchUpJobs：maxAgeMin 可调；skipped 也算"跑过"', () => {
   assert.deepEqual(picked.map((x) => x.job.id), [11, 27], '23 今天跳过了也算跑过；06:00 与 07:00 都补（按时间升序）');
 });
 
+test('pickCatchUpJobs：deferred（等锁超时被放弃）不算跑过，当天还要能补（P1-8）', () => {
+  const picked = pickCatchUpJobs({
+    jobs,
+    runsToday: [{ jobId: 23, result: 'skipped', deferred: true }],
+    nowMin: 9 * 60,
+    maxAgeMin: 24 * 60,
+  });
+  // 23 只是「排不上队、没真跑」，不能被当成今天跑过 —— 否则这条内容当天彻底没机会
+  assert.ok(picked.some((x) => x.job.id === 23), 'deferred 的 23 必须还能补跑');
+  const all = picked.map((x) => x.job.id);
+  assert.deepEqual(all, [23, 11, 27], '三个都补（02:00 → 06:00 → 07:00 按时间升序）');
+});
+
+test('pickCatchUpJobs：deferred=false 或没有这个字段 → 照旧算跑过（老记录文件兼容）', () => {
+  const picked = pickCatchUpJobs({
+    jobs,
+    runsToday: [{ jobId: 23, result: 'ok', deferred: false }, { jobId: 11, result: 'ok' }],
+    nowMin: 9 * 60,
+    maxAgeMin: 24 * 60,
+  });
+  assert.deepEqual(picked.map((x) => x.job.id), [27]);
+});
+
 test('describeCatchUp：日志人话（小时/分钟都要对）', () => {
   assert.equal(describeCatchUp({ job: { time: '02:00', label: '养号' }, lateMin: 372 }), '02:00 养号（晚 6 小时 12 分）');
   assert.equal(describeCatchUp({ job: { time: '07:00', label: '批量' }, lateMin: 8 }), '07:00 批量（晚 8 分钟）');

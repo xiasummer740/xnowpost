@@ -30,3 +30,21 @@ export function detectInterruptedRun({ lines = [], jobs = [], runsToday = [] } =
   if (already) return null;
   return { jobId: Number(jobId) || null, at: running.at, label: running.label };
 }
+
+/**
+ * 把「这一轮被应用重启打断」写成**调度器日志行**（2026-12-01 真机修的漏）。
+ *
+ * 事故：11:58 的批量跑到账号 07（7/11）时我关软件重打包，13:03:38 新实例启动，
+ * `markInterruptedRuns()` 确实补了 runs 记录、也确实 `addLog` 了一条 ⏸️ —— 但
+ * `addLog` 写的是 **app 日志**，而首页「任务表」判「执行中」用的是
+ * `schedule-plan-live.js#detectRunningRound`，它读的是 **scheduler 日志**。
+ * 两边错位 → 界面从 13:03 一直挂「执行中 · 11:58 开始」，14:57 重启、19:19 重载配置
+ * 都还在挂，直到手写一行才收尾。所以中断行必须同时落进 scheduler 日志。
+ *
+ * 前缀格式要和调度器自己写的一致（`[2026-12-01 19:22:30] `），否则 `isRoundEndLine`
+ * 的 `STATUS_HEAD` 认不出来；`sv-SE` 的 toLocaleString 正好是 `YYYY-MM-DD HH:mm:ss`。
+ */
+export function buildInterruptLine({ label, at, now = new Date() }) {
+  const ts = now.toLocaleString('sv-SE');
+  return `[${ts}] ⏸️ 上一轮「${label || ''}」（${at || ''} 开始）被中断（应用重启）—— 已记为 interrupted，不是任务失败`;
+}

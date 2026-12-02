@@ -31,6 +31,52 @@
       </label>
     </div>
 
+    <!-- ===== 环境体检（2026-12-01）=====
+         缺内核 / 缺 ffmpeg 时在首页就说清楚，别等用户点「一键添加」才看到一句红字。
+         全部通过时这块不显示，不占地方。 -->
+    <div v-if="healthBad.length" class="health-card">
+      <div class="hc-head">
+        <b>开跑之前，这 {{ healthBad.length }} 样还没准备好</b>
+        <span class="x-spacer"></span>
+        <button class="hc-btn" :disabled="!!healthBusy" @click="runHealth">
+          {{ healthBusy === 'check' ? '检查中…' : '重新体检' }}
+        </button>
+      </div>
+      <ul class="hc-list">
+        <li v-for="it in healthBad" :key="it.id">
+          <span class="hc-label">{{ it.label }}</span>
+          <span class="hc-detail">{{ it.detail }}</span>
+          <span v-if="it.hint" class="hc-hint">→ {{ it.hint }}</span>
+        </li>
+      </ul>
+      <div class="hc-actions">
+        <button class="hc-btn primary" :disabled="!!healthBusy" @click="startKernelNow">
+          {{ healthBusy === 'start' ? '正在启动内核…（最多 90 秒）' : '启动浏览器内核' }}
+        </button>
+        <span v-if="healthError" class="hc-err">{{ healthError }}</span>
+      </div>
+    </div>
+
+    <!-- ===== 运行进度（2026-12-01 加：老板要「大概还要多久」）=====
+         定时/批量任务跑起来时，首页顶部就能看到跑到第几个号、还要多久。
+         引擎自己跑单次生成的进度不在这（那个在下面的 progress-box）。
+         数据由主进程从调度日志算出，见 main.js 的 schedule:progress → batch。 -->
+    <div v-if="runProgress && runProgress.active && runProgress.batch" class="run-card">
+      <div class="rc-line">
+        <span class="spin"></span>
+        <b class="rc-title">{{ runProgress.current && runProgress.current.label ? runProgress.current.label : '批量任务进行中' }}</b>
+        <span class="rc-sep">·</span>
+        <span class="rc-pct">{{ runProgress.batch.percent }}%</span>
+        <span class="rc-sep">·</span>
+        <span class="rc-dim">已跑 {{ fmtDur(runProgress.batch.elapsedSec) }}</span>
+        <span class="rc-grow"></span>
+        <span class="rc-eta">{{ runProgress.batch.etaText }}</span>
+      </div>
+      <div class="rc-bar">
+        <div class="rc-fill" :style="{ width: runProgress.batch.percent + '%' }"></div>
+      </div>
+    </div>
+
     <!-- ===== 状态条 ===== -->
     <div class="x-tip status-strip" :class="{ warn: !store.status.configured || !!planStreakWorst }">
       <span class="x-dot" :class="statusTone"></span>
@@ -343,6 +389,48 @@
         <!-- 主题只在这里填一次，下面「立即生成 / 仅视频 / 仅图文」三个按钮都会带上它。
              以前这里另有一个「生成」按钮，只它认主题、另外三个按钮把主题丢掉（P0 级隐性 bug）。 -->
         <template v-if="store.status.configured && !store.status.running && !store.status.schedulerActive">
+          <!-- 我的要求（2026-12-01 老板口径）
+               要求本身必须用户看得见、能改；改坏了能一键恢复；清空不许空跑。
+               上面一句话 = 用户自己写的；下面「完整要求」= AI 按那句话 + 出厂要求翻出来的，
+               真正进模型的是下面这份，所以两台电脑粘同一份 → 出一样的片子。 -->
+          <div class="x-field gen-row req-field">
+            <span class="x-label">
+              <b>我的要求</b>
+              <span v-if="req.isDefault" class="x-tag mute">出厂默认</span>
+              <span v-else class="x-tag warn">已改动</span>
+            </span>
+            <div class="stack">
+              <textarea
+                v-model="req.brief"
+                class="x-textarea"
+                rows="2"
+                placeholder="用一句话说你想做什么样的视频，比如：帮我推播放量，话说狠一点，别太假"
+                :disabled="req.translating"
+              ></textarea>
+              <div class="req-actions">
+                <button class="x-btn" @click="translateReq" :disabled="req.translating || !req.brief.trim()">
+                  <span>{{ req.translating ? '翻译中…' : 'AI 翻译成完整要求' }}</span>
+                </button>
+                <button class="x-btn" @click="req.expanded = !req.expanded">
+                  <span>{{ req.expanded ? '收起完整要求' : '查看完整要求' }}</span>
+                </button>
+                <button class="x-btn" @click="resetReq" :disabled="req.isDefault && !!req.text.trim()">
+                  <span>恢复默认</span>
+                </button>
+                <span class="res-line">{{ req.text ? req.text.length + ' 字' : '⚠️ 未填写' }}</span>
+              </div>
+              <textarea
+                v-if="req.expanded"
+                v-model="req.text"
+                class="x-textarea req-full"
+                rows="14"
+                @blur="saveReq"
+              ></textarea>
+              <span v-if="req.expanded" class="res-line">这份就是真正发给 AI 的要求，可以直接改；改完点一下别处就保存了</span>
+              <span v-if="req.error" class="req-error">⚠️ {{ req.error }}</span>
+            </div>
+          </div>
+
           <div class="x-field gen-row">
             <span class="x-label"><b>主题</b></span>
             <input
@@ -573,6 +661,84 @@ import { buildPublishOpts, describePublishPlan, publishTargetLabel as targetLabe
 import { mergePlannedAccounts } from '../../run-accounts.js';
 
 const store = useAppStore();
+
+// ===== 运行进度（2026-12-01）=====
+// 定时/批量任务由调度器在另一个进程跑，引擎自己的 running 状态看不到它的进度，
+// 所以单独拉 schedule:progress —— 主进程读调度日志算好「第几个号 / 还要多久」。
+const runProgress = ref(null);
+let runProgressTimer = null;
+
+/** 秒 → 「3 分 18 秒」这种人话（老板看的是时间，不是秒数） */
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m} 分 ${r} 秒` : `${m} 分钟`;
+}
+
+async function refreshRunProgress() {
+  try {
+    const r = await window.xnowpost?.getScheduleProgress?.();
+    runProgress.value = r || null;
+  } catch (_) {
+    // 预览模式（浏览器直接打开）没有 IPC，静默跳过，不要刷错误日志
+    runProgress.value = null;
+  }
+}
+
+// ===== 首启体检（2026-12-01）=====
+// 客户机缺内核 / 缺 ffmpeg 时，别让他点到「一键添加」才发现 —— 首页直接列出来，
+// 每一条都写清"缺什么、怎么补"，内核还能一键拉起。
+const health = ref(null);
+const healthBusy = ref('');
+const healthError = ref('');
+const healthBad = computed(() => ((health.value && health.value.items) || []).filter((i) => !i.ok));
+
+async function runHealth(retry = 0) {
+  const api = window.xnowpost;
+  if (!api || typeof api.healthCheck !== 'function') { health.value = null; return; }
+  healthBusy.value = 'check';
+  healthError.value = '';
+  try {
+    health.value = await api.healthCheck();
+    // 开机这一下会是「假红」：页面刚挂载时主进程可能正在拉起内核（ensureKernelUp），
+    // 那一次探测失败，而这里原来只查一次 → 卡片红着不动，用户以为内核坏了。
+    // 2026-12-01 真机抓到的：卡片写「浏览器内核 fetch failed」，手动再查却是 ok:true。
+    // 处理：只对「内核这一条红」自动重查，最多 3 次、间隔 3 秒（足够冷启动）。
+    const items0 = (health.value && health.value.items) || [];
+    const kernelRed = items0.some((i) => i.id === 'kernel' && !i.ok);
+    if (kernelRed && retry < 3) {
+      setTimeout(() => { if (!healthBusy.value) runHealth(retry + 1); }, 3000);
+    }
+  } catch (e) {
+    health.value = {
+      ok: false,
+      items: [{ id: 'probe', label: '体检没跑起来', ok: false, detail: String((e && e.message) || e), hint: '重开一次软件再试' }],
+    };
+  } finally {
+    healthBusy.value = '';
+  }
+}
+
+async function startKernelNow() {
+  const api = window.xnowpost;
+  if (!api || typeof api.startKernel !== 'function') return;
+  healthBusy.value = 'start';
+  healthError.value = '';
+  try {
+    const r = await api.startKernel();
+    if (r && r.ok) {
+      await runHealth();
+    } else {
+      healthError.value = `没起来：${(r && r.error) || '未知原因'}（可以到内核目录里双击「启动 FoxProfile.bat」，看它自己报什么错）`;
+    }
+  } catch (e) {
+    healthError.value = `没起来：${(e && e.message) || e}`;
+  } finally {
+    healthBusy.value = '';
+  }
+}
 const router = useRouter();
 
 // 本次生成的临时选项：只影响这一条，不写进配置
@@ -593,6 +759,101 @@ function genOptions() {
     images: Array.from(gen.images || [], String),
     strategy: String(gen.strategy || ''),
   };
+}
+
+// ===== 我的要求（2026-12-01）=====
+// brief = 用户自己写的一句话；text = AI 翻出来的完整要求（真正进模型的是这份）。
+// text 存主进程的数据目录，所以重装/换电脑粘同一份 text → 出一样的片子。
+const req = reactive({
+  brief: '',
+  text: '',
+  defaultText: '',
+  isDefault: true,
+  expanded: false,
+  translating: false,
+  error: '',
+});
+
+async function loadReq() {
+  try {
+    const r = await window.xnowpost.requirementsGet();
+    if (r) {
+      req.text = r.text || '';
+      req.defaultText = r.defaultText || '';
+      req.isDefault = r.isDefault !== false;
+    }
+    // 上次写的那句话记在本地，刷新页面不丢（它不是配置，只是输入草稿）
+    try {
+      const saved = localStorage.getItem('xnow.req.brief');
+      if (saved) req.brief = saved;
+    } catch { /* 本地存储被禁就算了 */ }
+  } catch (e) {
+    store.addLog('warning', '读「我的要求」失败: ' + ((e && e.message) || e));
+  }
+}
+
+async function saveReq() {
+  if (!req.text.trim()) return; // 空的先不存，由 generate() 拦住并提示
+  // 跟出厂一字不差 = 等于没改。不落盘、不标「已改动」，
+  // 否则用户点开看一眼、或者点完「恢复默认」失焦一次，标签就假变成「已改动」。
+  if (req.defaultText && req.text === req.defaultText) {
+    req.isDefault = true;
+    req.error = '';
+    return;
+  }
+  try {
+    const r = await window.xnowpost.requirementsSave(req.text);
+    if (r && r.ok) {
+      req.isDefault = false;
+      req.error = '';
+    } else if (r && r.error) {
+      store.addLog('warning', r.error);
+    }
+  } catch (e) {
+    store.addLog('warning', '保存「我的要求」失败: ' + ((e && e.message) || e));
+  }
+}
+
+async function translateReq() {
+  const brief = req.brief.trim();
+  if (!brief) {
+    store.addLog('warning', '⚠️ 要输入视频生成的要求');
+    return;
+  }
+  try { localStorage.setItem('xnow.req.brief', req.brief); } catch { /* ignore */ }
+  req.translating = true;
+  try {
+    const r = await window.xnowpost.requirementsTranslate(brief);
+    if (r && r.ok && r.text) {
+      req.text = r.text;
+      req.expanded = true;
+      await saveReq();
+      store.addLog('info', '✅ 已按你说的话翻成完整要求，展开可以自己再改');
+    } else {
+      // main 返回的 error 已经是给人看的整句话，别再加「翻译失败:」前缀
+      store.addLog('warning', '⚠️ ' + ((r && r.error) || '未知错误'));
+    }
+  } catch (e) {
+    store.addLog('error', '翻译失败: ' + ((e && e.message) || e));
+  } finally {
+    req.translating = false;
+  }
+}
+
+async function resetReq() {
+  try {
+    const r = await window.xnowpost.requirementsReset();
+    if (r && r.ok) {
+      req.text = req.defaultText;
+      req.isDefault = true;
+      req.error = ''; // 恢复出厂 = 问题已解决，红字要撤掉
+      store.addLog('info', '↩️ 已恢复出厂默认要求');
+    } else if (r && r.error) {
+      store.addLog('warning', r.error);
+    }
+  } catch (e) {
+    store.addLog('warning', '恢复默认失败: ' + ((e && e.message) || e));
+  }
 }
 
 // 统一的加入入口：去重，避免同一张图重复用
@@ -732,6 +993,24 @@ async function handleCancel() {
  */
 async function generate(mode) {
   if (store.status.running) return;
+  // 老板口径（2026-12-01）：「我的要求」清空时必须拦住，不许空跑出一条没有任何要求的片子
+  if (!req.text.trim()) {
+    store.addLog('warning', '⚠️ 要输入视频生成的要求');
+    req.error = '要输入视频生成的要求';
+    req.expanded = true;
+    // 滚到「我的要求」，否则用户在页面底部点按钮，看不到提示在哪
+    try { document.querySelector('.req-field')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { /* ignore */ }
+    return;
+  }
+  // 新用户口径（2026-12-01）：他写了一句自己的生意，但还没点翻译 —— 完整要求还是出厂那份（出厂讲的是
+  // 平台自己的生意）。这时候直接生成，等于拿别人的业务出片。所以生成前自动翻一次。
+  // 一句话框为空 = 用户没别的可说，就按出厂走，不翻，不耽误出片。
+  if (req.isDefault && req.brief.trim() && !req.translating) {
+    store.addLog('info', '🔎 先按你说的那句话把要求翻成完整版…');
+    await translateReq();
+  }
+  // 用户可能改了完整要求但没点到别处（没触发 blur），生成前补存一次
+  await saveReq();
   const topic = quickTopic.value?.trim() || '';
   store.addLog('info', topic ? `📝 主题: ${topic}` : '📝 未指定主题，AI 自由发挥');
   await store.runEngine(mode, topic, genOptions());
@@ -1159,8 +1438,15 @@ async function toggleBgMode() {
 
 onMounted(async () => {
   loadBgMode();      // 后台模式开关初值（从配置读，读不到按"开"）
+  loadReq();         // 「我的要求」当前生效内容（出厂默认 / 用户改过的）
+  // 运行进度 5 秒拉一次：调度器日志是实时写的，5 秒够跟上又不会太费
+  refreshRunProgress();
+  runProgressTimer = setInterval(() => {
+    if (!document.hidden) refreshRunProgress();
+  }, 5000);
   refreshPlan();
   planTimer = setInterval(refreshPlan, 30000);
+  runHealth();       // 首启体检：缺内核/缺 ffmpeg 首页就说，不等用户踩坑
   // 轮次记录 30 秒刷一次：调度器跑完到写入记录最多差几十秒，用户切回首页就能看到
   loadRuns();
   runsTimer = setInterval(() => {
@@ -1231,6 +1517,7 @@ onUnmounted(() => {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   if (planTimer) { clearInterval(planTimer); planTimer = null; }
   if (runsTimer) { clearInterval(runsTimer); runsTimer = null; }
+  if (runProgressTimer) { clearInterval(runProgressTimer); runProgressTimer = null; }
   if (cleanupProgress) { cleanupProgress(); cleanupProgress = null; }
   if (cleanupStatusPush) { cleanupStatusPush(); cleanupStatusPush = null; }
   window.removeEventListener('paste', onPaste);
@@ -1241,6 +1528,58 @@ window.addEventListener('paste', onPaste);
 </script>
 
 <style scoped>
+/* ===== 环境体检卡片（2026-12-01）===== */
+.health-card {
+  border: 1px solid rgba(255, 165, 0, 0.38);
+  background: rgba(255, 165, 0, 0.07);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 10px 0 14px;
+}
+.hc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; }
+.hc-list { margin: 0 0 10px; padding-left: 18px; font-size: 13px; line-height: 1.95; }
+.hc-label { font-weight: 600; margin-right: 8px; }
+.hc-detail { color: #b9b9b9; margin-right: 8px; word-break: break-all; }
+.hc-hint { color: #7fb3ff; }
+.hc-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hc-btn {
+  padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(255, 255, 255, 0.06); color: inherit;
+}
+.hc-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.13); }
+.hc-btn:disabled { opacity: 0.55; cursor: default; }
+.hc-btn.primary { border-color: rgba(90, 160, 255, 0.6); background: rgba(90, 160, 255, 0.16); }
+.hc-err { color: #ff7b7b; font-size: 12px; }
+
+/* ===== 运行进度卡（定时/批量任务，2026-12-01）=====
+   跟环境体检卡同一套骨架（边框 + 淡底 + 8px 圆角），换成蓝色系表示"正在跑"，
+   这样首页上两张卡并排也不打架。 */
+.run-card {
+  border: 1px solid rgba(90, 160, 255, 0.38);
+  background: rgba(90, 160, 255, 0.07);
+  border-radius: 8px;
+  padding: 7px 14px 8px;
+  margin: 8px 0 10px;
+}
+/* 单行 + 4px 细条，整张卡约 41px 高（老板要的「1/3 高度」）。
+   只留三样：跑到第几个号、百分比、还要多久 —— 其余信息挪去日志里看。 */
+.rc-line { display: flex; align-items: center; gap: 7px; font-size: 13px; line-height: 18px; }
+.rc-title { font-weight: 600; word-break: break-all; }
+.rc-eta { font-weight: 600; color: #ffc061; white-space: nowrap; }
+.rc-pct { font-weight: 600; color: #7fb3ff; }
+.rc-dim { color: #9a9a9a; white-space: nowrap; }
+.rc-sep { opacity: 0.45; }
+/* 自己撑开：.x-spacer 只在 .x-head / .x-card-head 下有 flex:1，这张卡两个都不是 */
+.rc-grow { flex: 1; }
+.rc-bar {
+  margin-top: 5px; height: 4px; border-radius: 99px;
+  background: rgba(255, 255, 255, 0.09); overflow: hidden;
+}
+.rc-fill {
+  height: 100%; border-radius: 99px;
+  background: linear-gradient(90deg, #5aa0ff, #a855f7);
+  transition: width 0.6s ease;
+}
 /* ── 页面骨架 ── */
 .dashboard-page { display: flex; flex-direction: column; gap: 14px; }
 
@@ -1313,6 +1652,18 @@ a.x-btn { text-decoration: none; }
 .x-actions.act-col { flex-direction: column; align-items: stretch; }
 .stack { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .res-line { font-size: 11.5px; line-height: 1.5; color: var(--text-3); }
+
+/* 我的要求（2026-12-01）：两列 —— 标签 + 内容，比 gen-row 少一列操作区 */
+.x-field.req-field { grid-template-columns: 150px minmax(0, 1fr); align-items: start; }
+.x-field.req-field > .x-label { padding-top: 7px; }
+.req-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.req-error { font-size: 12.5px; color: #ff6b6b; line-height: 1.5; }
+.req-full {
+  font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  min-height: 220px;
+}
 .res-line.ok { color: var(--ok); }
 .res-line .link { margin-left: 6px; color: var(--text-2); text-decoration: underline; cursor: pointer; }
 .res-line .link:hover { color: var(--brand); }

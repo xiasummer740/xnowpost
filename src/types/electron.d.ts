@@ -159,6 +159,19 @@ saveSchedules(jobs: Array<Record<string, unknown>>): Promise<ApiResult>
     stage: string
     stageText: string
     lastRun: string
+    // 批次进度 + 剩余时间（2026-12-01 加）：批量任务跑起来时才有值
+    batch: {
+      index: number
+      total: number
+      doneCount: number
+      percent: number
+      medSec: number
+      elapsedSec: number
+      curElapsedSec: number
+      curFinished: boolean
+      etaSec: number
+      etaText: string
+    } | null
   }>
 
   runPublish(): Promise<ApiResult>
@@ -168,6 +181,12 @@ saveSchedules(jobs: Array<Record<string, unknown>>): Promise<ApiResult>
     type: string; title: string; time: string
   }>>
   restartApp(): void
+
+  // 「我的要求」—— 界面上那段人话（2026-12-01）
+  requirementsGet(): Promise<{ text: string; defaultText: string; isDefault: boolean }>
+  requirementsSave(text: string): Promise<ApiResult>
+  requirementsReset(): Promise<ApiResult>
+  requirementsTranslate(brief: string): Promise<{ ok: boolean; text?: string; error?: string }>
 
   // 账号页（批量登录）
   listAccounts(): Promise<{

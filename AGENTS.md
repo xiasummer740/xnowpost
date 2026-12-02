@@ -33,9 +33,9 @@
 - 验收地址：以实际启动日志 / PROGRESS.md 为准
 
 **硬规则（不许跳）**：
-0. 验收只打本机实例（`127.0.0.1` / `localhost`）。项目若有生产环境，**禁止**把生产域名填进 `ab.e2e.json` 或传给 `ab check`——剧本会真的点名、填表、点按钮，等于直接操作线上。ab 本身不校验目标地址，这条只能靠你守。
-1. 改完任何前端（页面 / 组件 / 样式 / 交互）→ 在项目根跑 `ab e2e`，`ok:true` 才算完成。
-2. 剧本是项目根的 `ab.e2e.json`；模板在 `F:/summer/vs-code/_ai-browser/e2e/_template.e2e.json`。改了页面结构或新增接口，同步更新剧本步骤。
-3. 只动后端没动前端 → 至少 `ab check <验收地址>`，确认 `blocking=0`。
+0. 验收只打本机实例（`127.0.0.1` / `localhost`）。项目若有生产环境，**禁止**把生产域名填进验收剧本——剧本会真的点名、填表、点按钮，等于直接操作线上。工具本身不校验目标地址，这条只能靠你守。
+1. 改完任何前端（页面 / 组件 / 样式 / 交互）→ 在项目根跑 `node F:/summer/vs-code/dsh-brain/tools/e2e.mjs --plan <剧本文件>`，`ok:true` 才算完成。
+2. 剧本文件放项目根，优先叫 `e2e.plan.json`；老项目可能是 `ab.e2e.json`，**两个都认，别改名**。两个都没有才 `node F:/summer/vs-code/dsh-brain/tools/e2e.mjs --init .` 生成（已有 `ab.e2e.json` 时 `--init` 会拒绝，直接 `--plan ab.e2e.json`）。改了页面结构或新增接口，同步更新剧本步骤。
+3. 只动后端没动前端 → 至少 `node F:/summer/vs-code/dsh-brain/tools/browse.mjs <验收地址> --shot proof.png`，贴标题 + 状态码。
 4. 回复里出现 `http` / `netfail` 条目，必须贴 URL + 状态码，不许只写「已验证」。
-5. 浏览器：`node F:/summer/vs-code/_ai-browser/cdp/ab.mjs start`（或 `_ai-browser/ab.cmd start`）。**不要走桌面「AI浏览器」快捷方式 / `启动AI浏览器.cmd`**：那条链是 lnk → cmd /c start，无人值守时会弹「打开文件 - 安全警告 / 无法验证发布者」，没人点「运行」就干等超时（2026-11-18 实测）。CDP 端口随机，从 `_ai-browser/cdp/.lastcdp` 读，别写死 9222。命令表见 `_ai-browser/README.md`。
+5. 浏览器只借桌面「AI浏览器」那一个窗口（tools 已封装 9223：自动连、没开自动起，跑完只关自己的标签页）；**不许另开浏览器**，确需隔离才加 `--isolated`。

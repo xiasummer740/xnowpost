@@ -1,6 +1,6 @@
 {
   "name": "xnowpost",
-  "version": "1.12.0",
+  "version": "1.12.3",
   "type": "module",
   "description": "XNOWPost 内容营销自动化引擎",
   "author": "xiasummer740",
@@ -10,6 +10,7 @@
     "verify:leaks": "node scripts/check-leaks.mjs",
     "verify:windows-hide": "node scripts/check-windows-hide.mjs",
     "dev": "node ./node_modules/electron/cli.js . --use-gl=swiftshader --no-sandbox",
+    "dev:hot": "node scripts/dev-hot.mjs",
     "dev:engine": "node src/index.js",
     "dev:engine:video": "node src/index.js --video-only",
     "dev:engine:post": "node src/index.js --post-only",

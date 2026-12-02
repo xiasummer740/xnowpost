@@ -29,10 +29,13 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
-import { listFoxProfiles, foxCreateProfile, foxExportCookies, foxHealth } from '../src/collector/foxprofile.js';
+import { listFoxProfiles, foxCreateProfile, foxExportCookies, foxHealth, foxRunning } from '../src/collector/foxprofile.js';
 import { allocateAccountEnvs } from '../src/account-env.js';
 import { applyUniformScreen } from '../src/collector/uniform-screen.js';
 import { nextRelayPort, proxyUrl, portListening } from '../src/collector/proxy-ports.js';
+// 2026-12-02：状态/配置文件改原子写 —— 以前直写，断电或崩溃截断后 readState 返回 {}，
+// allocateAccountEnvs 会把所有号从 TK01 重排，等于覆盖原环境的凭据（账号事故）。
+import { writeJsonAtomicSync } from '../src/fs-atomic.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -45,9 +48,78 @@ const INBOX_DONE = path.join(INBOX, 'done');
 const SHOTS = process.env.XNOWPOST_SHOTS || path.join(ROOT, 'output', 'login-shots');
 const BACKUPS = process.env.XNOWPOST_BACKUPS || path.join(ROOT, 'backups', 'cookies');
 const REPORTS = process.env.XNOWPOST_REPORTS || path.join(ROOT, 'output');
-const APP_DATA = process.env.APPDATA ? path.join(process.env.APPDATA, 'xnowpost') : path.join(ROOT, 'runtime');
+/**
+ * 2026-12-02 修（True bug）：以前这两行硬编码 %APPDATA%\xnowpost。
+ * 但软件的数据目录由 XNOWPOST_DATA_DIR 决定（生产是 E:\software\XNOWPost-data），
+ * 于是脚本写进 APPDATA、软件读另一份 —— 登录成功了账号也不出现在账号库里。
+ * 现在优先跟 XNOWPOST_DATA_DIR 走（和 src/paths.js 同一口径），
+ * 手动在命令行跑（没设这个变量）时才回退到 %APPDATA%\xnowpost。
+ */
+const APP_DATA = process.env.XNOWPOST_DATA_DIR
+  ? path.resolve(process.env.XNOWPOST_DATA_DIR)
+  : (process.env.APPDATA ? path.join(process.env.APPDATA, 'xnowpost') : path.join(ROOT, 'runtime'));
 const APP_CFG = path.join(APP_DATA, 'config', 'user.json');
 const STATE_FILE = path.join(APP_DATA, 'data', 'env-accounts.json');
+
+/**
+ * 2026-12-02 新增两个运行期文件（都放数据目录，不进账号库）：
+ *
+ *  · run-cancel.flag —— 界面点「中止」时由主进程写。Windows 上 child.kill() 是 TerminateProcess，
+ *    脚本收不到 SIGTERM、finally 不执行，浏览器窗口就留在桌面上、报告也不写。
+ *    所以改成「主进程写文件 → 脚本轮询看到 → 自己关窗口收尾 → 主进程兜底才 kill」。
+ *
+ *  · login-failures.json —— 失败台账。TikTok 密码错会明写「还剩 N 次机会」，
+ *    同一个号让机器连撞几轮就可能被锁，所以记「失败几次 + 最后一次什么时候」，
+ *    超限就先跳过，隔一天再试。
+ */
+const CANCEL_FILE = path.join(APP_DATA, 'run-cancel.flag');
+const FAIL_FILE = path.join(APP_DATA, 'data', 'login-failures.json');
+const COOLDOWN_N = 3;
+const COOLDOWN_MS = 24 * 3600 * 1000;
+
+function cancelRequested() {
+  try { return fs.existsSync(CANCEL_FILE); } catch { return false; }
+}
+function clearCancel() {
+  try { if (fs.existsSync(CANCEL_FILE)) fs.unlinkSync(CANCEL_FILE); } catch { /* ignore */ }
+}
+function readFailures() {
+  try { return JSON.parse(fs.readFileSync(FAIL_FILE, 'utf8')) || {}; } catch { return {}; }
+}
+function failKey(acct) {
+  return `tiktok:${String(acct?.username || '').trim().toLowerCase()}`;
+}
+/** 返回 null 表示可以跑；返回字符串表示要跳过，字符串就是给用户看的原因。 */
+function cooldownLeft(acct) {
+  if (has('--no-cooldown')) return null;
+  const rec = readFailures()[failKey(acct)];
+  if (!rec || !rec.n) return null;
+  const age = Date.now() - new Date(rec.at || 0).getTime();
+  if (!Number.isFinite(age) || age < 0 || age > COOLDOWN_MS) return null; // 过期作废
+  if (rec.n >= 999) return '这个号以前被判过封禁/停用 —— 加 --no-cooldown 才硬跑';
+  if (rec.n >= COOLDOWN_N) {
+    const h = Math.max(1, Math.round((COOLDOWN_MS - age) / 3600000));
+    return `已连续失败 ${rec.n} 次，约 ${h} 小时后才重试（怕把号撞锁）—— 确认要试就加 --no-cooldown`;
+  }
+  return null;
+}
+/** 成功清零；封禁记满；其它失败 +1。 */
+function recordFailure(acct, res) {
+  const key = failKey(acct);
+  if (!key || key === 'tiktok:') return;
+  const all = readFailures();
+  if (res?.ok) { delete all[key]; }
+  else if (res?.step === 'cancelled') { return; } // 用户主动中止，不算失败次数
+  else if (res?.step === 'banned') { all[key] = { n: 999, at: new Date().toISOString(), last: 'banned' }; }
+  else {
+    const prev = all[key];
+    all[key] = { n: (prev?.n || 0) + 1, at: new Date().toISOString(), last: String(res?.step || '') };
+  }
+  try {
+    fs.mkdirSync(path.dirname(FAIL_FILE), { recursive: true });
+    writeJsonAtomicSync(FAIL_FILE, all, 2);
+  } catch (_) { /* 台账写不进去不该影响登录本身 */ }
+}
 
 // ---------- 参数 ----------
 const argv = process.argv.slice(2);
@@ -87,24 +159,50 @@ const HEADER_WORDS = /用户名|帐号|账号|密码|邮箱|密钥|username|pass
 function parseAccounts(text) {
   const rows = [];
   const skipped = [];
+  const seen = new Set();
+  /**
+   * 2026-12-02 补（老板：「考虑所有用户可能的场景」）：
+   * 原来要求 ≥5 列才收，而买号文件最常见的就是「用户名｜密码」两列 —— 整行被静默丢掉，
+   * 用户以为程序根本没读到文件。现在只要 ≥2 列、前两段非空就收，缺的列留空。
+   * 跳过原因也记下来（以前只报总数，表头也算「无效行」，用户没法自查哪个号没进计划）。
+   */
   for (const raw of String(text).split(/\r?\n/)) {
-    const line = raw.trim();
+    const line = raw.replace(/^\uFEFF/, '').trim();
     if (!line || line.startsWith('#')) continue;
-    // 分隔符：全角竖线 ｜ / 半角 | / 制表符 / 逗号（后者要求至少 5 列）
-    let parts = line.split(/[｜|]/).map((s) => s.trim());
-    if (parts.length < 5) parts = line.split(/\t+/).map((s) => s.trim());
-    if (parts.length < 5) parts = line.split(/\s*,\s*/).map((s) => s.trim());
-    if (parts.length < 5) {
-      // 表头或说明行
-      if (HEADER_WORDS.test(line)) { skipped.push(line.slice(0, 40)); continue; }
-      skipped.push(line.slice(0, 40));
+    // 分隔符按「切出来列数最多」的那个算：全角/半角竖线、制表符、半角/全角逗号、两个以上空格
+    let parts = [];
+    for (const sep of [/[｜|]/, /\t+/, /\s*[,，]\s*/, /\s{2,}/]) {
+      const p = line.split(sep).map((s) => s.trim());
+      if (p.length > parts.length) parts = p;
+    }
+    if (parts.length < 2) {
+      skipped.push({ line: line.slice(0, 60), why: '认不出账号密码（少于 2 列）' });
       continue;
     }
     // 表头
-    if (/^(用户名|账号|帐号|username|account)$/i.test(parts[0])) { skipped.push(line.slice(0, 40)); continue; }
-    const [username, password, email, emailPassword, totpSecret, region = ''] = parts;
-    if (!username || !password) { skipped.push(line.slice(0, 40)); continue; }
-    rows.push({ username, password, email, emailPassword, totpSecret: totpSecret || '', region });
+    if (/^(用户名|账号|帐号|username|account|邮箱|email)$/i.test(parts[0])) {
+      skipped.push({ line: line.slice(0, 60), why: '表头行' });
+      continue;
+    }
+    const [username, password, email = '', emailPassword = '', totpSecret = '', region = ''] = parts;
+    if (!username || !password) {
+      skipped.push({ line: line.slice(0, 60), why: !username ? '账号为空' : '密码为空' });
+      continue;
+    }
+    const key = `${username}\u0000${email}`.toLowerCase();
+    if (seen.has(key)) {
+      skipped.push({ line: line.slice(0, 60), why: '重复账号（上面已经有一行一样的）' });
+      continue;
+    }
+    seen.add(key);
+    rows.push({
+      username,
+      password,
+      email: String(email || ''),
+      emailPassword: String(emailPassword || ''),
+      totpSecret: String(totpSecret || ''),
+      region: String(region || ''),
+    });
   }
   return { rows, skipped };
 }
@@ -208,23 +306,62 @@ function makeKit(page, env) {
     const st = await items();
     const hits = st.items.filter((i) => i.t === text);
     if (!hits.length) throw new Error(`找不到「${text}」`);
-    const p = pick === 'last' ? hits[hits.length - 1] : hits[0];
+    /**
+     * 2026-12-02 加 `bottom`：TikTok 登录页的标题和提交按钮文字都是「Log in」，
+     * 靠 first/last 撞运气 —— 按 y 取最下面那个才是真正的按钮。
+     */
+    const p = pick === 'bottom'
+      ? hits.slice().sort((a, b) => b.y - a.y)[0]
+      : pick === 'last' ? hits[hits.length - 1] : hits[0];
     await page.mouse.click(p.x, p.y);
     await page.waitForTimeout(1800);
     return p;
   };
 
+  /**
+   * 2026-12-02 补（真机踩到）：账号框「填了但读回是空」—— 复用刚登录失败过的环境时，
+   * 页面可能还挂着上次的错误红框、或者 React 复用 DOM 多出一个同位置的空框，
+   * 原来只比一次、只取第一个同 y 的框，判定 ✗ 就直接放弃这个号。
+   * 现在：同位置 ±24px 的框全比一遍，没填上就重试一次（点进去 → 清空 → 重打）。
+   */
   const fill = async (input, value) => {
-    await page.mouse.click(input.x, input.y);
-    await page.waitForTimeout(250);
-    await page.keyboard.press('Control+A');
-    await page.keyboard.press('Backspace');
-    await page.keyboard.type(value, { delay: 35 });
-    await page.waitForTimeout(300);
-    const st = await items();
-    const same = st.inputs.find((i) => i.type === input.type && Math.abs(i.y - input.y) < 14);
-    const got = same?.val ?? '';
-    return got === value || (input.type === 'password' && got === '***');
+    const label = input.type === 'password' ? '密码' : '账号';
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await page.mouse.click(input.x, input.y);
+      await page.waitForTimeout(200);
+      /**
+       * 2026-12-02 修（真机踩到）：原来用 Control+A + Backspace 清空输入框 ——
+       * 在 TikTok 那个受控输入框上不生效：真机日志读到「user01user01」，
+       * 说明旧值没清掉、新值直接追加在后面，于是第一次填判定失败、重试又追加一遍，
+       * 最后报「账号密码没填进去」，号白跑一趟。
+       * 改成：读当前框里的值 → End → 逐字符退格（对 React 受控组件最可靠）。
+       */
+      const cur = await page.evaluate(({ x, y, type }) => {
+        const els = [...document.querySelectorAll('input')];
+        const el = els.find((i) => {
+          const r = i.getBoundingClientRect();
+          return i.type === type && Math.abs(r.y + r.height / 2 - y) < 24;
+        });
+        return el ? String(el.value || '') : '';
+      }, { x: input.x, y: input.y, type: input.type }).catch(() => '');
+      const len = String(cur || '').length;
+      if (len) {
+        await page.keyboard.press('End').catch(() => {});
+        for (let k = 0; k < len + 2; k++) await page.keyboard.press('Backspace');
+        await page.waitForTimeout(150);
+      }
+      await page.keyboard.type(value, { delay: 35 });
+      await page.waitForTimeout(300);
+      const st = await items();
+      const near = st.inputs.filter((i) => i.type === input.type && Math.abs(i.y - input.y) < 24);
+      const vals = near.map((i) => i.val ?? '');
+      if (vals.includes(value) || (input.type === 'password' && vals.includes('***'))) return true;
+      if (attempt === 1) {
+        console.log(`  ↻ ${label}框没填上（读到 ${vals.filter(Boolean).join('/') || '空'}），重试一次`);
+        await page.waitForTimeout(700);
+      }
+    }
+    return false;
   };
 
   return { shot, items, click, fill };
@@ -337,6 +474,7 @@ async function waitManualCaptcha(page, kit, env, maxSeconds) {
   try {
     while (Date.now() - started < maxSeconds * 1000) {
       await sleep(2000);
+      if (cancelRequested()) throw new Error('收到中止请求（界面点了中止）');
       const gone = !(await detectCaptcha(page));
       if (gone) {
         const waited = Math.round((Date.now() - started) / 1000);
@@ -357,11 +495,57 @@ async function waitManualCaptcha(page, kit, env, maxSeconds) {
 }
 
 // ---------- 单环境登录 ----------
+/**
+ * 2026-12-02 新增：等人工做完「某一步验证」（填邮箱验证码 / 短信码 / 手机验证器 6 位码 / 过可疑活动页面）。
+ *
+ * 和 waitManualCaptcha 的区别：那个只等「滑块/拼图框消失」，判据写死；这个的判据由调用方给
+ * （still(st) 返回 true 表示「还卡在这一步」），因为每种验证页的完成标志不一样。
+ * 完成判据统一取「URL 离开 /login 或 /verify 一类的验证页」—— 人工做完 TikTok 必然跳走。
+ */
+async function waitHumanStep(page, kit, env, maxSeconds, what, still) {
+  console.log('');
+  console.log(`  ⏸️ 需要你手动做一步：${what}`);
+  console.log('     浏览器窗口已打开（如果没看到请点任务栏的 Camoufox），做完我自动接着走。');
+  console.log(`     最多等 ${Math.round(maxSeconds / 60)} 分钟；不想等就关掉窗口，我会跳过这个号。`);
+  console.log('');
+  const started = Date.now();
+  let lastHint = 0;
+  try {
+    while (Date.now() - started < maxSeconds * 1000) {
+      await sleep(3000);
+      // 2026-12-02：人工这步可能等 5 分钟，期间点了中止要立刻停，不能傻等到超时
+      if (cancelRequested()) throw new Error('收到中止请求（界面点了中止）');
+      const st = await kit.items();
+      if (!still(st)) {
+        const waited = Math.round((Date.now() - started) / 1000);
+        console.log(`  ✅ 这步完成了（你用了 ${waited} 秒），继续`);
+        return true;
+      }
+      const waited = Math.round((Date.now() - started) / 1000);
+      if (waited - lastHint >= 30) {
+        lastHint = waited;
+        console.log(`     …还在等（已等 ${waited} 秒 / 最多 ${maxSeconds} 秒）`);
+      }
+    }
+  } catch (e) {
+    // 中止优先：用户点了中止，别把它解释成「窗口被关掉了」
+    if (cancelRequested()) throw new Error('收到中止请求（界面点了中止）');
+    console.log(`  ⚠️ 等待期间窗口没了（${e.message}），跳过这个号`);
+    return false;
+  }
+  return false;
+}
+
+/** 还停在验证页（登录 / 验证码 / 可疑活动）—— 给 waitHumanStep 当「没做完」的判据 */
+const stillOnVerifyPage = (st) => /\/login|\/verify|\/challenge|\/passport/i.test(String(st.url || ''));
+
 async function loginEnv(env, acct) {
   const res = {
     env, username: acct.username, ok: false, step: 'launch',
     startedAt: new Date().toISOString(), shots: [], note: '',
   };
+  // 2026-12-02：留住原始账号行，失败时用来生成「重试文件」（只给程序用，不写进报告）
+  res._acct = acct;
   const t0 = Date.now();
   console.log(`\n──── ${env} ← ${acct.username} ────`);
 
@@ -427,20 +611,80 @@ async function loginEnv(env, acct) {
     // 4) 提交
     res.step = 'submit';
     st = await kit.items();
-    await kit.click(st.items.some((i) => i.t === 'Log in') ? 'Log in' : 'Continue', { pick: 'last' });
-    await page.waitForTimeout(8000);
-    res.shots.push(await kit.shot('after-submit'));
+    /**
+     * 2026-12-02 修（真机踩到两次）：
+     *  ① 提交前再确认表单里真有值 —— 填完表之后如果发生过页面 reload（通道恢复逻辑会 reload），
+     *     输入框会被清空，这时点提交等于空提交，页面一动不动，最后报「停在 submit」。
+     *  ② 点一次没反应就再点一次，并且按 y 取最下面的候选（标题也叫「Log in」，last 不一定对）。
+     */
+    const formEmpty = () => {
+      const u = st.inputs.find((i) => i.type !== 'password');
+      const p = st.inputs.find((i) => i.type === 'password');
+      return !u || !u.val || !p || !p.val;
+    };
+    if (formEmpty()) {
+      console.log('  ↻ 提交前发现表单是空的（中途刷新过），重新填一次');
+      const userBox2 = st.inputs.find((i) => i.type !== 'password' && /username|email/i.test(i.ph)) ||
+        st.inputs.find((i) => i.type !== 'password');
+      const passBox2 = st.inputs.find((i) => i.type === 'password');
+      if (!userBox2 || !passBox2) throw new Error('提交前找不到账号密码框（页面可能被重定向了）');
+      await kit.fill(userBox2, acct.username);
+      await kit.fill(passBox2, acct.password);
+      st = await kit.items();
+    }
+    const submitLabel = st.items.some((i) => i.t === 'Log in') ? 'Log in'
+      : (st.items.some((i) => i.t === 'Continue') ? 'Continue' : '');
+    if (!submitLabel) throw new Error('找不到提交按钮（Log in / Continue）');
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const before = `${st.url}|${st.inputs.map((i) => i.type).join(',')}`;
+      await kit.click(submitLabel, { pick: 'bottom' }).catch((e) => console.log(`  ⚠️ 点「${submitLabel}」失败：${e.message}`));
+      await page.waitForTimeout(attempt === 1 ? 8000 : 5000);
+      st = await kit.items();
+      const after = `${st.url}|${st.inputs.map((i) => i.type).join(',')}`;
+      res.shots.push(await kit.shot(`after-submit-${attempt}`));
+      if (after !== before) break;
+      if (attempt === 1) console.log(`  ↻ 提交后页面没变化，再点一次「${submitLabel}」`);
+    }
 
     // 5) 2FA / 结果
     let totpTried = 0;
+    let lastSig = '';
+    let sameRounds = 0;
     for (let round = 1; round <= 6; round++) {
+      if (cancelRequested()) throw new Error('收到中止请求（界面点了中止）');
       st = await kit.items();
       const body = st.text;
       console.log(`  第 ${round} 轮 | ${st.url.slice(0, 52)} | 输入: ${st.inputs.map((i) => i.ph || i.type).join(',') || '无'}`);
+      // 2026-12-02：把页面文字也打出来（截 120 字）。TikTok 的报错文案只出现在页面上，
+      // 不打出来就只能靠猜 —— 第一次真机跑就是因此把「密码错」误当成「卡在 submit」。
+      console.log(`       页面: ${body.replace(/\s+/g, ' ').slice(0, 120)}`);
+      /**
+       * 2026-12-02 新增：连续两轮页面（URL + 输入框）完全没变化 → 提交根本没生效，
+       * 别再空转剩下 4 轮（每轮 9 秒）。把页面文字带进错误里，用户一眼能看出是密码错/风控/按钮没点中。
+       */
+      const sig = `${st.url}|${st.inputs.map((i) => `${i.ph}:${i.type}`).join(',')}`;
+      if (sig === lastSig) {
+        sameRounds += 1;
+        if (sameRounds >= 2) {
+          throw new Error(`提交后页面 ${sameRounds + 1} 轮没变化，停在登录表单：${body.replace(/\s+/g, ' ').slice(0, 150)}`);
+        }
+      } else {
+        lastSig = sig;
+        sameRounds = 0;
+      }
 
       if (/maximum number of attempts|too many attempts/i.test(body)) {
         res.step = 'rate-limited';
         throw new Error('TikTok 提示尝试次数过多（IP 或该号被限，隔几小时再试）');
+      }
+      /**
+       * 2026-12-02 补：封号/停用单独识别。
+       * 以前这类页面一路跑到 6 轮结束，统一报「未登录成功」，用户会以为流程卡住、
+       * 反复重试同一个已经死掉的号。
+       */
+      if (/account (has been )?(suspended|banned|deactivated|disabled)|your account was (banned|suspended)|账号已?被封|账号已停用/i.test(body)) {
+        res.step = 'banned';
+        throw new Error('这个号已被封禁/停用（不是密码问题，别再重试）');
       }
       if (await detectCaptcha(page)) {
         res.step = 'captcha-manual';
@@ -458,24 +702,87 @@ async function loginEnv(env, acct) {
         }
         continue;
       }
-      if (/incorrect password|password is incorrect|wrong password|invalid password|密码错误/i.test(body)) {
+      /**
+       * 2026-12-02 真机踩出来的（两次）：
+       *  ① TikTok 密码错有一种文案是 "Username or password doesn't match our records. Try again."
+       *  ② 被风控盯上后换成 "Incorrect account or password. 3 attempts remaining." ——
+       *     **这里写着还剩几次机会**，必须当场停手，再试就是在送号。
+       * 原来只认 incorrect password / wrong password，一个都不命中，白转 6 轮后报「停在 submit」。
+       */
+      if (/doesn'?t match our records|does not match our records|incorrect (username or )?password|incorrect account or password|password is incorrect|wrong password|invalid password|attempts remaining|密码错误|账号或密码错误/i.test(body)) {
         res.step = 'bad-password';
-        throw new Error('密码被拒');
+        const left = (body.match(/(\d+)\s*attempts? remaining/i) || [])[1];
+        throw new Error(left
+          ? `密码被拒（TikTok：还剩 ${left} 次机会）—— 已停手，别再试，先确认密码对不对`
+          : '密码被拒（TikTok：Incorrect account or password）—— 已停手，别再试');
       }
 
       const boxes = await page.evaluate(() => document.querySelectorAll('input[maxlength="1"]').length);
-      const onTotp = /2sv\/totp/.test(st.url) || boxes >= 6 ||
-        /authenticator|verification code|6-digit|2-step|2 Factor|Enter the code|验证码/i.test(body);
 
-      if (onTotp) {
+      /**
+       * 2026-12-02 补（老板：「考虑所有用户可能的场景」）：
+       * 先把「不是 2FA」的验证页挑出来。以前一条正则把 verification code / Enter the code / 验证码
+       * 全当 2FA，结果 —— 要收邮箱码、要收短信码、可疑活动 challenge 的页面，都被塞 TOTP 码连试 3 次，
+       * 最后报「2FA 验证码连续错误」。用户以为是 2FA 密钥错了，实际是走错分支、还白烧了尝试次数。
+       */
+      const bodyL = body;
+      const needEmail = /check your (email|inbox)|verify your email|email (verification|code)|code (was )?sent to (your )?(email|inbox)|we sent.*(code|email)|确认邮箱|邮箱验证/i.test(bodyL);
+      const needPhone = /check your phone|code (was )?sent to your (phone|mobile)|text message|sms code|短信|手机验证/i.test(bodyL);
+      const challenged = /verify your identity|unusual activity|suspicious|we noticed something|couldn't (log|sign) you in|account activity|安全验证|账号异常/i.test(bodyL);
+      const is2fa = /2sv\/totp|authenticator app|two-step verification|from your authenticator|2 Factor|2-step verification/i.test(bodyL) ||
+        /2sv\/totp/.test(st.url);
+
+      if ((needEmail || needPhone || challenged) && !is2fa) {
+        const what = needEmail ? '收邮箱验证码填进去' : needPhone ? '收手机短信验证码填进去' : '过一下「可疑活动/身份验证」页面';
+        res.step = needEmail ? 'need-email-code' : needPhone ? 'need-phone-code' : 'challenge';
+        res.needHuman = true;
+        res.shots.push(await kit.shot(res.step));
+        bringBrowserToFront();
+        const done = await waitHumanStep(page, kit, env, CAPTCHA_WAIT, what, stillOnVerifyPage);
+        if (!done) throw new Error(`${what} —— ${CAPTCHA_WAIT} 秒内没等到完成（窗口已留给你，补完可以 --only ${env} 单独重跑）`);
+        await page.waitForTimeout(2000);
+        st = await kit.items();
+        continue;
+      }
+
+      if (is2fa || (boxes >= 6 && !needEmail && !needPhone && !challenged)) {
         res.step = 'totp';
-        if (totpTried >= 3) throw new Error('2FA 验证码连续错误');
-        // 第一次用当前窗口；失败后换下一个时间窗（应对时钟偏差）
-        const offset = totpTried;
-        const code = totp(acct.totpSecret, offset);
-        const left = totpLeft();
-        console.log(`  2FA 验证码 ${code.slice(0, 2)}****（剩余 ${left} 秒，窗口偏移 ${offset}）`);
-        if (!code) throw new Error('账号文件里没有可用的 2FA 密钥');
+        /**
+         * 没密钥：以前直接抛错，紧接着 finally 里 closeFoxPage 把窗口关掉，用户连手动填的机会都没有。
+         * 现在窗口留着，等用户用手机上的验证器 App 自己填（最多 CAPTCHA_WAIT 秒）。
+         */
+        if (!acct.totpSecret) {
+          res.needHuman = true;
+          res.shots.push(await kit.shot('need-2fa-secret'));
+          bringBrowserToFront();
+          const done = await waitHumanStep(page, kit, env, CAPTCHA_WAIT, '用手机验证器 App 填这 6 位码', stillOnVerifyPage);
+          if (!done) {
+            res.step = 'need-2fa-secret';
+            throw new Error('这个号要 2FA 码，但账号文件里没密钥，人工也没在时限内补上');
+          }
+          st = await kit.items();
+          continue;
+        }
+        if (totpTried >= 3) throw new Error('2FA 验证码连续错误（试满 3 次即停手，别再撞把号锁了）');
+        /**
+         * 2026-12-02 修（照 ins-login-batch.mjs:687-702 的写法）：
+         * 原来重试用 `totp(secret, totpTried)` —— offset+1 算的是**下一个 30 秒窗口**的码，
+         * 而服务器只认当前窗口，所以第 2、3 次必然错，白烧尝试次数。正确做法：等窗口过去，仍用 offset 0。
+         */
+        if (totpTried > 0) {
+          const wait = totpLeft() + 1;
+          console.log(`  ⏳ 等 ${wait} 秒进入下一个验证码窗口再试（不跳窗口）`);
+          await page.waitForTimeout(wait * 1000);
+        }
+        // 余量不足 10 秒就先等新窗口：填完就过期会被判「验证码无效」
+        if (totpLeft() < 10) {
+          const wait = totpLeft() + 1;
+          console.log(`  ⏳ 验证码只剩 ${totpLeft()} 秒 → 等 ${wait} 秒到新窗口再填`);
+          await page.waitForTimeout(wait * 1000);
+        }
+        const code = totp(acct.totpSecret, 0);
+        if (!code) throw new Error('账号里的 2FA 密钥格式不对（既不是 base32 也不是 otpauth:// 链接）');
+        console.log(`  2FA 验证码 ${code.slice(0, 2)}****（剩余 ${totpLeft()} 秒）`);
         if (boxes >= 6) {
           const first = st.inputs[0];
           await page.mouse.click(first.x, first.y);
@@ -514,8 +821,15 @@ async function loginEnv(env, acct) {
     console.log(`  ✅ 登录成功 → ${st2.url}`);
   } catch (e) {
     res.note = e.message;
+    /**
+     * 2026-12-02：用户点「中止」不算这个号失败。
+     * ① 不记进失败台账 —— 否则中止一次就把当轮所有号都推进冷却，
+     *    下次真跑时明明没试过却被判「已连续失败 3 次」。
+     * ② 报告里单列，不和真失败混在一起。
+     */
+    res.step = /中止请求/.test(String(e.message)) ? 'cancelled' : res.step;
     res.shots.push(await kit.shot('error'));
-    console.log(`  ❌ ${e.message}`);
+    console.log(res.step === 'cancelled' ? `  ⛔ ${e.message}` : `  ❌ ${e.message}`);
   } finally {
     try { await closeFoxPage(env, API); } catch (_) {}
   }
@@ -557,7 +871,8 @@ function writeAppConfig(mapping) {
     const cfg = JSON.parse(raw);
     const list = Array.isArray(cfg.accounts) ? cfg.accounts : [];
     fs.mkdirSync(path.dirname(APP_CFG), { recursive: true });
-    fs.writeFileSync(`${APP_CFG}.bak-${nowStamp()}`, raw);
+    const bakName = `.bak-${nowStamp()}`;
+    fs.writeFileSync(`${APP_CFG}${bakName}`, raw);
     for (const [env, acct] of Object.entries(mapping)) {
       const idx = Number(env.replace(/\D/g, '')) || 0;
       const name = String(idx).padStart(2, '0');
@@ -575,8 +890,9 @@ function writeAppConfig(mapping) {
     }
     list.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     cfg.accounts = list;
-    fs.writeFileSync(APP_CFG, JSON.stringify(cfg, null, 2));
-    return `已更新 ${list.length} 条账号（备份 .bak-${nowStamp()}）`;
+    // 2026-12-02：原子写 —— user.json 被截断会导致软件打不开（主进程读配置就 throw）
+    writeJsonAtomicSync(APP_CFG, cfg, 2);
+    return `已更新 ${list.length} 条账号（备份 ${bakName}）`;
   } catch (e) {
     return `失败: ${e.message}`;
   }
@@ -600,7 +916,8 @@ function writeState(mapping) {
         at: new Date().toISOString(),
       };
     }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(old, null, 2));
+    // 2026-12-02：改原子写（先写 .tmp 再 rename），断电不会留下半截 JSON
+    writeJsonAtomicSync(STATE_FILE, old, 2);
   } catch (_) { /* 状态文件只是辅助信息 */ }
 }
 
@@ -622,6 +939,11 @@ function writeReport({ results, skipped, created, filePath, configMsg }) {
   L.push(`- 时间：${new Date().toLocaleString('zh-CN')}`);
   L.push(`- 账号文件：\`${filePath}\``);
   L.push(`- 结果：**成功 ${okList.length} / ${results.length}**${failList.length ? `，失败 ${failList.length}` : ''}`);
+  // 2026-12-02：中止和冷却单独说明 —— 混进「失败」会让人以为号有问题
+  const cancelledN = results.filter((r) => r.step === 'cancelled').length;
+  const cooledN = results.filter((r) => r.step === 'cooldown').length;
+  if (cancelledN) L.push(`- ⛔ 本轮被中止：${cancelledN} 个没跑完（不算失败，下次照常跑）`);
+  if (cooledN) L.push(`- ⏸️ 冷却跳过：${cooledN} 个（连续失败 3 次，等一天再试；要强跑加 --no-cooldown）`);
   L.push(`- 应用配置：${configMsg}`);
   if (created.length) L.push(`- 自动新建环境：${created.join(', ')}`);
   L.push('');
@@ -638,6 +960,37 @@ function writeReport({ results, skipped, created, filePath, configMsg }) {
     L.push('| 环境 | 当前账号 | 说明 |');
     L.push('|---|---|---|');
     for (const s of skipped) L.push(`| ${s.env} | ${s.username || '未知'} | ${s.why} |`);
+  }
+  /**
+   * 2026-12-02 新增：失败号另存一份「重试文件」。
+   * 以前失败号只出现在 md 报告表格里，用户要重跑得自己从表格里抄账号密码，
+   * 抄错一个就白跑一轮。现在直接生成一个能喂回 --file 的 txt。
+   * 被封禁（banned）的号不放进重试文件 —— 重试也没用，只会白烧 IP。
+   */
+  const retryable = results.filter((r) => !r.ok && !['banned', 'cancelled', 'cooldown'].includes(r.step));
+  if (retryable.length) {
+    const rf = path.join(REPORTS, `retry-${nowStamp()}.txt`);
+    const lines = retryable.map((r) => {
+      const a = r._acct || {};
+      const cols = [a.username, a.password, a.email, a.emailPassword, a.totpSecret, a.region];
+      // 从尾往前去掉空列，保证重跑时解析回原来那几个字段
+      while (cols.length > 2 && !cols[cols.length - 1]) cols.pop();
+      return cols.map((x) => String(x == null ? '' : x)).join('｜');
+    });
+    fs.writeFileSync(
+      rf,
+      `# 上次失败的 ${retryable.length} 个号，下面这行命令直接重跑（改完密码的也可以改这一行）\n${lines.join('\n')}\n`,
+    );
+    const rel = path.relative(ROOT, rf).replace(/\\/g, '/');
+    L.push('');
+    L.push('## 失败重试');
+    L.push('');
+    L.push(`失败 ${retryable.length} 个${results.length - okList.length > retryable.length ? `（其中 ${results.length - okList.length - retryable.length} 个已封禁，不列入）` : ''}，已生成重试文件：\`${rel}\``);
+    L.push('');
+    L.push('```');
+    L.push(`node scripts/tk-login-batch.mjs --file "${rel}" --gap 90`);
+    L.push('```');
+    console.log(`  📋 失败重试文件 → ${rel}`);
   }
   fs.writeFileSync(f, L.join('\n'));
   return f;
@@ -958,8 +1311,16 @@ async function runQrMode() {
   }
 
   const { rows, skipped: badLines } = parseAccounts(text);
-  console.log(`  解析出 ${rows.length} 个账号${badLines.length ? `，忽略 ${badLines.length} 行无效/表头内容` : ''}`);
-  if (!rows.length) { console.log('  ❌ 没有可用账号'); process.exit(1); }
+  console.log(`  解析出 ${rows.length} 个账号${badLines.length ? `，跳过 ${badLines.length} 行` : ''}`);
+  if (badLines.length) {
+    for (const b of badLines.slice(0, 10)) console.log(`     · 跳过「${b.line}」— ${b.why}`);
+    if (badLines.length > 10) console.log(`     · ……另有 ${badLines.length - 10} 行，明细见本次报告`);
+  }
+  if (!rows.length) {
+    console.log('  ❌ 没有可用账号');
+    console.log('     每行格式：用户名｜密码｜邮箱｜邮箱密码｜2FA密钥｜地区（后 4 列可以空着，最少两列）');
+    process.exit(1);
+  }
 
   // 2) 现有环境 + 模板
   const profiles = await listFoxProfiles(API);
@@ -986,7 +1347,25 @@ async function runQrMode() {
     plan.push({ index, env, acct: rows[index - 1], exists });
     if (!exists && !NO_CREATE && !toCreate.includes(env)) toCreate.push(env);
   }
-  if (!plan.length) { console.log('  ⚠️ 没有需要处理的环境（检查 --from/--to/--only）'); process.exit(0); }
+  if (!plan.length) {
+    /**
+     * 2026-12-02：`--only TK12` 指名一个「存在但没分配账号」的环境时，原来只报
+     * 「没有需要处理的环境（检查 --from/--to/--only）」—— 用户以为参数写错了，
+     * 实际是那个环境在 env-accounts.json 里没有归属（比如刚建的空环境）。
+     * 现在直说：它在不在、谁占着它、该怎么办。
+     */
+    if (ONLY) {
+      const owner = Object.entries(state).find(([e]) => String(e).toUpperCase() === ONLY);
+      const exists = envNames.includes(ONLY);
+      console.log(`  ⚠️ 环境 ${ONLY} ${exists ? '存在，但这一轮没有它的账号' : '还不存在（从没建过）'}`);
+      if (owner && owner[1] && owner[1].username) console.log(`     它现在挂着的账号：${owner[1].username}`);
+      console.log(`     账号文件解析出 ${rows.length} 行，现有环境 ${envNames.length} 个：${envNames.slice(0, 14).join(', ')}${envNames.length > 14 ? ' …' : ''}`);
+      console.log('     要对某个号单独重登：--only 后面写**它的环境名**（界面「环境」页能看到对应关系）。');
+      process.exit(0);
+    }
+    console.log('  ⚠️ 没有需要处理的环境（检查 --from/--to/--only）');
+    process.exit(0);
+  }
 
   // 4) 判定是否已登录
   for (const p of plan) {
@@ -997,9 +1376,30 @@ async function runQrMode() {
     }
   }
 
-  const willRun = plan.filter((p) => FORCE || !p.loggedIn);
-  const skippedList = plan.filter((p) => !FORCE && p.loggedIn)
-    .map((p) => ({ env: p.env, username: p.currentUser, why: '已有登录态（加 --force 可覆盖）' }));
+  /**
+   * 2026-12-02 新增：环境占用检查。
+   * openFoxPage 内部会调 foxStopOthers —— 把别的正在跑的环境全关掉。
+   * 用户在「正在发布 / 正在养号」时点批量登录，会把这些任务直接掐死，用户以为任务自己崩了。
+   * 现在：正在跑的环境一律跳过并明说，不硬闯。
+   */
+  let runningEnvs = [];
+  try {
+    const r = await foxRunning(API);
+    runningEnvs = (Array.isArray(r) ? r : [])
+      .map((x) => String((x && (x.name || x.env)) || x || '').toUpperCase())
+      .filter(Boolean);
+  } catch (_) { /* 查不到就当没有，不因为这个卡住整轮 */ }
+  if (runningEnvs.length) {
+    console.log(`\n  ⚠️ 这些环境现在开着（可能在发布/养号/采集）：${runningEnvs.join(', ')}`);
+    console.log('     登录会开新窗口，正开着的那几个本轮跳过；要登它们就等任务跑完再来。');
+  }
+  const busyList = plan.filter((p) => runningEnvs.includes(p.env))
+    .map((p) => ({ env: p.env, username: p.acct.username, why: '环境正开着（在跑别的任务），本轮没动它' }));
+
+  const willRun = plan.filter((p) => (FORCE || !p.loggedIn) && !runningEnvs.includes(p.env));
+  const skippedList = plan.filter((p) => !FORCE && p.loggedIn && !runningEnvs.includes(p.env))
+    .map((p) => ({ env: p.env, username: p.currentUser, why: '已有登录态（加 --force 可覆盖）' }))
+    .concat(busyList);
 
   // 5) 计划预览
   console.log(`\n  ── 执行计划 ──`);
@@ -1012,6 +1412,21 @@ async function runQrMode() {
   if (DRY) {
     console.log('\n  （--dry-run：未启动任何浏览器）');
     process.exit(0);
+  }
+  /**
+   * 2026-12-02 新增：新建环境前先确认内置代理段有端口在听。
+   * 以前 allocateProxy 只打一行警告，就拿死代理去建环境，最后统一报「环境启动失败」，
+   * 用户以为是程序坏了，实际是「配置 → 网络节点」没配。现在一次说清并停手，一个环境都不建。
+   */
+  if (toCreate.length) {
+    const probePort = nextRelayPort(allocatedProxies.map((p) => ({ proxy: p })));
+    const up = await portListening(probePort).catch(() => false);
+    if (!up) {
+      console.log(`\n  ❌ 要新建 ${toCreate.length} 个环境，但本地代理端口 ${probePort} 没在监听。`);
+      console.log('     通常是「配置 → 网络节点」没配节点，或者内核没起来。');
+      console.log('     先把节点配好再跑这一轮 —— 现在停手，一个环境都没建、一个号都没登。');
+      process.exit(1);
+    }
   }
   if (!willRun.length) {
     console.log('  没有需要跑的环境，结束。');
@@ -1040,15 +1455,43 @@ async function runQrMode() {
 
   // 7) 逐个登录
   const results = [];
+  const total = willRun.length;
   for (let i = 0; i < willRun.length; i++) {
     const p = willRun[i];
+    /**
+     * 2026-12-02 三件事一起加在这里：
+     *  ① @@PROGRESS / @@RESULT 机器可读行 —— 界面以前靠数 ✅/❌ 行算进度，
+     *     脚本每个号打两行（结论 + 汇总）再加「✅ 已登录」这类过程行，进度能跳到 20/10。
+     *     现在脚本主动报「第几个 / 共几个 / 在干什么」，界面只认这个。
+     *  ② 中止：每号开始前先看 run-cancel.flag —— 界面上点了中止，最多等这一个号跑完就停，
+     *     不会继续开下一个号。
+     *  ③ 冷却：同一个号失败满 3 次就先跳过（--no-cooldown 可强制）。
+     */
+    if (cancelRequested()) {
+      console.log('  ⛔ 收到中止请求，不再开始新的号（本轮已跑完的照常出报告）');
+      break;
+    }
+    const cool = cooldownLeft(p.acct);
+    if (cool) {
+      console.log(`  ⏸️ ${p.env} ${p.acct.username} 跳过：${cool}`);
+      results.push({ env: p.env, username: p.acct.username, ok: false, step: 'cooldown', note: cool, shots: [], _acct: p.acct });
+      console.log(`@@RESULT bad ${p.env}`);
+      continue;
+    }
+    console.log(`@@PROGRESS ${i + 1}/${total} ${p.env} 正在登录`);
     const r = await loginEnv(p.env, p.acct);
     results.push(r);
+    recordFailure(p.acct, r);
+    console.log(`@@RESULT ${r.ok ? 'ok' : 'bad'} ${p.env}`);
     if (r.ok) writeState({ [p.env]: p.acct });
     if (i < willRun.length - 1) {
       console.log(`  … 等待 ${GAP} 秒再下一个`);
       await sleep(GAP * 1000);
     }
+  }
+  if (cancelRequested()) {
+    clearCancel();
+    console.log('  ⛔ 已按「中止」停下（窗口已关、报告照写）');
   }
 
   // 8) 收尾：配置、报告、归档文件

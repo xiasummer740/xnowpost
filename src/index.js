@@ -767,9 +767,15 @@ main()
 process.on('unhandledRejection', (reason) => {
   console.error('❌ unhandledRejection: ' + (reason?.stack || reason));
   process.exitCode = 1;
+  // 2026-12-02 审查 P2-12：只设退出码不管用。
+  // 上面那个 2 秒兜底只挂在 main().then() 里，异常若发生在 main 之外（引擎里未 await 的
+  // Promise），事件循环还有 ffmpeg/axios/浏览器句柄 → 进程挂着不退出，调度器要等
+  // 45 分钟超时才判「未确认」，这期间一直占着账号环境。3 秒足够 stdout flush，然后强制退。
+  setTimeout(() => process.exit(1), 3000).unref();
 });
 
 process.on('uncaughtException', (err) => {
   console.error('❌ uncaughtException: ' + (err?.stack || err));
   process.exitCode = 1;
+  setTimeout(() => process.exit(1), 3000).unref();
 });

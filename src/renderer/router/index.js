@@ -3,6 +3,8 @@ import { createRouter, createWebHashHistory } from 'vue-router';
 const routes = [
   { path: '/', name: 'Dashboard', component: () => import('../views/Dashboard.vue') },
   { path: '/accounts', name: 'Accounts', component: () => import('../views/Accounts.vue') },
+  // 账号库：需手机验证、暂登不上的号集中在这里（后台读 data/need-phone-verify.txt）
+  { path: '/accounts-library', name: 'AccountsLibrary', component: () => import('../views/AccountsLibrary.vue') },
   // 平台：一个平台一张卡（TikTok / Instagram / 小红书 …），加新平台只改 platforms.js + 一个 scraper
   { path: '/platforms', name: 'Platforms', component: () => import('../views/Platforms.vue') },
   // 浏览器环境：原来只能去浏览器内核自己的窗口做的事（新建/删除/启动/停止/测出口）

@@ -57,7 +57,7 @@
           </svg>
         </span>
         <h2>环境列表</h2>
-        <span class="x-hint">一条环境一条代理端口；启动/停止直接驱动浏览器</span>
+        <span class="x-hint">一条环境一条 SK5 出口；启动/停止直接驱动浏览器</span>
         <span class="x-spacer"></span>
         <span class="x-tag">{{ envs.length }} 个</span>
       </div>
@@ -71,7 +71,7 @@
           <tr>
             <th class="c-env">环境</th>
             <th class="c-acc">账号</th>
-            <th class="c-port">代理端口</th>
+            <th class="c-port">出口 IP</th>
             <th class="c-tz">时区 / 语言</th>
             <th class="c-login">登录态</th>
             <th class="c-state">状态</th>
@@ -90,13 +90,27 @@
               <span v-if="e.passwordSet" class="dot ok" title="已存密码"></span>
               <span v-if="e.totpSet" class="dot ok" title="已存 2FA 密钥"></span>
             </td>
-            <td class="c-port">
-              <template v-if="e.port">
-                <span class="mono">{{ e.port }}</span>
-                <span v-if="!e.portOk" class="tag-warn" title="中继配置里没有这条端口">未监听</span>
+            <!--
+              2026-11-30 用户口径：「这些端口的显示我觉得有些多余」——
+              本地端口（127.0.0.1:1080 那种）只是浏览器进内核的入口，用户不该关心；
+              他要看的是「这个号从哪个 IP 出去」。端口降级到 tooltip，主列只显示出口 IP。
+            -->
+            <td class="c-port" :title="e.port ? `本地中继端口 ${e.port}` : ''">
+              <!-- 实测值优先（点过「测出口」）：它能发现「台账写 A、实际出口 B」这种对不上 -->
+              <template v-if="ipInfo[e.env]">
+                <span class="mono">{{ ipInfo[e.env] }}</span>
+                <span v-if="e.port && !e.portOk" class="tag-warn" title="中继配置里没有这条端口">未监听</span>
+              </template>
+              <!-- 没测过就用台账里的（秒出，不用等网络） -->
+              <template v-else-if="e.exitIp">
+                <span class="mono">{{ e.exitIp }}</span>
+                <span v-if="e.port && !e.portOk" class="tag-warn" title="中继配置里没有这条端口">未监听</span>
+              </template>
+              <template v-else-if="e.port">
+                <span class="muted">未分配</span>
+                <div class="ip-line">去「代理分配」给这个号分一条</div>
               </template>
               <span v-else class="tag-warn">没配代理</span>
-              <div v-if="ipInfo[e.env]" class="ip-line">{{ ipInfo[e.env] }}</div>
             </td>
             <td class="c-tz">
               <span class="muted">{{ e.timezone || '自动' }}</span>
@@ -170,10 +184,18 @@
             <input v-model="form.name" class="x-input" :placeholder="namePlaceholder" />
             <p class="hint">账号页 / 定时任务里就用这个名字，建议接着编号往下排。</p>
           </div>
+          <!--
+            2026-11-30 用户口径：「这些端口的显示我觉得有些多余」——
+            端口不再让用户填（填错就撞号）。改成只说明「自动分一条空闲 SK5」，
+            真正分配在后端 `envs:create` 里做：挑一条没被占用的节点 + 一个没被占用的端口。
+          -->
           <div class="field">
-            <label>代理端口</label>
-            <input v-model="form.port" class="x-input" :placeholder="`自动分配 ${suggestPort}`" />
-            <p class="hint">一条环境一条端口，绝不能共用（1090 起顺序递增；留空自动分配）。</p>
+            <label>出口 SK5</label>
+            <div class="x-input port-auto">自动分配一条空闲的</div>
+            <p class="hint">
+              一条环境一条 SK5，系统会挑一条没被别的号占用的 —— 两个号不会同时从同一个 IP 出去。
+              没有空闲 SK5 时会拦住不让建，先去「SK5」页补清单。
+            </p>
           </div>
           <div class="field">
             <label>时区</label>
@@ -275,11 +297,8 @@ const TZ_LIST = [
 ];
 const LOCALE_LIST = ['en-US', 'en-GB', 'zh-CN', 'ja-JP', 'ko-KR', 'de-DE', 'fr-FR', 'th-TH'];
 
-const suggestPort = computed(() => {
-  const used = envs.value.map((e) => Number(e.port) || 0);
-  const top = Math.max(1089, ...used);
-  return Math.min(1109, top + 1);
-});
+// 2026-11-30：`suggestPort`（算"下一个端口应该是多少"）已删除 ——
+// 端口不再由界面推算，改由后端 `envs:create` 从代理台账里挑空闲的（连同 SK5 一起分配）。
 
 function say(text, kind = 'info') {
   msg.value = text;
@@ -428,7 +447,8 @@ async function doCreate() {
       say(`❌ ${r?.message || '创建失败'}`, 'err');
       return;
     }
-    say(`✅ 已创建 ${r.env}（${platformOf(form.platform).name} · 代理端口 ${r.port}）`, 'ok');
+    const exitLabel = r.exit?.host ? `${r.exit.host}` : '自动分配的出口';
+    say(`✅ 已创建 ${r.env}（${platformOf(form.platform).name} · 出口 ${exitLabel}）`, 'ok');
     closePanel();
     await refresh();
   } catch (e) {
@@ -504,7 +524,7 @@ async function ipCheck(e) {
       say(`✅ ${e.env} 出口：${ipInfo[e.env]}${warn}`, warn ? 'info' : 'ok');
     } else {
       ipInfo[e.env] = `不通：${r?.message || '未知原因'}`;
-      say(`❌ ${e.env} 出口不通：${r?.message || '未知原因'}（检查这条端口的中继）`, 'err');
+      say(`❌ ${e.env} 出口不通：${r?.message || '未知原因'}（去「SK5」页看这条出口的凭据/到期日）`, 'err');
     }
   } catch (err) {
     ipInfo[e.env] = `不通：${err?.message || err}`;
@@ -659,6 +679,12 @@ onBeforeUnmount(() => {
   color: var(--info);
   font-family: var(--font-mono);
   white-space: nowrap;
+}
+/* 只读提示框（「自动分配一条空闲的」）—— 看着像输入框但不让改，避免用户以为能填端口 */
+.port-auto {
+  color: var(--text-3);
+  cursor: default;
+  user-select: none;
 }
 
 .pill {

@@ -153,3 +153,40 @@ test('describeHolder 说人话', () => {
 test('lockFile 落在 data/run.lock', () => {
   assert.equal(lockFile('C:/d'), path.join('C:/d', 'data', 'run.lock'));
 });
+
+/**
+ * 2026-12-01 实测：`data/run.lock` 变成 146 字节全 0x00（应用被强杀时 NTFS 留下的空洞），
+ * `readLock()` 解析失败返回 null，beat 每次静默 return false —— 调度器进程（pid 8716）
+ * 活着，beatAt 却停了 5 小时，锁形同死锁，日志里一个字都没有。
+ */
+test('beat：锁内容损坏（全 0x00）→ 用自己 pid/kind 重建，返回 true', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'run.lock');
+  fs.writeFileSync(file, Buffer.alloc(146));   // 真机抓到的形状：146 个 0x00
+  assert.equal(readLock(file), null);          // 先确认确实读不出来
+
+  const ok = beat(file, { pid: 4321, kind: 'publish' });
+  assert.equal(ok, true);
+
+  const fixed = readLock(file);
+  assert.ok(fixed, '重建后必须能正常解析');
+  assert.equal(fixed.pid, 4321);
+  assert.equal(fixed.kind, 'publish');
+  assert.equal(fixed.repaired, 'unreadable-lock');
+});
+
+test('beat：锁文件不存在 → 不复活（已正常释放的锁不许凭空出现）', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'run.lock');
+  assert.equal(beat(file, { pid: 4321 }), false);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('beat：锁被别的活进程持着 → 不改写别人的锁', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'run.lock');
+  tryAcquire(file, { kind: 'job', pid: 1111 });
+  const before = fs.readFileSync(file, 'utf-8');
+  assert.equal(beat(file, { pid: 2222, kind: 'publish' }), false);
+  assert.equal(fs.readFileSync(file, 'utf-8'), before, '别人的锁一个字节都不能动');
+});

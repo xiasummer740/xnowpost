@@ -11,8 +11,11 @@
  * 纯函数，单测 tests/unit/proxy-assign.test.js。
  */
 import { localRelayPort } from '../collector/proxy-ports.js';
-
-const DEFAULT_PORTS = Array.from({ length: 30 }, (_, i) => 1080 + i);
+// 端口池必须和 xray-config.js 用同一份（2026-11-30 起 128 条 / 1080–1207）。
+// 2026-12-02 审查 P2-16：原来是这里再硬写一次 `Array.from({length:128})`，
+// 改一处忘另一处就会出现「台账算出一个内核里不存在的端口」，表现为该环境永远没网
+// （2026-11-28 YT01 共用出口那类事故的同款土壤）。改成直接 import 那一份。
+import { DEFAULT_PORTS } from './xray-config.js';
 
 /**
  * @param {object} o

@@ -24,6 +24,44 @@ function loadPrompt(type) {
   );
 }
 
+/**
+ * 「我的要求」—— 用户在界面上看到、能改的那段人话。
+ *
+ * 三级来源（2026-12-01 老板口径「我的要求要用户看得见、改坏了能恢复」）：
+ *   ① <DATA_DIR>/config/requirements.txt —— 用户改过的（%APPDATA%\xnowpost\config\，
+ *      覆盖安装不会丢；主进程通过 XNOWPOST_DATA_DIR 环境变量把它传进引擎）
+ *   ② config/requirements（default.json 里的字段）—— 兼容手工配置
+ *   ③ config/prompts/requirements_default.txt —— 出厂原文，只读，永远不动
+ * 界面上点「恢复默认」= 删掉 ①，「我的要求」立刻回到 ③ 的原文。
+ */
+export function loadRequirements() {
+  // ① 用户改过的
+  const dataDir = process.env.XNOWPOST_DATA_DIR;
+  if (dataDir) {
+    try {
+      const p = path.join(dataDir, 'config', 'requirements.txt');
+      if (fs.existsSync(p)) {
+        const t = fs.readFileSync(p, 'utf-8').trim();
+        if (t) return t;
+      }
+    } catch {
+      /* 读不到就往下走，出厂原文永远不会缺 */
+    }
+  }
+  // ② 手工配在 default.json 里的
+  const cfg = getEngineConfig() || {};
+  const custom = typeof cfg.requirements === 'string' ? cfg.requirements.trim() : '';
+  if (custom) return custom;
+  // ③ 出厂原文
+  try {
+    return fs
+      .readFileSync(path.join(__dirname, '..', '..', 'config', 'prompts', 'requirements_default.txt'), 'utf-8')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
 // 防注入：清洗策略描述中的潜在指令覆盖词
 function sanitizeForPrompt(text) {
   return text
@@ -156,6 +194,20 @@ function buildPrompt(template, strategy) {
     .replace(/\{STRATEGY_LABEL\}/g, sanitizeForPrompt(strategy.label))
     .replace(/\{STRATEGY_DESC\}/g, sanitizeForPrompt(strategy.desc))
     .replace(/\{SCENE_COUNT\}/g, String(getSceneCount()));
+
+  // 「我的要求」= 界面上那段人话，放在整份提示词最前当总纲（2026-12-01 老板口径：
+  // 「用户只描述想法、AI 负责翻译、要求必须显示出来」）。
+  // 用户改了这里 → 生成结果真的变；两台电脑粘同一段 → 结果一致。
+  const userReq = loadRequirements();
+  if (userReq) {
+    prompt = `## 本次生成的总要求（最高优先级：与下文任何一条冲突时，以本段为准）
+
+${userReq}
+
+---
+
+${prompt}`;
+  }
 
   // 市场隔离（2026-11-04 用户口径「海外和国内的业务要放在不同的视频里」）：
   // 模板里只保留两段"业务参考"文字，真正生效哪一段由这里决定 ——

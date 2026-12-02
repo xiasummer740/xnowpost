@@ -64,8 +64,12 @@ const TIMEOUTS = {
 };
 // 宿主比子进程多留的收尾时间（关浏览器、写标记/账本、写轮次记录）
 const PUBLISH_SLACK_MS = 5 * MIN;
-// 批量任务里每个号的发布留量：生成完顺路发布，单号最长等 15 分钟（含内容审查）
-const BATCH_PUBLISH_ALLOW_MS = 15 * MIN;
+// 批量任务里每个号的发布留量：生成完顺路发布，单号最长等 25 分钟（含内容审查）。
+// 2026-12-01 改：原来 15 分钟不够 —— 生成+上传+检查就吃掉 10 分钟，留给 TikTok 审查
+// 只剩 3~5 分钟，21:19 TK06、20:49 TK01 都是预算到点被 break，日志却写"审查 10 分钟超时"，
+// 把"预算不够"误报成"审查太慢"。给到 25 分钟后，审查慢的号也能等到公开；
+// 审查快的号（多数 3.5 分钟就公开）根本用不到这么多，总时长不会翻倍。
+const BATCH_PUBLISH_ALLOW_MS = 25 * MIN;
 
 // 找到真正的 node.exe（不用 process.execPath 因为 electron.exe 是 GUI 程序，windowsHide 对它无效）
 function findNodeExe() {
@@ -259,6 +263,37 @@ function runOnce(args, { timeoutMs, env = null }) {
       timedOut = true;
       const res = await killTree(child.pid, { onLog: log });
       if (res.ok) log(`⏱️ 超时 ${Math.round(timeoutMs / 1000)}s，已连同子进程树一起结束（PID ${child.pid}）`);
+      /**
+       * 2026-12-01 全流程审查 P0-6：杀掉进程树也可能失败
+       * （安全软件拦 taskkill / 进程变成僵尸 / 句柄被占用）。
+       *
+       * 老代码只在 `child.on('close')` 里结算这一轮：进程不出 close 时这个 Promise
+       * 永不 settle，`serial-queue` 的 tail 就永久挂住 —— 之后**所有**闹钟静默不跑，
+       * 日志里只有一行超时，界面上灯还是亮的。整晚白丢比杀不掉一个进程严重得多。
+       *
+       * 现在：再等 20 秒还不 close 就强制按超时结算，并把 PID 记进
+       * `data/stuck-pids.json`，下一轮开跑前可以照单清理。
+       */
+      if (!settled) {
+        log(`⚠️ 结束 PID ${child.pid} 后 20 秒内没收到退出回执 —— 到点就按超时结算，不卡住后面的任务`);
+        const forceTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            const p = dataPath('data', 'stuck-pids.json');
+            const prev = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf-8')) : [];
+            const list = Array.isArray(prev) ? prev : [];
+            list.push({ pid: child.pid, at: new Date().toISOString(), label: String((args && args[0]) || '') });
+            fs.writeFileSync(p, JSON.stringify(list.slice(-50), null, 2));
+          } catch (_) { /* 记不下来也要把这一轮结算掉 */ }
+          finish({
+            ok: false,
+            timeout: true,
+            code: null,
+            message: `超时 ${Math.round(timeoutMs / 1000)}s，进程拒绝退出（PID ${child.pid} 已记入 stuck-pids.json）`,
+          });
+        }, 20000);
+        if (typeof forceTimer.unref === 'function') forceTimer.unref();
+      }
     }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
 
@@ -476,7 +511,18 @@ async function runJob(job) {
       log(`⚠️ 以下环境未登录，采集大概率会失败：${pre.out.map(r => r.env).join(', ')}`);
       log('   请到账号页点「启动」→ 手动登录（或用「批量登录」），再等下一轮。');
     }
-    return outcomeOf(await runWithRetry(args, job.label, { kind: 'collect' }));
+    // 2026-12-02 审查 P1-11：超时按账号数算，别用固定 15 分钟。
+    // 单个号典型 60~120 秒（关其他环境 → 开环境最多等 150 秒 → 抓页面 → 关窗），
+    // 11 个号光开浏览器就吃掉 15 分钟预算 → 宿主强杀、整轮判失败，
+    // 而且**超时一律不重试**（下面 runWithRetry 的 timeout 分支直接 break），
+    // 用户看到的是「采集失败」，其实只是预算不够。
+    // 口径对齐养号分支：每号 3 分钟 + 5 分钟余量，且不低于默认值。
+    const collectBudgetMin = Math.ceil(envs.length * 3 + 5);
+    const collectTimeoutMs = Math.max(TIMEOUTS.collect, collectBudgetMin * MIN);
+    if (collectTimeoutMs > TIMEOUTS.collect) {
+      log(`⏱️ ${envs.length} 个号采集：预算放宽到 ${collectBudgetMin} 分钟（默认 ${Math.round(TIMEOUTS.collect / MIN)} 分钟不够）`);
+    }
+    return outcomeOf(await runWithRetry(args, job.label, { kind: 'collect', timeoutMs: collectTimeoutMs }));
     // daily.js 已被 collector/index.js 内部调用，无需单独执行
   } else if (job.mode === 'publish') {
     /**
@@ -535,6 +581,13 @@ async function runJob(job) {
     log(`📤 发布平台：${platform}（目标环境 ${targetEnv}）`);
     return outcomeOf(await runWithRetry(pubArgs, job.label, {
       kind: 'publish',
+      // 不重试：发布是不可逆动作。
+      // 2026-12-02 审查 P1-7：原来这里没写 retryOnFail，publishAll 在 failed>0 时退出码 1，
+      // 于是 runWithRetry 会**把整批重扫重发 3 次** —— 同一批视频反复往 TikTok 草稿里传，
+      // 更糟的是 tiktok.js 的兜底点击路径在 btn.click() 之后才写 .published，
+      // 万一进程正好在那一瞬被宿主超时杀掉，下一轮就会把已经发出去的内容再发一遍。
+      // 宁可这一轮报失败让老板自己看日志，也不能重复发布（点出去就收不回来）。
+      retryOnFail: false,
       // 宿主超时 = 子进程总预算 + 收尾余量；总预算交给子进程逐条分配，
       // 这样"待发 2 条"时不会第一条吃掉 30 分钟、第二条被宿主掐死半路。
       timeoutMs: TIMEOUTS.publish + PUBLISH_SLACK_MS,
@@ -677,9 +730,22 @@ async function runJob(job) {
     let published = 0;
     let unconfirmed = 0;
 
+    // 2026-12-02 审查 P2-17：totalMs 原来只出现在上面那行日志里，从没真正截断过。
+    // 11 个号 × 55 分钟 = 上限 10 小时，会跨过当天后面所有闹钟（它们只能串行干等）。
+    const batchStartMs = Date.now();
     for (let i = 0; i < queue.length; i += 1) {
       const account = queue[i];
       const tag = `账号 ${account}（${i + 1}/${queue.length}）`;
+      if (i > 0 && Date.now() - batchStartMs + perAccountMs > totalMs) {
+        const left = queue.slice(i);
+        log(`⏱️ 整轮额度 ${Math.round(totalMs / MIN)} 分钟用完，剩下 ${left.length} 个号本轮跳过：${left.join(', ')}`);
+        log('   要跑完就少勾几个号，或把这个闹钟提前 —— 每个号都给了完整预算，硬塞会把后面的闹钟全拖后。');
+        for (const a of left) {
+          skippedList.push(a);
+          if (runAccounts) runAccounts.set(resolveEnvs(a, cfg)[0] || a, 'warn', `⏱️ ${a} 本轮额度用完，跳过`);
+        }
+        break;
+      }
       // 登录态：未登录的号直接跳过（生成出来也发不出去，还白花钱）
       const envsOfThis = resolveEnvs(account, cfg);
       const outNow = envsOfThis.filter((e) => loggedOutEnvs.has(e));
@@ -824,7 +890,8 @@ async function runJobTracked(job) {
   FIRED_TODAY.add(guard.key);
   // 串行队列：cron 到点就入队；前面还没跑完就排队等着（老实现是 spawnSync 占死事件循环，
   // 跨过下一轮的分钟 = 那一轮当天静默消失。宁可晚几分钟，也不能悄悄少发一条）。
-  return RUN_QUEUE.push(() => executeJob(job), job);
+  // guard.key 一起传下去：万一这轮因为「等锁超时」被放弃，要能把刚登记的键撤回（见 executeJob）。
+  return RUN_QUEUE.push(() => executeJob(job, guard.key), job);
 }
 
 /**
@@ -849,7 +916,7 @@ async function preflightFoxProfile(what) {
 }
 
 /** 真正跑一轮（已进入串行队列，同一时刻只有一个） */
-async function executeJob(job) {
+async function executeJob(job, firedKey = '') {
   // 跨进程互斥：界面上手动「发布 / 采集」时，调度器别去抢同一个指纹环境
   // （openFoxPage 会 foxStopOthers 把对方的浏览器关掉，两边都失败）。
   const acquired = await runLock.waitForLock(LOCK_FILE, {
@@ -857,11 +924,23 @@ async function executeJob(job) {
     timeoutMs: LOCK_WAIT_MS,
     onWait: (m) => log(m),
   });
-  if (!acquired.ok) {
-    log(`⚠️ ${runLock.describeHolder(acquired.holder)} 占用超过 ${Math.round(LOCK_WAIT_MS / 60000)} 分钟，本轮仍然继续（总比整晚不干活好）`);
+  /**
+   * 2026-12-01 全流程审查 P0-4：抢不到锁就**放弃本轮**。
+   *
+   * 老行为是「占用超过 20 分钟，本轮仍然继续（总比整晚不干活好）」。
+   * 两个调度器同时活着时（主进程被强杀、node 子进程没跟着死，重开应用又拉起一个），
+   * 「继续」= 同一个环境被开两次、同一账号重复发布、浏览器被 foxStopOthers 互相关掉。
+   * 少跑一轮只是少一轮，重复发布会被平台当成机器人 —— 孰重孰轻很清楚。
+   * 放弃也要落一条 skipped 记录，界面能看见「为什么没跑」，不是静默消失。
+   */
+  const lockMissed = acquired.ok ? '' : (runLock.describeHolder(acquired.holder) || '另一个任务');
+  if (lockMissed) {
+    log(`⛔ ${lockMissed} 占着锁超过 ${Math.round(LOCK_WAIT_MS / 60000)} 分钟 —— 本轮跳过，不重复跑`);
   }
-  const beatTimer = setInterval(() => { try { runLock.beat(LOCK_FILE); } catch (_) { /* ignore */ } }, runLock.BEAT_MS);
-  if (typeof beatTimer.unref === 'function') beatTimer.unref();
+  const beatTimer = acquired.ok
+    ? setInterval(() => { try { runLock.beat(LOCK_FILE, { kind: job.mode === 'warmup' ? 'warmup' : 'job' }); } catch (_) { /* ignore */ } }, runLock.BEAT_MS)
+    : null;
+  if (beatTimer && typeof beatTimer.unref === 'function') beatTimer.unref();
 
   const startedAtMs = Date.now();
   captureLines = [];
@@ -869,7 +948,20 @@ async function executeJob(job) {
   runAccounts = createAccountCollector();   // 逐号结论流式收集（见 forward()）
   let outcome = { result: 'failed', reason: '' };
   try {
-    outcome = (await runJob(job)) || { result: 'ok', reason: '' };
+    if (lockMissed) {
+      // 2026-12-02 审查 P1-8：等锁超时被放弃的这一轮，必须把入队时登记的键**撤回**。
+      // 原来只写一条 skipped 就完事：FIRED_TODAY 里已经有这条 job、runs 里也落了一条记录，
+      // 于是当天 cron 再触发被去重拦住、catch-up（catch-up.js:53 按 ran.has(id) 判）也认为
+      // 「今天跑过了」—— 结果是**这一条当天再也没有第二次机会，用户完全不知道内容没发**。
+      // 撤回后：当天还剩的时间窗里再触发一次就能补上；真补不上，界面也仍然只有一条 skipped 记录可查。
+      if (firedKey) {
+        FIRED_TODAY.delete(firedKey);
+        log('   ↺ 已撤回「今天跑过」登记 —— 今天剩下的时间里再触发还能补上这一轮');
+      }
+      outcome = { result: 'skipped', deferred: true, reason: `等锁超时（${lockMissed}），本轮不跑，稍后还能补` };
+    } else {
+      outcome = (await runJob(job)) || { result: 'ok', reason: '' };
+    }
   } catch (e) {
     outcome = { result: 'failed', reason: String((e && e.message) || e) };
     log(`⚠️ 任务异常（${job.label}）: ${outcome.reason}`);
@@ -889,6 +981,9 @@ async function executeJob(job) {
         finishedAtMs: Date.now(),
         result: outcome.result,
         reason: outcome.reason,
+        // 2026-12-02 审查 P1-8：等锁超时被放弃的一轮，标记成 deferred 落进 runs 记录。
+        // catch-up.js 见到它就不算「今天跑过」，当天还有机会补上（见 pickCatchUpJobs 的过滤）。
+        deferred: outcome.deferred === true,
         date: sess ? sess.date : todayStr(),
         session: sess ? sess.session : '',
         logFile: getLogPath(),
@@ -1111,6 +1206,43 @@ console.log(`  -> cwd:    ${CODE_ROOT}`);
 console.log(`  -> timeout: collect ${TIMEOUTS.collect / 1000}s / engine ${TIMEOUTS.engine / 1000}s / publish ${(TIMEOUTS.publish + PUBLISH_SLACK_MS) / 1000}s（其中发布总预算 ${TIMEOUTS.publish / 1000}s，逐条分配）`);
 console.log(`  -> retry: ${MAX_RETRIES} times, hot-reload enabled\n`);
 
+/**
+ * 单实例闸门（2026-12-01 全流程审查 P0-4）。
+ *
+ * 为什么需要：主进程被强杀（任务管理器 / 崩溃 / 断电）时 `node.exe` 子进程不会
+ * 跟着死，重开应用又 `spawn` 一个调度器 —— 两个进程读同一份 schedule.json，
+ * 各自 cron 到点，**同一个账号同一轮跑两遍**，还互相抢浏览器环境。
+ *
+ * 用 run-lock 而不是裸 PID 文件：锁带心跳，进程真死了 30 分钟后自动可接管，
+ * 不会因为 PID 被其它进程复用而把调度器永久锁死。
+ *
+ * 2026-12-02 审查 P2-20：闸门**必须抢在注册 cron 之前**（原来排在 watchSchedule 之后）。
+ * 第二个实例在「loadSchedule 注册完全部闹钟 → 才抢锁」那几百毫秒里已经挂上了所有
+ * cron 任务和文件监听；万一「到点触发」正好落在这个窗口（应用在整分重启时最常见），
+ * 就会出现短暂双触发 —— 虽然 FIRED_TODAY 能兜住，但两条触发日志互相打架、run-lock 还要争抢。
+ */
+const INSTANCE_LOCK_FILE = runLock.lockFile(dataPath('data', 'scheduler-instance.lock'));
+/**
+ * 单实例锁的过期时间比运行锁短得多（2026-12-02 审查 P1-9）。
+ *
+ * 运行锁（data/run.lock）用 30 分钟：真实任务可能跑很久，心跳偶尔漏一拍不该被抢。
+ * 但**调度器自己的**单实例锁不一样：它每 30 秒 beat 一次，10 分钟没心跳只可能是进程没了。
+ * 原来也用 30 分钟，撞上「上一个调度器被杀、它的 PID 又被系统复用给别的进程」时，
+ * `pidAlive()` 返回 true → 新调度器认定「已经有一个在跑」→ 直接退出，
+ * 于是**当天所有闹钟一个都不响，用户只看到应用打开了、什么也没发生**。
+ * 缩到 10 分钟后：最坏晚 10 分钟就能接手，当天还能补跑（catch-up）。
+ */
+const INSTANCE_STALE_MS = 10 * 60 * 1000;
+const instance = runLock.tryAcquire(INSTANCE_LOCK_FILE, { kind: 'scheduler', staleMs: INSTANCE_STALE_MS });
+if (!instance.ok) {
+  log(`⛔ 已经有一个调度器在跑（${runLock.describeHolder(instance.holder)}）—— 本进程退出，避免同一账号重复跑`);
+  // 退出码必须是 1：原来写 0，主进程那边看起来是「正常结束」，日志里也翻不出问题；
+  // 真撞上 PID 复用（锁其实是别人留下的）时，用户只会觉得「定时任务莫名其妙不跑」。
+  log('   如果确认没有别的调度器在跑（上一个进程被强杀、PID 被系统复用），');
+  log(`   等 ${Math.round(INSTANCE_STALE_MS / 60000)} 分钟让心跳过期后重启应用即可自动接手。`);
+  process.exit(1);
+}
+
 seedFiredToday();   // 先把「今天已经跑过哪些闹钟」从 data/runs 还原，重启也不会重跑第 2 次
 loadSchedule();
 watchSchedule();
@@ -1156,6 +1288,15 @@ async function runCatchUp() {
     log(`⚠️ 补跑流程异常：${e.message || e}`);
   }
 }
+
+const instanceBeat = setInterval(() => {
+  try { runLock.beat(INSTANCE_LOCK_FILE, { kind: 'scheduler' }); } catch (_) { /* ignore */ }
+}, runLock.BEAT_MS);
+if (typeof instanceBeat.unref === 'function') instanceBeat.unref();
+const releaseInstance = () => { try { runLock.release(INSTANCE_LOCK_FILE); } catch (_) { /* ignore */ } };
+process.on('exit', releaseInstance);
+process.on('SIGINT', () => { releaseInstance(); process.exit(0); });
+process.on('SIGTERM', () => { releaseInstance(); process.exit(0); });
 
 process.stdin.resume();
 runCatchUp().catch((e) => log(`⚠️ 补跑启动异常：${e.message || e}`));

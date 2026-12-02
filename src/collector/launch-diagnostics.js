@@ -15,16 +15,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import axios from 'axios';
-import { dataPath } from '../paths.js';
+import { dataPath, resolveFoxDataDir, resolveFoxHome } from '../paths.js';
 
 /** 浏览器内核的 camoufox_data 目录（每个环境一个子目录） */
 function foxDataDir() {
-  return process.env.FOXPROFILE_DATA || 'E:/software/FoxProfile/camoufox_data';
+  return resolveFoxDataDir();
 }
 
 /** 浏览器内核自己的日志目录（服务端控制台 + 每日 log） */
 function foxLogDir() {
-  return process.env.FOXPROFILE_LOGS || 'E:/software/FoxProfile/logs';
+  return process.env.FOXPROFILE_LOGS || path.join(resolveFoxHome(), 'logs');
 }
 
 /** 单个探针返回的 data 最多保留多少字符（tabs 列表可能很长） */

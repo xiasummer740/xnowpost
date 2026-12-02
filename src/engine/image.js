@@ -74,14 +74,41 @@ const BRAND = {
 // canvas 没有 emoji 字体（实测 💎⚡🔥 全渲染成方框），用这些能画出来的符号代替
 const POINT_MARKS = ['●', '●', '●', '●'];
 
-// Kolors 尺寸映射
+// Kolors 支持的图片尺寸 —— 2026-12-01 硅基流动收紧白名单，只认这 5 个：
+//   1024x1024 / 960x1280 / 768x1024 / 720x1440 / 720x1280
+// 原来的 576x1024（9:16）和 1024x576（16:9）已被踢出，调用直接返回
+//   400 code 20015 Invalid image_size "576x1024"
+// —— 12-01 12:26 之后那批号封面全退回 Canvas 占位图就是这么来的
+//    （11-02～11-30 整整 29 天零报错，服务商中途改的清单）。
+// 服务商随时可能再调，所以这里**不写死某个尺寸**，而是从白名单里按比例挑最接近的：
+// 画布怎么变（9:16 / 3:4 / 1:1 / IG 的 4:5 / 甚至 16:9）都落在合法值上。
+// 唯一遗憾是白名单里没有 16:9，横屏只能退正方形再居中裁（比出不了图强）。
+export const KOLORS_SIZES = [
+  { size: '1024x1024', ratio: 1,      area: 1024 * 1024 },  // 1:1
+  { size: '960x1280',  ratio: 0.75,   area: 960 * 1280 },   // 3:4
+  { size: '768x1024',  ratio: 0.75,   area: 768 * 1024 },   // 3:4（小）
+  { size: '720x1280',  ratio: 0.5625, area: 720 * 1280 },   // 9:16 ← 竖屏正解
+  { size: '720x1440',  ratio: 0.5,    area: 720 * 1440 },   // 1:2
+];
+
 function toKolorsSize(w, h) {
-  const ratio = w / h;
-  if (ratio > 1.5) return '1024x576';  // 16:9 横屏
-  if (ratio > 1.2) return '768x1024';  // 3:4
-  if (ratio > 0.9) return '1024x1024'; // 1:1
-  return '576x1024';                     // 9:16 竖屏
+  const target = (Number(w) > 0 && Number(h) > 0) ? Number(w) / Number(h) : 9 / 16;
+  let best = KOLORS_SIZES[0];
+  let bestDist = Infinity;
+  for (const c of KOLORS_SIZES) {
+    // 对数距离：1:2 与 2:1 离 1:1 一样远，比直接减比例更公平
+    const dist = Math.abs(Math.log(c.ratio / target));
+    // 距离相同（960x1280 与 768x1024 同为 3:4）时取面积大的，画质更好
+    if (dist < bestDist - 1e-9 || (Math.abs(dist - bestDist) <= 1e-9 && c.area > best.area)) {
+      best = c;
+      bestDist = dist;
+    }
+  }
+  return best.size;
 }
+
+// 给单测看：任何画布比例都必须落进白名单（服务商再改清单时这条会先炸）
+export const toKolorsSizeForTest = toKolorsSize;
 
 function getLayout(w, h) {
   const ratio = w / h;
@@ -386,11 +413,10 @@ async function overlayText(baseBuffer, opts) {
 
 // === Canvas 回退 ===
 function generateWithCanvas(opts) {
-  const { width, height, title, index, points, market } = opts;
+  const { width, height, title, subtitle, tags, index, points, market } = opts;
   const copy = coverCopy(market);
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
-  const layout = getLayout(width, height);
 
   const grad = ctx.createLinearGradient(0, 0, width, height);
   grad.addColorStop(0, '#1e293b'); grad.addColorStop(0.5, '#334155'); grad.addColorStop(1, '#0f172a');
@@ -403,43 +429,28 @@ function generateWithCanvas(opts) {
   ctx.fillText('XNOW', width/2, height/2 + 40);
   ctx.globalAlpha = 1;
 
+  /**
+   * 2026-12-01 修（现场证据：pm_1537\封面.png 1080×1920）：
+   *
+   * 原来这里自己写了一套"简版"排版，只画标题，然后一个 **写死 260px** 的 CTA 胶囊：
+   *   · 解构里只有 { width, height, title, index, points, market } —— subtitle / tags 丢了；
+   *   · points 解构了却一次都没画 → 卖点全缺；
+   *   · CTA 宽度写死 260，而 copy.ctaPlain 是「立即注册 · xnow.taikon.top」，
+   *     宽度超过 260 → 文字两头溢出胶囊（老板当场看到的那个）。
+   *
+   * 有底图时走的是 drawPortrait / drawLandscape，那套版式完整（品牌标签 / 卖点卡片 /
+   * 软 CTA / 底部话术 / 按文字宽度自适应的硬 CTA）。兜底没理由另写一套 —— 直接复用，
+   * 两种情况的封面从此长得一模一样。
+   *
+   * 顺带修掉：分镜占位图（index ≥ 1）走同一函数时，drawPortrait 的 isCover 判定会让它
+   * 只留标题，不再带着「立即注册」横幅。
+   */
+  const layout = getLayout(width, height);
   if (layout === 'landscape') {
-    const splitX = Math.round(width * 0.55);
-    const rg = ctx.createLinearGradient(splitX, 0, width, 0);
-    rg.addColorStop(0, 'rgba(0,0,0,0.75)'); rg.addColorStop(1, 'rgba(0,0,0,0.9)');
-    ctx.fillStyle = rg; ctx.fillRect(splitX, 0, width - splitX, height);
-    ctx.fillStyle = BRAND.orange; ctx.fillRect(splitX, 0, 4, height);
-
-    if (title) {
-      const ts = Math.round(height * 0.055);
-      ctx.font = `bold ${ts}px ${FONT}`; ctx.textAlign = 'left';
-      const lines = wrapText(ctx, title, (width-splitX)*0.82);
-      lines.slice(0,3).forEach((l,i) => {
-        ctx.fillStyle = BRAND.white;
-        ctx.fillText(l, splitX+30, height*0.2 + i*ts*1.35);
-      });
-    }
+    drawLandscape(ctx, width, height, title, subtitle, points, index, tags, copy);
   } else {
-    // 竖屏 fallback
-    if (title) {
-      const ts = Math.round(height * 0.042);
-      ctx.font = `bold ${ts}px ${FONT}`; ctx.textAlign = 'center';
-      const lines = wrapText(ctx, title, width*0.82);
-      lines.slice(0,3).forEach((l,i) => {
-        ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = ts*0.12;
-        ctx.strokeText(l, width/2, height*0.3 + i*ts*1.4);
-        ctx.fillStyle = BRAND.white; ctx.fillText(l, width/2, height*0.3 + i*ts*1.4);
-      });
-    }
+    drawPortrait(ctx, width, height, title, subtitle, points, index, tags, copy);
   }
-
-  // 统一 CTA（文案跟市场走：国内是"立即对接"，海外是"立即注册"）
-  ctx.fillStyle = BRAND.orange;
-  const ctaH2 = Math.round(height*0.05);
-  roundRect(ctx, (width-260)/2, height - ctaH2 - 30, 260, ctaH2, ctaH2/2); ctx.fill();
-  ctx.font = `bold ${Math.round(ctaH2*0.48)}px ${FONT}`; ctx.textAlign = 'center';
-  ctx.fillStyle = BRAND.dark;
-  ctx.fillText(copy.ctaPlain, width/2, height - 30 - ctaH2*0.4);
 
   return canvas.toBuffer('image/png');
 }

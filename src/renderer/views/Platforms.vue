@@ -88,6 +88,17 @@
         <p v-if="dryMsg" class="pl-msg" :class="dryKind">{{ dryMsg }}</p>
 
         <!-- 账号表：这个平台的号 + 今天的采集结果 -->
+        <!-- 2026-12-01 审查 P0-3：加号必须**常驻**。老实现只在「这个平台 0 个号」时才给按钮，
+             想加第 2 个号时界面上找不到入口 —— 「随时加号」这条路直接断了。 -->
+        <div v-if="curAccounts.length" class="add-bar">
+          <button class="x-btn primary pe-add-btn" :disabled="adding || !nextEnvName" @click="addAccount()">
+            {{ adding ? '正在新建环境…' : `+ 加号：新建 ${nextEnvName} 并绑到 ${cur.name}` }}
+          </button>
+          <span class="add-hint">
+            从 SK5 台账挑一条空闲出口建环境（没有空闲 SK5 会直接拦下，不会让两个号共用出口）。
+            建好后去「账号」页点「登录」。
+          </span>
+        </div>
         <div v-if="curAccounts.length" class="acc-list">
           <div class="acc-row head">
             <span>账号</span><span>环境</span><span>用户名</span><span>登录态</span>
@@ -132,8 +143,9 @@
             </button>
             <p class="pe-hint pe-add-hint">
               会自动完成三件事：① 在浏览器内核建环境 <code>{{ nextEnvName }}</code>
-              （独立的本地代理端口，不会和现有 {{ accounts.length }} 个环境撞）
+              （从 SK5 台账挑一条空闲出口，不会和现有 {{ accounts.length }} 个环境撞）
               ② 时区/locale 设成和别的一致 ③ 把它绑到「{{ cur.name }}」平台。<br />
+              没有空闲 SK5 会被直接拦下 —— 绝不让两个号共用同一个出口。<br />
               建好之后：<b>去「账号」页找到 {{ nextEnvName }}，点「登录」，在弹出的浏览器里登录 {{ cur.name }}</b>。
             </p>
           </div>
@@ -240,12 +252,21 @@ const curRows = computed(() => curAccounts.value.map((a) => {
 const displayRows = computed(() => curRows.value)
 
 async function loadAccounts() {
+  // 2026-12-01：浏览器里预览（无 preload 桥）时直接返回空，别抛 undefined 报错
+  if (!window.xnowpost || typeof window.xnowpost.listAccounts !== 'function') {
+    accounts.value = []
+    return
+  }
   const r = await window.xnowpost.listAccounts()
   accounts.value = (r && r.list) || []
 }
 
 async function loadToday() {
   try {
+    if (!window.xnowpost || typeof window.xnowpost.getDailyReport !== 'function') {
+      todayStats.value = {}
+      return
+    }
     const d = await window.xnowpost.getDailyReport('')
     todayStats.value = (d && d.accounts) || {}
   } catch (_) {
@@ -547,6 +568,17 @@ onMounted(reload)
 .pl-foot { margin: 16px 0 0; font-size: 12px; color: var(--text-3); line-height: 1.9; }
 
 /* ── 一键添加账号（2026-11-15）── */
+/* 2026-12-01：账号表上方的常驻加号条（P0-3）—— 有号也要能继续加 */
+.add-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--brand) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--brand) 20%, transparent);
+}
+.add-bar .pe-add-btn { width: auto; }
+.add-hint { color: var(--text-3); font-size: 12px; line-height: 1.6; flex: 1; min-width: 220px; }
 .pe-add {
   margin: 10px 0 12px;
   padding: 12px 14px;
