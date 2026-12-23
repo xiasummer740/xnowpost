@@ -60,6 +60,8 @@ out/
 
 # === agent 工具的工作区/会话目录（与本项目无关，别进版本库）===
 .dsh-switchman/
+# 排障用的临时脚本/日志/截图（养号日志、真机验证脚本都在这）
+.tmp/
 
 # 打包用的 Electron 运行时副本（build-manual.ps1 / electronDist 指向它），357 MB
 build/
@@ -73,3 +75,31 @@ e2e-shots/
 # 临时调试脚本
 _mon*.ps1
 scripts/_tmp_ocr_captcha.ps1
+
+# === 一次性诊断 / 修复脚本（2026-12-07 清账：_ 前缀就是「跑完就该扔」，不入库）===
+scripts/_*.mjs
+scripts/_*.ps1
+# 草稿与产物目录
+temp/
+e2e-shots.pw/
+scripts/__pycache__/
+.secrets/
+
+# === 提交安全（2026-12-23）：本机报告、备份、运行时个人配置、一次性排查脚本与含真凭据的 VM 脚本，防手滑 stage（不能清除历史，也不替代轮换口令）===
+.reports/
+*.bak
+*.bak2
+*.bak-*
+*.orig
+config/schedule-groups.json
+config/schedule.json.bak-*
+scripts/_*.cjs
+scripts/vm-login-batch.ps1
+scripts/vm-login-one.ps1
+scripts/guest-ui.ps1
+scripts/cdp-bridge.mjs
+scripts/sync-to-vm.ps1
+scripts/vm-open-xnowpost.ps1
+PROGRESS-archive/
+/325
+/启动XNOW虚拟机.bat

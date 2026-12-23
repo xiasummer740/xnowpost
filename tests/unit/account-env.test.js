@@ -35,13 +35,13 @@ test('同一份文件里重复的号：只分配一次，后面标记 duplicate'
 });
 
 test('改过用户名的号：邮箱对得上就认回原环境，不再分新号', () => {
-  // 2026-10-24 真实事故：TK01 从 ryloclyjdcf 改名成 xnow.matrix 后，
+  // 2026-10-24 真实事故：TK01 从 demo_old_handle 改名成 demo_legacy_handle 后，
   // 再导入那份老文件 → 旧用户名匹配不上 → 多出一条 TK12（同邮箱同密码），且没有对应环境。
   const state = {
-    TK01: { username: 'xnow.matrix', email: 'RyloCora4271@outlook.com' },
+    TK01: { username: 'demo_legacy_handle', email: 'RyloCora4271@example.invalid' },
     TK11: { username: 'tk.ins', email: '' },
   };
-  const out = allocateAccountEnvs([{ username: 'ryloclyjdcf', email: 'rylocora4271@outlook.com' }], state);
+  const out = allocateAccountEnvs([{ username: 'demo_old_handle', email: 'rylocora4271@example.invalid' }], state);
   assert.equal(out[0].env, 'TK01', '应认回 TK01，而不是拿 TK12');
   assert.equal(out[0].duplicate, false);
 });
@@ -78,4 +78,58 @@ test('空用户名行直接跳过', () => {
   assert.equal(out.length, 1);
   assert.equal(out[0].username, 'ok');
   assert.equal(out[0].index, 2);
+});
+
+// ── 2026-12-03 加：导入必须能按平台分配环境号（原来写死 TK 号段） ──
+
+test('prefix=INS：新号拿 INS01、INS02，不再塞 TK 号段', () => {
+  const out = allocateAccountEnvs([{ username: 'i1' }, { username: 'i2' }], {}, [], { prefix: 'INS' });
+  assert.deepEqual(out.map((r) => r.env), ['INS01', 'INS02']);
+});
+
+test('prefix=INS：TK 号段已满不影响 INS 号段（两套号段互不干扰）', () => {
+  const out = allocateAccountEnvs([{ username: 'i1' }], state10, [], { prefix: 'INS' });
+  assert.equal(out[0].env, 'INS01', 'TK01~TK10 不该占用 INS 号');
+});
+
+test('prefix=YT + 内核里已有 YT01 → 拿 YT02', () => {
+  const out = allocateAccountEnvs([{ username: 'y1' }], {}, ['YT01'], { prefix: 'YT' });
+  assert.equal(out[0].env, 'YT02');
+});
+
+test('配置里 TikTok 的纯数字环境名「01」要算进 TK 号段（不能让新号撞 TK01）', () => {
+  // config/user.json 里 TikTok 的 name 是纯序号（定时任务靠它点名），不是 TK01 这种写法
+  const out = allocateAccountEnvs([{ username: 'n1' }], {}, ['01', '02', '03'], { prefix: 'TK' });
+  assert.equal(out[0].env, 'TK04');
+});
+
+// ── 2026-12-03 复审 G 加：认领必须按平台过滤，否则导入 Ins 文件会覆盖 TikTok 的凭据 ──
+
+test('平台隔离：导入 Instagram 不会「认回」同名的 TikTok 环境', () => {
+  const state = {
+    TK01: { username: 'same_name', email: 'x@y.com' },
+    INS01: { username: 'ins_user', email: 'i@y.com', platform: 'instagram' },
+  };
+  // 不传 platform = 老行为，仍认回 TK01（命令行批量登录走这条路，要留着）
+  assert.equal(allocateAccountEnvs([{ username: 'same_name' }], state)[0].env, 'TK01');
+  // 传 instagram：TK01 属于 TikTok，不能碰，新号拿 INS02
+  const ins = allocateAccountEnvs([{ username: 'same_name' }], state, [], { prefix: 'INS', platform: 'instagram' });
+  assert.equal(ins[0].env, 'INS02');
+  // 同平台照旧认回原环境
+  const back = allocateAccountEnvs([{ username: 'ins_user' }], state, [], { prefix: 'INS', platform: 'instagram' });
+  assert.equal(back[0].env, 'INS01');
+});
+
+test('平台隔离：邮箱撞车也不能跨平台认领', () => {
+  const state = { TK05: { username: 'tkuser', email: 'shared@x.com' } };
+  const out = allocateAccountEnvs([{ username: 'ig_new', email: 'shared@x.com' }], state, [], { prefix: 'INS', platform: 'instagram' });
+  assert.equal(out[0].env, 'INS01', 'TK05 的邮箱不该把 Ins 号认到 TikTok 号段');
+});
+
+test('平台隔离：老记录没有 platform 字段时按环境名前缀判断', () => {
+  const state = { TK07: { username: 'legacy_tk' } };
+  const out = allocateAccountEnvs([{ username: 'legacy_tk' }], state, [], { prefix: 'INS', platform: 'instagram' });
+  assert.equal(out[0].env, 'INS01');
+  const same = allocateAccountEnvs([{ username: 'legacy_tk' }], state, [], { prefix: 'TK', platform: 'tiktok' });
+  assert.equal(same[0].env, 'TK07');
 });

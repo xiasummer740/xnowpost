@@ -12,54 +12,85 @@
         · 开：立刻把所有**正在运行**的浏览器窗口移到屏幕外（不挡你，点击照常）
         · 关：立刻把它们恢复回屏幕正常位置
         同时写进 config/user.json，之后新开的窗口也用这个设定。
-        放最右边（x-spacer 之后），不挤标题。
       -->
-      <!-- 整块都能点（2026-11-15 实测：@click 只挂在 .x-switch 上时，点文字/空白没反应） -->
       <label
         class="bgmode"
         :title="bgMode ? '跑任务时浏览器窗口在屏幕外，不影响你用电脑' : '跑任务时浏览器窗口正常显示在屏幕上'"
         @click.prevent="toggleBgMode()"
       >
-        <span class="bgmode-label">后台模式</span>
+        <span class="bgmode-label" :class="{ lit: bgMode }">后台模式</span>
         <div
-          class="x-switch"
+          class="x-switch bgmode-switch"
           :class="{ on: bgMode }"
           role="switch"
           :aria-checked="bgMode"
-        ><i></i></div>
-        <span class="bgmode-hint">{{ bgBusy ? '切换中…' : (bgMode ? '窗口在屏幕外' : '窗口正常显示') }}</span>
+        ><i><svg class="bgmode-arrow" viewBox="0 0 10 10" aria-hidden="true"><path :d="bgMode ? 'M8.2 5H1.8M4.4 2.4 1.6 5l2.8 2.6' : 'M1.8 5h6.4M5.6 2.4 8.4 5l-2.8 2.6'"/></svg></i></div>
+        <span class="bgmode-hint" :class="{ lit: !bgMode }">{{ bgBusy ? '切换中…' : (bgMode ? '窗口在屏幕外' : '窗口正常显示') }}</span>
       </label>
     </div>
 
     <!-- ===== 环境体检（2026-12-01）=====
          缺内核 / 缺 ffmpeg 时在首页就说清楚，别等用户点「一键添加」才看到一句红字。
          全部通过时这块不显示，不占地方。 -->
-    <div v-if="healthBad.length" class="health-card">
-      <div class="hc-head">
-        <b>开跑之前，这 {{ healthBad.length }} 样还没准备好</b>
-        <span class="x-spacer"></span>
-        <button class="hc-btn" :disabled="!!healthBusy" @click="runHealth">
-          {{ healthBusy === 'check' ? '检查中…' : '重新体检' }}
-        </button>
+    <div v-if="healthBad.length" class="x-tip warn health-card">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7.5v5.5M12 16.5h.01" />
+      </svg>
+      <div class="hc-body">
+        <div class="hc-head">
+          <b>开跑之前，这 {{ healthBad.length }} 样还没准备好</b>
+          <span class="x-spacer"></span>
+          <button class="x-mini" :disabled="!!healthBusy" @click="runHealth">
+            {{ healthBusy === 'check' ? '检查中…' : '重新体检' }}
+          </button>
+        </div>
+        <ul class="hc-list">
+          <li v-for="it in healthBad" :key="it.id">
+            <span class="hc-label">{{ it.label }}</span>
+            <span class="hc-detail">{{ it.detail }}</span>
+            <span v-if="it.hint" class="hc-hint">→ {{ it.hint }}</span>
+          </li>
+        </ul>
+        <div class="hc-actions">
+          <button class="x-mini hi" :disabled="!!healthBusy" @click="startKernelNow">
+            {{ healthBusy === 'start' ? '正在启动内核…（最多 90 秒）' : '启动浏览器内核' }}
+          </button>
+          <span v-if="healthError" class="hc-err">{{ healthError }}</span>
+        </div>
       </div>
-      <ul class="hc-list">
-        <li v-for="it in healthBad" :key="it.id">
-          <span class="hc-label">{{ it.label }}</span>
-          <span class="hc-detail">{{ it.detail }}</span>
-          <span v-if="it.hint" class="hc-hint">→ {{ it.hint }}</span>
-        </li>
-      </ul>
-      <div class="hc-actions">
-        <button class="hc-btn primary" :disabled="!!healthBusy" @click="startKernelNow">
-          {{ healthBusy === 'start' ? '正在启动内核…（最多 90 秒）' : '启动浏览器内核' }}
-        </button>
-        <span v-if="healthError" class="hc-err">{{ healthError }}</span>
+    </div>
+
+    <!-- ===== 环境健康：出口探不通（2026-12-06）=====
+         出口断了 = 这个号的流量出不去、或者出到了别的国家，采集/发布当场失败。
+         数据来自环境页的自动探活快照（localStorage: xnowpost.ip-probe），首页不重探 ——
+         17 条出口 × 单条 90 秒，进一次首页全打一遍纯属白烧 IP 特征。
+         全部通时这块不显示。 -->
+    <div v-if="ipBad.length" class="x-tip danger health-card">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7.5v5.5M12 16.5h.01" />
+      </svg>
+      <div class="hc-body">
+        <div class="hc-head">
+          <b>{{ ipBad.length }} 个环境的出口现在不通</b>
+          <span class="x-spacer"></span>
+          <span v-if="ipProbeWhen" class="iph-when">{{ ipProbeWhen }} 探的</span>
+          <router-link to="/envs" class="x-mini">去环境页</router-link>
+        </div>
+        <ul class="hc-list">
+          <li v-for="it in ipBad" :key="it.env">
+            <span class="hc-label">{{ it.env }}</span>
+            <span class="hc-detail">{{ it.text }}</span>
+            <span class="hc-hint">→ 最后成功 {{ it.lastOkText }}</span>
+          </li>
+        </ul>
       </div>
     </div>
 
     <!-- ===== 运行进度（2026-12-01 加：老板要「大概还要多久」）=====
          定时/批量任务跑起来时，首页顶部就能看到跑到第几个号、还要多久。
-         引擎自己跑单次生成的进度不在这（那个在下面的 progress-box）。
+         引擎自己跑单次生成的进度不在这（那个在下面的进度块里）。
          数据由主进程从调度日志算出，见 main.js 的 schedule:progress → batch。 -->
     <div v-if="runProgress && runProgress.active && runProgress.batch" class="run-card">
       <div class="rc-line">
@@ -77,14 +108,14 @@
       </div>
     </div>
 
-    <!-- ===== 状态条 ===== -->
+    <!-- ===== 状态条（soft 底 + 状态点，不用实底大色块） ===== -->
     <div class="x-tip status-strip" :class="{ warn: !store.status.configured || !!planStreakWorst }">
       <span class="x-dot" :class="statusTone"></span>
       <span class="status-text">{{ statusText }}</span>
       <span class="status-badges">
         <span v-if="store.status.running" class="x-tag brand">引擎运行中</span>
         <span v-else-if="store.status.schedulerActive" class="x-tag warn">调度器执行中</span>
-        <span v-else class="x-tag mute">空闲</span>
+        <span v-else class="x-tag ok">空闲</span>
         <!-- 连续失败：任务表每一行都会打标，页首这里是"有这件事"的总结；原因放 title -->
         <!-- 2026-11-29：带上任务号/计划时间，并标出「已停用」—— 否则同名任务（#27 07:00 成功、
              #34 18:00 连挂四轮）看着像同一条在自相矛盾 -->
@@ -98,84 +129,28 @@
       </span>
     </div>
 
-    <!-- ===== 任务表（用户 2026-10-23：「首页能不能加个任务表，这样看得比较清楚」） ===== -->
-    <div v-if="plan.upcoming.length || plan.done.length" class="x-card plan-card">
-      <div class="x-card-head">
-        <span class="x-ic">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 7v5l3.5 2" />
-          </svg>
-        </span>
-        <h2>任务表</h2>
-        <span class="x-hint">{{ planSummary }}</span>
-        <div class="x-spacer"></div>
-        <button v-if="planUpcomingRows.length > 5" class="x-mini" @click="showAllPlan = !showAllPlan">
-          {{ showAllPlan ? '只看接下来 5 条' : '接下来全部 ' + planUpcomingRows.length + ' 条' }}
-        </button>
-        <button v-if="plan.done.length" class="x-mini" @click="showDonePlan = !showDonePlan">
-          {{ showDonePlan ? '收起今天已跑完' : '今天已跑完 ' + plan.done.length + ' 条' }}
-        </button>
-        <router-link to="/schedule" class="x-mini">去调整</router-link>
+    <!-- ===== 顶部指标：最多 4 个（数字大、标签小、间距一致） ===== -->
+    <div class="stats-row">
+      <div class="x-stat accent">
+        <span class="x-stat-val">{{ planUpcomingRows.length }}</span>
+        <span class="x-stat-label">待执行任务</span>
       </div>
-
-      <table class="plan">
-        <thead>
-          <tr>
-            <th class="c-time">时间</th>
-            <th class="c-task">任务</th>
-            <th class="c-acc">账号</th>
-            <th class="c-state">状态</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in planUpcomingShown" :key="'u' + r.id + '-' + r.time" :class="['st-' + r.status, { next: r === planUpcomingShown[0] && r.day === '今天' }]">
-            <td class="c-time">
-              <span v-if="r.day === '明天'" class="day">明天</span><b>{{ r.time }}</b>
-            </td>
-            <td class="c-task">
-              {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span>
-              <span
-                v-if="r.streak && r.streak.count >= 2"
-                class="x-tag danger streak-tag"
-                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
-              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
-            </td>
-            <td class="c-acc" :title="r.accounts.join(',')">{{ r.accountsText }}</td>
-            <td class="c-state"><span class="x-tag" :class="planTagClass(r)">{{ planTagText(r) }}</span></td>
-          </tr>
-
-          <template v-if="showDonePlan">
-            <tr class="sep">
-              <td colspan="4">今天已经跑完的 {{ plan.done.length }} 条</td>
-            </tr>
-            <tr v-for="r in plan.done" :key="'d' + r.id + '-' + r.time" :class="['st-' + r.status, 'done-row']">
-              <td class="c-time"><b>{{ r.time }}</b></td>
-              <td class="c-task">
-                {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span>
-              <span
-                v-if="r.streak && r.streak.count >= 2"
-                class="x-tag danger streak-tag"
-                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
-              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
-              </td>
-              <td class="c-acc" :title="r.accounts.join(',')">{{ r.accountsText }}</td>
-              <td class="c-state">
-                <span class="x-tag" :class="planTagClass(r)">{{ planTagText(r) }}</span>
-                <span v-if="r.finishedAt" class="fin">{{ r.finishedAt }} 结束</span>
-              </td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
-      <div v-if="planHiddenUp > 0" class="plan-more">
-        接下来还有 {{ planHiddenUp }} 条没显示（点右上「接下来全部」）
+      <div class="x-stat ok">
+        <span class="x-stat-val">{{ plan.done.length }}</span>
+        <span class="x-stat-label">今天已跑完</span>
       </div>
-      <div v-else-if="!plan.done.length" class="plan-more">今天还没有跑过的记录。</div>
+      <div class="x-stat" :class="{ warn: runsHasProblem }">
+        <span class="x-stat-val">{{ runs.length }}</span>
+        <span class="x-stat-label">最近 7 天轮次</span>
+      </div>
+      <div class="x-stat">
+        <span class="x-stat-val">{{ pendingItems.length }}</span>
+        <span class="x-stat-label">待发布内容</span>
+      </div>
     </div>
 
     <!-- 未配置引导 -->
-    <div v-if="!store.status.configured" class="x-card">
+    <div v-if="!store.status.configured" class="x-card welcome-card">
       <div class="x-card-head">
         <span class="x-ic">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -208,163 +183,8 @@
       </div>
     </div>
 
-    <!-- 已完成任务（2026-11-01 用户要求：这块原来是「待发布内容」，换成跑完的轮次 + 逐号成败） -->
-    <div class="x-card runs-card">
-      <div class="x-card-head">
-        <span class="x-ic">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M9 4.5h6M9.5 3h5a1 1 0 0 1 1 1v1h-7V4a1 1 0 0 1 1-1z" />
-            <path d="M7 5.5H5.5A1.5 1.5 0 0 0 4 7v12.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V7a1.5 1.5 0 0 0-1.5-1.5H17" />
-            <path d="m8.5 13 2.2 2.2 4.3-4.4" />
-          </svg>
-        </span>
-        <h2>已完成任务</h2>
-        <span class="x-hint">{{ runsSummary }}</span>
-        <div class="x-spacer"></div>
-        <button v-if="runsFailedOnly" class="x-mini" @click="runsFailedOnly = false">看全部</button>
-        <button v-else-if="runsHasProblem" class="x-mini" @click="runsFailedOnly = true">
-          只看有问题的 {{ runsProblemCount }} 轮
-        </button>
-        <button class="x-mini" @click="loadRuns" title="重新读取轮次记录">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1" />
-            <path d="M20.5 4.5V10h-5.4" />
-          </svg>
-          <span>刷新</span>
-        </button>
-        <router-link to="/logs" class="x-mini">完整日志</router-link>
-      </div>
-
-      <table v-if="runsShown.length" class="runs">
-        <thead>
-          <tr>
-            <th class="c-time">时间</th>
-            <th class="c-task">任务</th>
-            <th class="c-acc">账号</th>
-            <th class="c-state">结果</th>
-            <th class="c-accs">逐号</th>
-          </tr>
-        </thead>
-        <tbody>
-          <template v-for="g in runGroups" :key="g.date">
-            <tr class="sep">
-              <td colspan="5">
-                {{ g.title }} · {{ g.total }} 轮<span
-                  v-if="g.rows.length < g.total"
-                  class="dim"
-                >（折叠中，先显示最近 {{ g.rows.length }} 轮）</span>
-              </td>
-            </tr>
-            <!-- ⚠️ 明细行必须写在 r 的作用域里：以前它挂在 v-for 外面，
-                 渲染时报 `Cannot read properties of undefined (reading 'file')`，整个首页白屏 -->
-            <template v-for="r in g.rows" :key="r.file">
-              <tr
-                class="run-row"
-                :class="['st-' + runLevel(r), { open: expandedRun === r.file }]"
-                @click="expandedRun = expandedRun === r.file ? '' : r.file"
-              >
-                <td class="c-time">
-                  <b>{{ r.time }}</b>
-                  <span v-if="r.durationMs" class="dim"> · {{ fmtTook(r.durationMs / 1000) }}</span>
-                </td>
-                <td class="c-task">{{ r.label || modeTextOf(r.mode) }}<span
-                  v-if="r.streak && r.streak.count >= 2 && r.streakHead"
-                  class="x-tag danger streak-tag"
-                  :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一轮 ' + r.streak.at + ' 结束）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
-                >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span></td>
-                <td class="c-acc">{{ runAccountsText(r) }}</td>
-                <td class="c-state">
-                  <span class="x-tag" :class="runTagClass(r)">{{ runTagText(r) }}</span>
-                </td>
-                <td class="c-accs">
-                  <span
-                    v-for="a in r.chips || []"
-                    :key="a.env"
-                    class="acc-chip"
-                    :class="'lv-' + a.level"
-                    :title="a.text"
-                  >{{ String(a.env).replace('TK', '') }}</span>
-                  <span v-if="!(r.chips || []).length" class="dim">这轮没记逐号结论</span>                </td>
-              </tr>
-              <tr v-if="expandedRun === r.file" class="run-detail">
-                <td colspan="5">
-                  <div v-if="(r.chips || []).length" class="rd-list">
-                    <div v-for="a in r.chips" :key="a.env" class="rd-row">
-                      <span class="acc-chip" :class="'lv-' + a.level" :title="a.text">{{ a.env }}</span>
-                      <span class="rd-text">{{ a.text }}</span>
-                    </div>
-                  </div>
-                  <div v-else class="rd-empty">
-                    {{ r.chipsEmpty
-                      ? `这一轮没有逐号结论（记录里没有逐号行）。计划覆盖 ${(r.planned || []).length} 个号——不是它们全失败，而是这一轮没记下来。`
-                      : '这一轮没有逐号结论（升级前的旧记录）。' }}
-                  </div>
-                  <div v-if="!r.chipsEmpty && (r.missing || []).length" class="rd-empty">
-                    这一轮计划覆盖 {{ (r.planned || []).length }} 个号，其中 {{ r.missing.length }} 个没有结论（{{ r.missing.join('、') }}）——记录里没落地，不代表它们失败。
-                  </div>
-                  <div v-if="r.reason" class="rd-reason">本轮结论：{{ r.reason }}</div>
-                </td>
-              </tr>
-            </template>
-          </template>
-        </tbody>
-      </table>
-      <div v-else class="plan-more">最近 7 天还没有跑完的轮次。</div>
-      <div v-if="runsShown.length" class="runs-foot">
-        <!-- 折叠/展开：默认只渲染最近 3 轮（最近 7 天常有 30+ 轮，全铺开就是好几屏）。
-             数量全是动态的，别写死；展开才渲染剩下的轮次。 -->
-        <button v-if="runsHiddenCount" class="x-mini" @click="showAllRuns = true">
-          展开全部 {{ runsShown.length }} 轮 ▾
-        </button>
-        <button v-else-if="showAllRuns && runsCollapsible" class="x-mini" @click="showAllRuns = false">
-          收起 ▴
-        </button>
-        <span>点任意一行看这一轮每个号的结论；只保留最近 7 天（7 天前的记录会自动清掉）。</span>
-      </div>
-    </div>
-
-    <!-- 发布确认：账号发错撤不回来，所以点完按钮先看一眼"发到哪个号、几条" -->
-    <div v-if="publishConfirm" class="pub-mask" @click.self="publishConfirm = false">
-      <div class="pub-dialog">
-        <div class="pub-dialog-head">
-          <span class="x-ic">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 4 11.6 20.4l-2.1-6.9L2.6 11.4z" />
-              <path d="m9.5 13.5 4.2-4.2" />
-            </svg>
-          </span>
-          <span>确认发布</span>
-        </div>
-        <div class="pub-dialog-body">
-          <div class="pub-row">
-            <span class="pub-k">发到</span>
-            <span class="pub-v">
-              <b>{{ publishTargetLabel }}</b>
-              <em v-if="!publishTarget" class="pub-warn">（没选账号 = 配置里第一个）</em>
-            </span>
-          </div>
-          <div class="pub-row">
-            <span class="pub-k">条数</span>
-            <span class="pub-v">{{ publishPlan.detail }}</span>
-          </div>
-          <div class="pub-row">
-            <span class="pub-k">待发</span>
-            <span class="pub-v">{{ pendingItems.length }} 条可发</span>
-          </div>
-          <div class="x-tip pub-tip">
-            发出去就撤不回来了。要发到别的号，关掉这张卡到「配置 → 账号」里换默认账号。
-          </div>
-        </div>
-        <div class="pub-dialog-foot">
-          <button class="x-btn" @click="publishConfirm = false" :disabled="publishing">取消</button>
-          <button class="x-btn primary" @click="confirmPublish" :disabled="publishing">
-            {{ publishing ? '发布中…' : `发到 ${publishTargetLabel}` }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 内容生成：本次生成的临时参数，不动持久设置；整张卡片就是截图拖拽区 -->
+    <!-- ===== 内容生成（主路径：我的要求 + 立即生成；其余收进「高级选项」） =====
+         本次生成的临时参数，不动持久设置；整张卡片就是截图拖拽区 -->
     <div
       class="x-card gen-card"
       :class="{ dragging }"
@@ -382,118 +202,34 @@
         <h2>内容生成</h2>
         <span class="x-hint">只影响这一次生成</span>
         <div class="x-spacer"></div>
-        <span v-if="gen.images.length" class="x-tag brand">截图 {{ gen.images.length }} 张</span>
+        <span v-if="gen.images.length" class="x-tag brand pill">截图 {{ gen.images.length }} 张</span>
       </div>
       <div class="x-card-body">
-        <!-- 主题 / 批量（仅已配置且空闲时可填） -->
-        <!-- 主题只在这里填一次，下面「立即生成 / 仅视频 / 仅图文」三个按钮都会带上它。
-             以前这里另有一个「生成」按钮，只它认主题、另外三个按钮把主题丢掉（P0 级隐性 bug）。 -->
-        <template v-if="store.status.configured && !store.status.running && !store.status.schedulerActive">
+        <!-- 主题 / 批量（仅空闲时可填）
+             主题只在这里填一次，「立即生成」会带上它。
+             2026-12-13（VM 实测）：原来这里还要求 store.status.configured，
+             于是新用户没配 Key 时整块「我的要求」连同 req.error 一起不渲染 ——
+             点「立即生成」屏幕上一点反应都没有，用户只会以为软件坏了。
+             要求本身是本地草稿，配 Key 之前就该能写。 -->
+        <template v-if="!store.status.running && !store.status.schedulerActive">
           <!-- 我的要求（2026-12-01 老板口径）
                要求本身必须用户看得见、能改；改坏了能一键恢复；清空不许空跑。
-               上面一句话 = 用户自己写的；下面「完整要求」= AI 按那句话 + 出厂要求翻出来的，
-               真正进模型的是下面这份，所以两台电脑粘同一份 → 出一样的片子。 -->
+               上面一句话 = 用户自己写的；「完整要求」= AI 按那句话 + 出厂要求翻出来的，
+               真正进模型的是下面那份（收在高级选项里），所以两台电脑粘同一份 → 出一样的片子。 -->
           <div class="x-field gen-row req-field">
             <span class="x-label">
               <b>我的要求</b>
-              <span v-if="req.isDefault" class="x-tag mute">出厂默认</span>
-              <span v-else class="x-tag warn">已改动</span>
             </span>
             <div class="stack">
               <textarea
                 v-model="req.brief"
                 class="x-textarea"
-                rows="2"
-                placeholder="用一句话说你想做什么样的视频，比如：帮我推播放量，话说狠一点，别太假"
+                rows="3"
+                placeholder="用一句话说你想做什么样的视频，比如：介绍我家小店的新品"
                 :disabled="req.translating"
               ></textarea>
-              <div class="req-actions">
-                <button class="x-btn" @click="translateReq" :disabled="req.translating || !req.brief.trim()">
-                  <span>{{ req.translating ? '翻译中…' : 'AI 翻译成完整要求' }}</span>
-                </button>
-                <button class="x-btn" @click="req.expanded = !req.expanded">
-                  <span>{{ req.expanded ? '收起完整要求' : '查看完整要求' }}</span>
-                </button>
-                <button class="x-btn" @click="resetReq" :disabled="req.isDefault && !!req.text.trim()">
-                  <span>恢复默认</span>
-                </button>
-                <span class="res-line">{{ req.text ? req.text.length + ' 字' : '⚠️ 未填写' }}</span>
-              </div>
-              <textarea
-                v-if="req.expanded"
-                v-model="req.text"
-                class="x-textarea req-full"
-                rows="14"
-                @blur="saveReq"
-              ></textarea>
-              <span v-if="req.expanded" class="res-line">这份就是真正发给 AI 的要求，可以直接改；改完点一下别处就保存了</span>
-              <span v-if="req.error" class="req-error">⚠️ {{ req.error }}</span>
-            </div>
-          </div>
-
-          <div class="x-field gen-row">
-            <span class="x-label"><b>主题</b></span>
-            <input
-              v-model="quickTopic"
-              placeholder="输入主题（留空让 AI 自由发挥）…"
-              class="x-input"
-              @keyup.enter="runAuto"
-              :disabled="batchMode"
-            />
-            <div class="x-actions">
-              <button class="x-btn" :class="{ on: batchMode }" @click="batchMode = !batchMode">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M9 6h11M9 12h11M9 18h11" />
-                  <circle cx="5" cy="6" r="1" />
-                  <circle cx="5" cy="12" r="1" />
-                  <circle cx="5" cy="18" r="1" />
-                </svg>
-                <span>批量</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 业务方向（2026-11-04 用户口径：海外业务和国内业务分开发，不混在一条视频里）。
-               分组就是市场：选组内任何一条 → 这条视频只讲这个市场，另一个市场的业务/
-               术语/付款方式一律不出现在成片里（模板里有硬约束，出稿后还有串台检测）。
-               留空 = 按权重抽签，抽到哪条就锁哪个市场。 -->
-          <div class="x-field gen-row">
-            <span class="x-label"><b>业务方向</b></span>
-            <select v-model="gen.strategy" class="x-select">
-              <option value="">自动（按权重轮换，每条只做一个市场）</option>
-              <optgroup label="海外市场（TikTok/IG/YT 涨粉 · VPN · 代理）">
-                <option value="growth_tips">涨粉服务 · 运营干货</option>
-                <option value="price_hook">涨粉服务 · 价格引爆</option>
-                <option value="social_proof">涨粉服务 · 信任背书</option>
-                <option value="agent_recruit">代理招募 · 海外分销</option>
-                <option value="multi_platform">矩阵攻略 · 多平台</option>
-                <option value="vpn_promo">VPN 网络服务</option>
-              </optgroup>
-              <optgroup label="国内市场（短视频投放 &amp; 互动数据）">
-                <option value="ad_delivery">投放服务 · 播放与互动数据</option>
-              </optgroup>
-            </select>
-            <div class="x-actions"></div>
-          </div>
-
-          <!-- 批量主题 -->
-          <div v-if="batchMode && !store.status.running" class="x-field gen-row">
-            <span class="x-label">
-              <b>批量主题</b>
-              <span class="x-tag mute">{{ topicCount }} 条</span>
-            </span>
-            <div class="stack">
-              <textarea v-model="batchTopics" class="x-textarea" rows="4" placeholder="AI 视频创作技巧&#10;今日科技新闻&#10;产品使用教程"></textarea>
-              <span class="res-line">每行一个主题，按顺序依次生成</span>
-            </div>
-            <div class="x-actions act-col">
-              <button class="x-btn" @click="runBatch" :disabled="!batchTopics.trim()">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="m8 5 11 7-11 7z" />
-                </svg>
-                <span>批量生成 ({{ topicCount }})</span>
-              </button>
-              <button class="x-btn" @click="batchMode = false"><span>取消</span></button>
+              <span class="res-line">{{ req.text ? req.text.length + ' 字' : '未填写' }}</span>
+              <span v-if="req.error" class="req-error">{{ req.error }}</span>
             </div>
           </div>
         </template>
@@ -522,59 +258,401 @@
           </div>
         </div>
 
-        <!-- 配音语言 -->
-        <div class="x-field">
-          <span class="x-label"><b>配音</b></span>
-          <div class="seg">
-            <button class="seg-btn" :class="{ active: gen.voiceLang === 'zh' }" @click="gen.voiceLang = 'zh'">中文</button>
-            <button class="seg-btn" :class="{ active: gen.voiceLang === 'en' }" @click="gen.voiceLang = 'en'">English</button>
-            <button class="seg-btn" :class="{ active: gen.voiceLang === 'auto' }" @click="gen.voiceLang = 'auto'">跟随设置</button>
-          </div>
-        </div>
+        <!-- 高级选项：默认收起。主题 / 业务方向 / 批量 / 完整要求 / 配音 / 画面 全在这里 -->
+        <details class="adv">
+          <summary>
+            <span class="adv-title">高级选项</span>
+            <span class="adv-hint">主题 · 业务方向 · 批量 · 配音 · 画面</span>
+          </summary>
+          <div class="adv-body">
+            <template v-if="store.status.configured && !store.status.running && !store.status.schedulerActive">
+              <div class="x-field gen-row">
+                <span class="x-label"><b>完整要求</b></span>
+                <div class="stack">
+                  <div class="req-actions">
+                    <button class="x-mini" @click="translateReq" :disabled="req.translating || !req.brief.trim()">
+                      {{ req.translating ? '翻译中…' : 'AI 翻译成完整要求' }}
+                    </button>
+                    <button class="x-mini" @click="req.expanded = !req.expanded">
+                      {{ req.expanded ? '收起完整要求' : '查看完整要求' }}
+                    </button>
+                    <button class="x-mini" @click="resetReq" :disabled="req.isDefault && !!req.text.trim()">恢复默认</button>
+                  </div>
+                  <textarea
+                    v-if="req.expanded"
+                    v-model="req.text"
+                    class="x-textarea req-full"
+                    rows="14"
+                    @blur="saveReq"
+                  ></textarea>
+                  <span v-if="req.expanded" class="res-line">这份就是真正发给 AI 的要求，可以直接改；改完点一下别处就保存了</span>
+                </div>
+              </div>
 
-        <!-- 画面（上传截图） -->
-        <div class="x-field gen-row">
-          <span class="x-label"><b>画面</b></span>
-          <div class="stack">
-            <span v-if="gen.images.length" class="res-line ok">
-              已选 {{ gen.images.length }} 张
-              <a class="link" @click="gen.images = []">清除</a>
-            </span>
-            <span v-else class="res-line">不上传 → 自动用免费实拍素材</span>
-          </div>
-          <div class="x-actions">
-            <button class="x-btn" @click="pickShots" :disabled="store.status.running">
+              <div class="x-field gen-row">
+                <span class="x-label"><b>主题</b></span>
+                <input
+                  v-model="quickTopic"
+                  placeholder="输入主题（留空让 AI 自由发挥）…"
+                  class="x-input"
+                  @keyup.enter="runAuto"
+                  :disabled="batchMode"
+                />
+                <div class="x-actions">
+                  <button class="x-mini" :class="{ hi: batchMode }" @click="batchMode = !batchMode">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M9 6h11M9 12h11M9 18h11" />
+                      <circle cx="5" cy="6" r="1" />
+                      <circle cx="5" cy="12" r="1" />
+                      <circle cx="5" cy="18" r="1" />
+                    </svg>
+                    <span>批量</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 业务方向（2026-11-04 用户口径：海外业务和国内业务分开发，不混在一条视频里）。
+                   分组就是市场：选组内任何一条 → 这条视频只讲这个市场，另一个市场的业务/
+                   术语/付款方式一律不出现在成片里（模板里有硬约束，出稿后还有串台检测）。
+                   留空 = 按权重抽签，抽到哪条就锁哪个市场。 -->
+              <div class="x-field gen-row">
+                <span class="x-label"><b>业务方向</b></span>
+                <select v-model="gen.strategy" class="x-select">
+                  <option value="">自动（按权重轮换，每条只做一个市场）</option>
+                  <optgroup v-for="g in strategyGroups" :key="g.key" :label="g.label">
+                    <option v-for="s in g.list" :key="s.key" :value="s.key">{{ s.label }}</option>
+                  </optgroup>
+                </select>
+                <div class="x-actions"></div>
+              </div>
+
+              <!-- 批量主题 -->
+              <div v-if="batchMode && !store.status.running" class="x-field gen-row">
+                <span class="x-label">
+                  <b>批量主题</b>
+                  <span class="x-tag mute">{{ topicCount }} 条</span>
+                </span>
+                <div class="stack">
+                  <textarea v-model="batchTopics" class="x-textarea" rows="4" placeholder="AI 视频创作技巧&#10;今日科技新闻&#10;产品使用教程"></textarea>
+                  <span class="res-line">每行一个主题，按顺序依次生成</span>
+                </div>
+                <div class="x-actions act-col">
+                  <button class="x-mini hi" @click="runBatch" :disabled="!batchTopics.trim()">
+                    批量生成 ({{ topicCount }})
+                  </button>
+                  <button class="x-mini" @click="batchMode = false">取消</button>
+                </div>
+              </div>
+            </template>
+
+            <!-- 配音语言 -->
+            <div class="x-field">
+              <span class="x-label"><b>配音</b></span>
+              <div class="stack">
+                <div class="seg">
+                  <button class="seg-btn" :class="{ active: gen.voiceLang === 'zh' }" @click="gen.voiceLang = 'zh'">中文</button>
+                  <button class="seg-btn" :class="{ active: gen.voiceLang === 'en' }" @click="gen.voiceLang = 'en'">English</button>
+                  <button class="seg-btn" :class="{ active: gen.voiceLang === 'auto' }" @click="gen.voiceLang = 'auto'">跟随设置</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 画面（上传截图） -->
+            <div class="x-field gen-row">
+              <span class="x-label"><b>画面</b></span>
+              <div class="stack">
+                <span v-if="gen.images.length" class="res-line ok">
+                  已选 {{ gen.images.length }} 张
+                  <a class="link" @click="gen.images = []">清除</a>
+                </span>
+                <span v-else class="res-line">不上传 → 自动用免费实拍素材</span>
+              </div>
+              <div class="x-actions">
+                <button class="x-mini" @click="pickShots" :disabled="store.status.running">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+                    <circle cx="9" cy="10" r="1.6" />
+                    <path d="m4.5 17 4.6-4.4 3.2 3 2.6-2.4 4.1 4" />
+                  </svg>
+                  <span>{{ gen.images.length ? '继续添加' : '上传截图' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="x-tip drop-tip">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-                <circle cx="9" cy="10" r="1.6" />
-                <path d="m4.5 17 4.6-4.4 3.2 3 2.6-2.4 4.1 4" />
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 11v5.5M12 7.6h.01" />
               </svg>
-              <span>{{ gen.images.length ? '继续添加' : '上传截图' }}</span>
-            </button>
+              <span>可以直接把图片<b>拖进来</b>，或按 <b>Ctrl+V</b> 粘贴剪贴板里的截图{{ dragging ? ' —— 松手即可加入' : '' }}</span>
+            </div>
           </div>
-        </div>
+        </details>
 
-        <div class="x-tip drop-tip">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 11v5.5M12 7.6h.01" />
-          </svg>
-          <span>可以直接把图片<b>拖进来</b>，或按 <b>Ctrl+V</b> 粘贴剪贴板里的截图{{ dragging ? ' —— 松手即可加入' : '' }}</span>
-        </div>
-
-        <!-- 主操作：同一行 .x-btn，只有「立即生成」是主按钮 -->
+        <!-- 主操作：整页唯一的 .x-btn.primary -->
         <!-- 2026-10-29 用户口径：「视频+图文和仅图文可以不需要」——
-             原来这里有三个按钮（立即生成=1视频+1图文 / 仅视频 / 仅图文），
-             去掉图文之后前两个其实是同一个动作，所以合并成一个「立即生成」（= 只出视频）。 -->
+             原来这里有三个按钮，去掉图文之后前两个其实是同一个动作，合并成一个「立即生成」 -->
+        <!-- 2026-12-13（VM 实测）：原来没配 Key 时这个按钮直接 disabled，
+             点不动、也没有任何说明 —— 新用户第一下就卡在这。现在保持可点，
+             点下去由 generate() 上红字说清缺什么。 -->
         <div class="gen-actions">
-          <button class="x-btn primary" @click="runAuto" :disabled="store.status.running || !store.status.configured">
+          <button class="x-btn primary" @click="runAuto" :disabled="store.status.running">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M13.5 3 5.5 13.5H11l-.7 7.5L18.5 10H13z" />
             </svg>
             <span>立即生成（1 条视频）</span>
           </button>
-          <!-- 「采集」不在这张卡里：它属于数据，不属于生成。入口统一在「定时 → 采集面板」。 -->
         </div>
+      </div>
+    </div>
+
+    <!-- 内容预览 -->
+    <div v-if="previewData" class="x-card preview-card">
+      <div class="x-card-head">
+        <span class="x-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 3.5h7l5 5v12H6z" />
+            <path d="M13 3.5v5h5" />
+          </svg>
+        </span>
+        <h2>最新生成内容</h2>
+        <div class="x-spacer"></div>
+        <button class="x-mini" @click="previewData = null" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 6l12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </div>
+      <div class="x-card-body">
+        <div v-if="previewData.text" class="preview-text">{{ previewData.text.slice(0, 300) }}{{ previewData.text.length > 300 ? '...' : '' }}</div>
+        <div v-if="previewData.images?.length" class="preview-imgs">
+          <img v-for="(img, ii) in previewData.images.slice(0, 3)" :key="ii" :src="img.data" class="preview-img" />
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== 任务表（2026-10-23 用户：「首页能不能加个任务表，这样看得比较清楚」） =====
+         时间靠左、状态靠右；表头背景与行高交给全局 .x-card 规则 -->
+    <div v-if="plan.upcoming.length || plan.done.length" class="x-card plan-card">
+      <div class="x-card-head">
+        <span class="x-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3.5 2" />
+          </svg>
+        </span>
+        <h2>任务表</h2>
+        <span class="x-hint">{{ planSummary }}</span>
+        <div class="x-spacer"></div>
+        <button v-if="planUpcomingRows.length > 5" class="x-mini" @click="showAllPlan = !showAllPlan">
+          {{ showAllPlan ? '只看接下来 5 条' : '接下来全部 ' + planUpcomingRows.length + ' 条' }}
+        </button>
+        <button v-if="plan.done.length" class="x-mini" @click="showDonePlan = !showDonePlan">
+          {{ showDonePlan ? '收起今天已跑完' : '今天已跑完 ' + plan.done.length + ' 条' }}
+        </button>
+        <router-link to="/schedule" class="x-mini">去调整</router-link>
+      </div>
+
+      <div v-if="planUpcomingShown.length || (showDonePlan && plan.done.length)" class="runs-scroll">
+      <table class="plan">
+        <thead>
+          <tr>
+            <th class="c-time">时间</th>
+            <th class="c-task">任务</th>
+            <th class="c-acc">账号</th>
+            <th class="c-state">状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in planUpcomingShown" :key="'u' + r.id + '-' + r.time" :class="['st-' + r.status, { next: r === planUpcomingShown[0] && r.day === '今天' }]">
+            <td class="c-time">
+              <span v-if="r.day === '明天'" class="day">明天</span><b>{{ r.time }}</b>
+            </td>
+            <td class="c-task">
+              {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span><span
+                v-if="r.groupTotal > 1"
+                class="dim"
+                :title="'同一个任务里的 ' + r.groupTotal + ' 批（按平台分开跑，账号和进度各自独立）；这一行是其中的 ' + r.groupBatch + ' 批'"
+              > · {{ r.groupBatch }}/{{ r.groupTotal }} 批</span>
+              <span
+                v-if="r.streak && r.streak.count >= 2"
+                class="x-tag danger streak-tag"
+                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
+            </td>
+            <td class="c-acc" :title="(r.shownAccounts && r.shownAccounts.length ? r.shownAccounts : r.accounts).join(',')">{{ r.accountsText }}</td>
+            <td class="c-state"><span class="x-tag" :class="planTagClass(r)">{{ planTagText(r) }}</span></td>
+          </tr>
+
+          <template v-if="showDonePlan">
+            <tr class="sep">
+              <td colspan="4">今天已经跑完的 {{ plan.done.length }} 条</td>
+            </tr>
+            <tr v-for="r in plan.done" :key="'d' + r.id + '-' + r.time" :class="['st-' + r.status, 'done-row']">
+              <td class="c-time"><b>{{ r.time }}</b></td>
+              <td class="c-task">
+                {{ r.label }}<span v-if="r.durationText" class="dim"> · {{ r.durationText }}</span><span
+                v-if="r.groupTotal > 1"
+                class="dim"
+                :title="'同一个任务里的 ' + r.groupTotal + ' 批（按平台分开跑，账号和进度各自独立）；这一行是其中的 ' + r.groupBatch + ' 批'"
+              > · {{ r.groupBatch }}/{{ r.groupTotal }} 批</span>
+              <span
+                v-if="r.streak && r.streak.count >= 2"
+                class="x-tag danger streak-tag"
+                :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一次 ' + r.streak.at + '）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+              >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span>
+              </td>
+              <td class="c-acc" :title="(r.shownAccounts && r.shownAccounts.length ? r.shownAccounts : r.accounts).join(',')">{{ r.accountsText }}</td>
+              <td class="c-state">
+                <span class="x-tag" :class="planTagClass(r)">{{ planTagText(r) }}</span>
+                <span v-if="r.finishedAt" class="fin">{{ r.finishedAt }} 结束</span>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+      </div>
+      <div v-else class="x-empty">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3.5 2" />
+        </svg>
+        <span class="x-empty-title">今天没有待执行的任务</span>
+        <span class="x-empty-hint">到「任务设定」页加一条闹钟就会出现在这里</span>
+      </div>
+      <div v-if="planHiddenUp > 0" class="plan-more">
+        接下来还有 {{ planHiddenUp }} 条没显示（点右上「接下来全部」）
+      </div>
+      <div v-else-if="!plan.done.length" class="plan-more">今天还没有跑过的记录。</div>
+    </div>
+
+    <!-- ===== 已完成任务（2026-11-01 用户要求：这块原来是「待发布内容」，换成跑完的轮次 + 逐号成败） ===== -->
+    <div class="x-card runs-card">
+      <div class="x-card-head">
+        <span class="x-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 4.5h6M9.5 3h5a1 1 0 0 1 1 1v1h-7V4a1 1 0 0 1 1-1z" />
+            <path d="M7 5.5H5.5A1.5 1.5 0 0 0 4 7v12.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V7a1.5 1.5 0 0 0-1.5-1.5H17" />
+            <path d="m8.5 13 2.2 2.2 4.3-4.4" />
+          </svg>
+        </span>
+        <h2>已完成任务</h2>
+        <span class="x-hint">{{ runsSummary }}</span>
+        <div class="x-spacer"></div>
+        <button v-if="runsFailedOnly" class="x-mini" @click="runsFailedOnly = false">看全部</button>
+        <button v-else-if="runsHasProblem" class="x-mini" @click="runsFailedOnly = true">
+          只看有问题的 {{ runsProblemCount }} 轮
+        </button>
+        <button class="x-mini" @click="loadRuns" title="重新读取轮次记录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1" />
+            <path d="M20.5 4.5V10h-5.4" />
+          </svg>
+          <span>刷新</span>
+        </button>
+        <router-link to="/logs" class="x-mini">完整日志</router-link>
+      </div>
+
+      <div v-if="runsShown.length" class="runs-scroll">
+      <table class="runs">
+        <thead>
+          <tr>
+            <th class="c-time">时间</th>
+            <th class="c-task">任务</th>
+            <th class="c-acc">账号</th>
+            <th class="c-state">结果</th>
+            <th class="c-accs">逐号</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template v-for="g in runGroups" :key="g.date">
+            <tr class="sep">
+              <td colspan="5">
+                {{ g.title }} · {{ g.total }} 轮<span
+                  v-if="g.rows.length < g.total"
+                  class="dim"
+                >（折叠中，先显示最近 {{ g.rows.length }} 轮）</span>
+              </td>
+            </tr>
+            <!-- 明细行必须写在 r 的作用域里：以前它挂在 v-for 外面，
+                 渲染时报 `Cannot read properties of undefined (reading 'file')`，整个首页白屏 -->
+            <template v-for="r in g.rows" :key="r.file">
+              <tr
+                class="run-row"
+                :class="['st-' + runLevel(r), { open: expandedRun === r.file }]"
+                @click="expandedRun = expandedRun === r.file ? '' : r.file"
+              >
+                <td class="c-time">
+                  <b>{{ r.time }}</b>
+                  <span v-if="r.durationMs" class="dim"> · {{ fmtTook(r.durationMs / 1000) }}</span>
+                </td>
+                <td class="c-task">{{ r.label || modeTextOf(r.mode) }}<span
+                  v-if="r.streak && r.streak.count >= 2 && r.streakHead"
+                  class="x-tag danger streak-tag"
+                  :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一轮 ' + r.streak.at + ' 结束）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
+                >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span></td>
+                <td class="c-acc">{{ runAccountsText(r) }}</td>
+                <td class="c-state">
+                  <span class="x-tag" :class="runTagClass(r)">{{ runTagText(r) }}</span>
+                </td>
+                <td class="c-accs">
+                  <span
+                    v-for="a in r.chips || []"
+                    :key="a.env"
+                    class="acc-chip"
+                    :class="['lv-' + a.level, a.skipped ? 'is-skip' : '']"
+                    :title="a.text"
+                  >{{ a.env }}</span>
+                  <span v-if="!(r.chips || []).length" class="dim">这轮没记逐号结论</span>
+                </td>
+              </tr>
+              <tr v-if="expandedRun === r.file" class="run-detail">
+                <td colspan="5">
+                  <div v-if="(r.chips || []).length" class="rd-list">
+                    <div v-for="a in r.chips" :key="a.env" class="rd-row">
+                      <span class="acc-chip" :class="['lv-' + a.level, a.skipped ? 'is-skip' : '']" :title="a.text">{{ a.env }}</span>
+                      <span class="rd-text">{{ a.text }}</span>
+                    </div>
+                  </div>
+                  <div v-else class="rd-empty">
+                    {{ r.chipsEmpty
+                      ? `这一轮没有逐号结论（记录里没有逐号行）。计划覆盖 ${(r.planned || []).length} 个号——不是它们全失败，而是这一轮没记下来。`
+                      : '这一轮没有逐号结论（升级前的旧记录）。' }}
+                  </div>
+                  <div v-if="!r.chipsEmpty && (r.missing || []).length" class="rd-empty">
+                    这一轮计划覆盖 {{ (r.planned || []).length }} 个号，其中 {{ r.missing.length }} 个没有结论（{{ r.missing.join('、') }}）——记录里没落地，不代表它们失败。
+                  </div>
+                  <!-- 没有逐号结论时（记录丢了/旧记录）跳过名单也得说出来，否则这些号在这轮彻底看不见 -->
+                  <div v-if="r.chipsEmpty && (r.skipped || []).length" class="rd-empty">
+                    其中 {{ r.skipped.length }} 个号预检未通过、本轮没让它跑（{{ r.skipped.join('、') }}），不算失败。
+                  </div>
+                  <div v-if="r.reason" class="rd-reason">本轮结论：{{ r.reason }}</div>
+                </td>
+              </tr>
+            </template>
+          </template>
+        </tbody>
+      </table>
+      </div>
+      <div v-else class="x-empty">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 4.5h6M9.5 3h5a1 1 0 0 1 1 1v1h-7V4a1 1 0 0 1 1-1z" />
+          <path d="M7 5.5H5.5A1.5 1.5 0 0 0 4 7v12.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V7a1.5 1.5 0 0 0-1.5-1.5H17" />
+          <path d="m8.5 13 2.2 2.2 4.3-4.4" />
+        </svg>
+        <span class="x-empty-title">最近 7 天还没有跑完的轮次</span>
+        <span class="x-empty-hint">任务跑完后，每一轮的成败会记在这里；只保留最近 7 天</span>
+      </div>
+      <div v-if="runsShown.length" class="runs-foot">
+        <!-- 折叠/展开：默认只渲染最近 3 轮（最近 7 天常有 30+ 轮，全铺开就是好几屏）。
+             数量全是动态的，别写死；展开才渲染剩下的轮次。 -->
+        <button v-if="runsHiddenCount" class="x-mini" @click="showAllRuns = true">
+          展开全部 {{ runsShown.length }} 轮
+        </button>
+        <button v-else-if="showAllRuns && runsCollapsible" class="x-mini" @click="showAllRuns = false">
+          收起
+        </button>
+        <span>点任意一行看这一轮每个号的结论；只保留最近 7 天（7 天前的记录会自动清掉）。</span>
       </div>
     </div>
 
@@ -603,27 +681,47 @@
       </div>
     </div>
 
-    <!-- 内容预览 -->
-    <div v-if="previewData" class="x-card">
-      <div class="x-card-head">
-        <span class="x-ic">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M6 3.5h7l5 5v12H6z" />
-            <path d="M13 3.5v5h5" />
-          </svg>
-        </span>
-        <h2>最新生成内容</h2>
-        <div class="x-spacer"></div>
-        <button class="x-mini" @click="previewData = null" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M6 6l12 12M18 6 6 18" />
-          </svg>
-        </button>
-      </div>
-      <div class="x-card-body">
-        <div v-if="previewData.text" class="preview-text">{{ previewData.text.slice(0, 300) }}{{ previewData.text.length > 300 ? '...' : '' }}</div>
-        <div v-if="previewData.images?.length" class="preview-imgs">
-          <img v-for="(img, ii) in previewData.images.slice(0, 3)" :key="ii" :src="img.data" class="preview-img" />
+    <!-- 发布确认：账号发错撤不回来，所以点完按钮先看一眼"发到哪个号、几条" -->
+    <div v-if="publishConfirm" class="pub-mask" @click.self="publishConfirm = false">
+      <div class="x-modal pub-dialog">
+        <div class="x-modal-head">
+          <span class="x-ic">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 4 11.6 20.4l-2.1-6.9L2.6 11.4z" />
+              <path d="m9.5 13.5 4.2-4.2" />
+            </svg>
+          </span>
+          <h3>确认发布</h3>
+        </div>
+        <div class="x-modal-body">
+          <div class="pub-row">
+            <span class="pub-k">发到</span>
+            <span class="pub-v">
+              <b>{{ publishTargetLabel }}</b>
+              <em v-if="!publishTarget" class="pub-warn">（没选账号 = 配置里第一个）</em>
+            </span>
+          </div>
+          <div class="pub-row">
+            <span class="pub-k">条数</span>
+            <span class="pub-v">{{ publishPlan.detail }}</span>
+          </div>
+          <div class="pub-row">
+            <span class="pub-k">待发</span>
+            <span class="pub-v">{{ pendingItems.length }} 条可发</span>
+          </div>
+          <div class="x-tip warn pub-tip">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 7.5v5.5M12 16.5h.01" />
+            </svg>
+            <span>发出去就撤不回来了。要发到别的号，关掉这张卡到「配置 → 账号」里换默认账号。</span>
+          </div>
+        </div>
+        <div class="x-modal-foot">
+          <button class="x-btn" @click="publishConfirm = false" :disabled="publishing">取消</button>
+          <button class="x-btn primary" @click="confirmPublish" :disabled="publishing">
+            {{ publishing ? '发布中…' : `发到 ${publishTargetLabel}` }}
+          </button>
         </div>
       </div>
     </div>
@@ -659,8 +757,90 @@ import { useRouter } from 'vue-router';
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue';
 import { buildPublishOpts, describePublishPlan, publishTargetLabel as targetLabelOf, publishTargetOptions } from '../lib/publish-request.js';
 import { mergePlannedAccounts } from '../../run-accounts.js';
+import { runLevelClass } from '../../run-level.js';
+// 余额不足熔断：首页「批量生成」逐条开子进程，调度侧（scheduler.js:1300）的熔断跨不过来，
+// 2026-12-21 真机因此连吃 45 个 402。判定与提示文案都在 balance-guard.js（纯函数，有单测）。
+import { isBalanceFail, balanceStopHint } from '../lib/balance-guard.js';
 
-const store = useAppStore();
+const store = useAppStore()
+
+/**
+ * 「业务方向」下拉的选项（2026-12-13）：标签取配置页改过之后的「角度名」。
+ * 以前这 7 个选项是硬写在模板里的涨粉/VPN/代理/投放话术，换业务后客户打开下拉
+ * 看到的是别人的生意。数据源 = config:get 下发的 strategyDefaults（内置）+ myStrategies（用户改的）。
+ */
+const stratList = computed(() => {
+  const defs = (store.config && store.config.strategyDefaults) || {}
+  const mine = (store.config && store.config.myStrategies) || {}
+  return Object.entries(defs).map(([key, d]) => ({
+    key,
+    // 归属跟着「用户改过的」走，跟引擎一致（engine/strategy.js mergeStrategy:104）：
+    // 配置页可以把某条角度改到自定义市场，这里还按内置默认值分组的话它就串回海外组了。
+    market: String((mine[key] && mine[key].market) || d.market || 'overseas').trim().toLowerCase(),
+    label: (mine[key] && mine[key].label) || d.label || key,
+  }))
+})
+/**
+ * 市场清单（2026-12-22）：内置 2 个 + 用户自建。主进程 config:get 下发 markets
+ * （[{ key, label, builtin }]，见 src/market-registry.js marketOptions）。
+ * 下发缺失（旧版主进程）或只剩自定义项（刚保存过的那份 payload）时，用内置两项补齐前置，
+ * 保证海外/国内两组永远在、顺序不变。
+ */
+const DEFAULT_MARKET_OPTIONS = [
+  { key: 'overseas', label: '海外市场' },
+  { key: 'domestic', label: '国内市场' },
+]
+const marketOptions = computed(() => {
+  const list = Array.isArray(store.config && store.config.markets) ? store.config.markets : []
+  const out = DEFAULT_MARKET_OPTIONS.map((d) => {
+    const hit = list.find((o) => o && o.key === d.key)
+    return { key: d.key, label: (hit && hit.label) || d.label, builtin: true }
+  })
+  for (const o of list) {
+    if (!o || !o.key || out.some((x) => x.key === o.key)) continue
+    out.push({ key: o.key, label: o.label || o.key, builtin: false })
+  }
+  return out
+})
+/**
+ * 「业务方向」下拉的分组。以前是「marker !== 'domestic' 就进海外组」的二分，
+ * 自定义市场的策略会被算进海外组（2026-12-22 老板要求市场可自定义后就会串组）。
+ * 现在按市场清单逐组建组；认不出所属市场的策略退回第一组（= 海外，跟旧行为一致）。
+ */
+const strategyGroups = computed(() => {
+  const groups = marketOptions.value.map((o) => ({ key: o.key, label: o.label, list: [] }))
+  for (const s of stratList.value) {
+    const hit = groups.find((g) => g.key === s.market) || groups[0]
+    if (hit) hit.list.push(s)
+  }
+  return groups.filter((g) => g.list.length)
+})
+
+/* ── 环境健康卡（2026-12-06）────────────────────────────────────────────
+   环境页进页面会自动探一遍出口（BrowserEnvs.vue probeAll），探完把结果写进
+   localStorage 的 xnowpost.ip-probe。首页只读这份快照、自己不再探：
+   17 条出口每条单次超时 90 秒，进一次首页全打一遍纯属白烧、还让同一批 IP 反复出现。 */
+const ipProbe = ref(readIpProbe());
+
+function readIpProbe() {
+  try {
+    const raw = localStorage.getItem('xnowpost.ip-probe');
+    return raw ? JSON.parse(raw) || null : null;
+  } catch { return null; }
+}
+
+function fmtStamp(ts) {
+  if (!ts) return '从未测通';
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const ipBad = computed(() => {
+  const list = Array.isArray(ipProbe.value?.bad) ? ipProbe.value.bad : [];
+  return list.map((it) => ({ ...it, lastOkText: fmtStamp(it.lastOk) }));
+});
+const ipProbeWhen = computed(() => (ipProbe.value?.at ? fmtStamp(ipProbe.value.at) : ''));
 
 // ===== 运行进度（2026-12-01）=====
 // 定时/批量任务由调度器在另一个进程跑，引擎自己的 running 状态看不到它的进度，
@@ -791,6 +971,14 @@ async function loadReq() {
     store.addLog('warning', '读「我的要求」失败: ' + ((e && e.message) || e));
   }
 }
+
+// 草稿清空后立刻把本地存储里的那句也删掉。
+// 原来只有点「AI 翻译成完整要求」时才写这份草稿，写了就再没人删 —— 用户把框清空、
+// 下次打开又原样冒出来（2026-12-15 老板：「我做本地装修，想接同城单子」清不掉）。
+watch(() => req.brief, (v) => {
+  if (String(v || '').trim()) return;
+  try { localStorage.removeItem('xnow.req.brief'); } catch { /* ignore */ }
+});
 
 async function saveReq() {
   if (!req.text.trim()) return; // 空的先不存，由 generate() 拦住并提示
@@ -993,6 +1181,14 @@ async function handleCancel() {
  */
 async function generate(mode) {
   if (store.status.running) return;
+  // 2026-12-13（VM 实测）：没配 Key 时点「立即生成」，界面上零反馈 ——
+  // 只往「日志」页写一行，而新用户不会去看日志。这里当场上红字。
+  if (!store.status.configured) {
+    req.error = '还没配 API Key：先点右上「去配置页填写」，填 DeepSeek（出文案）和硅基流动（出图 + 封面）。';
+    store.addLog('warning', '⚠️ 还没配 API Key，生成不了');
+    try { document.querySelector('.req-field')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { /* ignore */ }
+    return;
+  }
   // 老板口径（2026-12-01）：「我的要求」清空时必须拦住，不许空跑出一条没有任何要求的片子
   if (!req.text.trim()) {
     store.addLog('warning', '⚠️ 要输入视频生成的要求');
@@ -1041,6 +1237,13 @@ async function runBatch() {
     loadPendingItems()
     if (result?.cancelled) {
       store.addLog('warning', `批量生成已取消（已完成 ${batchDone.value}/${topics.length}）`)
+      break
+    }
+    // 欠费：整批立刻收手，剩下的选题一条都不再试（与 scheduler.js 同口径）
+    if (isBalanceFail(result)) {
+      const left = topics.length - batchDone.value
+      store.addLog('error', `💳 模型接口余额不足，批量立刻中止：剩下 ${left} 条一条都不再试`)
+      store.addLog('warning', balanceStopHint(left))
       break
     }
   }
@@ -1196,7 +1399,7 @@ function planTagText(r) {
     case 'unconfirmed': return '未确认';
     case 'timeout': return '超时';
     case 'skipped': return '已跳过';
-    case 'interrupted': return '被中断（应用重启）';
+    case 'interrupted': return '被中断（手动停止或应用重启）';
     default:
       if (r.day === '明天') return '明天 ' + fmtIn(r.minsFromNow);
       return '还有 ' + fmtIn(r.minsFromNow);
@@ -1226,7 +1429,7 @@ const planSummary = computed(() => {
     return '接下来 ' + up.length + ' 条 · 下一条 ' + when + nx.time + '（还有 ' + fmtIn(nx.minsFromNow) + '）';
   }
   if (done.length) return '今天 ' + done.length + ' 条都跑完了，没有待执行的';
-  return '定时页还没有启用的闹钟';
+  return '任务设定页还没有启用的闹钟';
 });
 
 /**
@@ -1284,9 +1487,10 @@ async function loadRuns() {
     const list = await api.getRecentRuns({ days: 7, limit: 40 });
     if (Array.isArray(list)) {
       // 逐号 chip 在进表之前就算好：按记录的 planned 补位，缺的号灰着画（别让"其他账号"什么都不说）
+      // dropped（预检判死的号）一并传进去 —— 它们画成「本轮跳过：原因」的灰牌，且不计入 missing
       runs.value = list.map((r) => {
-        const { rows, missing, empty } = mergePlannedAccounts(r.accounts || [], r.planned || []);
-        return { ...r, chips: rows, missing, chipsEmpty: empty };
+        const { rows, missing, skipped, empty } = mergePlannedAccounts(r.accounts || [], r.planned || [], r.dropped || []);
+        return { ...r, chips: rows, missing, skipped, chipsEmpty: empty };
       });
     }
   } catch (_) {
@@ -1294,24 +1498,38 @@ async function loadRuns() {
   }
 }
 
-/** 这一轮整体算成功/部分成功/失败 —— 先看记录结论，再看逐号（逐号里有错就一定不是全成功） */
+/**
+ * 这一轮整体算成功/部分成功/失败 —— 判级规则只写在 `src/run-level.js` 一处，
+ * 首页、日报文字、页首统计共用，免得同一个 run 在两处显示成两种结论。
+ * interrupted（2026-11-15）：应用被关/重启把这一轮打断了 —— 既不是成功，也不是任务失败，
+ * 不该染成红色吓人；归到 partial（黄色），文案单独说清楚。
+ * 2026-12-04：整轮 failed 但绝大多数号已经跑成时（16 个号 14 成功、1 未确认、1 失败），
+ * 旧逻辑一律染红，页首于是变成「连续失败 3 轮」，把 14 条已发布的事实全盖住。
+ * 现在看比例：逐号结论过半成功就给黄，不拿 1/16 当整轮崩。
+ */
 function runLevel(r) {
-  const accs = r.accounts || [];
-  const bad = accs.filter((a) => a.level === 'error').length;
-  const warn = accs.filter((a) => a.level === 'warn').length;
-  // interrupted（2026-11-15）：应用被关/重启把这一轮打断了 —— 既不是成功，也不是任务失败，
-  // 不该染成红色吓人；归到 partial（黄色），文案单独说清楚。
-  if (r.result === 'interrupted') return 'partial';
-  if (r.result === 'failed' || r.result === 'timeout' || r.result === 'unconfirmed') return 'bad';
-  if (bad) return accs.length > bad ? 'partial' : 'bad';
-  if (warn || r.result === 'partial' || r.result === 'insufficient') return 'partial';
-  return 'ok';
+  return runLevelClass(r.result, r.accounts || []);
 }
 function runTagText(r) {
   const lv = runLevel(r);
   const accs = r.accounts || [];
   const bad = accs.filter((a) => a.level === 'error').length;
-  if (r.result === 'interrupted') return '被中断（应用重启）';
+  const warn = accs.filter((a) => a.level === 'warn').length;
+  const okN = accs.filter((a) => a.level === 'ok').length;
+  const planN = Array.isArray(r.planned) && r.planned.length ? r.planned.length : accs.length;
+  // 预检跳过的号不进分母：27 个号全养满就是「27/27 成功」，
+  // 别写成「27/28」——那等于把一个明知道没让它跑的号算成漏跑（2026-12-13）。
+  const skipN = Array.isArray(r.skipped) ? r.skipped.length : 0;
+  const total = Math.max(0, planN - skipN);
+  // 带数字说人话：16 个号里 14 个成功，标签不许只写「失败」
+  const detail = () => {
+    if (!total) return '';
+    const bits = [`${okN}/${total} 成功`];
+    if (bad) bits.push(`${bad} 失败`);
+    if (warn) bits.push(`${warn} 未确认`);
+    return bits.join(' · ');
+  };
+  if (r.result === 'interrupted') return '被中断（手动停止或应用重启）';
   /**
    * 一条逐号结论都没有时，不许说「全部成功」（2026-11-18）。
    * 结果码是 ok 只证明**进程退得干净**，不证明每个号都成 —— 而同一行的「账号」列
@@ -1320,11 +1538,15 @@ function runTagText(r) {
    */
   if (lv === 'ok' && r.chipsEmpty) return '已完成 · 无逐号证据';
   if (lv === 'ok') return '全部成功';
-  if (lv === 'partial') return bad ? `${bad} 个没成` : '部分完成';
+  if (lv === 'partial') {
+    if (r.chipsEmpty) return '部分完成';
+    return detail() || `${bad} 个没成`;
+  }
   if (r.result === 'timeout') return '超时';
   if (r.result === 'unconfirmed') return '未确认';
   if (r.result === 'insufficient') return '数据不足';
-  return '失败';
+  const d = detail();
+  return d ? `失败（${d}）` : '失败';
 }
 function runTagClass(r) {
   const lv = runLevel(r);
@@ -1340,9 +1562,17 @@ function runAccountsText(r) {
   if (r.chipsEmpty) {
     // 逐号才有意义的三种轮次（养号/批量/采集）才说"没记逐号结论"；单号生成轮本来就没有逐号
     const perAccount = r.mode === 'warmup' || r.mode === 'batch' || r.mode === 'collect';
-    return perAccount ? `${total} 个号 · 没记逐号结论` : '仅生成';
+    // 但跳过数要带上：预检全灭那一轮一个结论都没有，"跳过 28"是这行唯一的真信息（复审 B1/B2）
+    const skipN = Array.isArray(r.skipped) ? r.skipped.length : 0;
+    if (!perAccount) return '仅生成';
+    return skipN ? `${total} 个号 · 跳过 ${skipN} · 没记逐号结论` : `${total} 个号 · 没记逐号结论`;
   }
   const miss = Array.isArray(r.missing) ? r.missing.length : 0;
+  // 2026-12-13：预检跳过（未登录/封禁/要验证）单独报，不算「缺」——
+  // 以前这些号被从 planned 里删掉，界面上直接消失，老板看不出「少了谁、为什么少」。
+  const skip = Array.isArray(r.skipped) ? r.skipped.length : 0;
+  if (skip && miss) return `${total} 个号 · 跳过 ${skip} · 缺 ${miss}`;
+  if (skip) return `${total} 个号 · 跳过 ${skip}`;
   return miss ? `${total} 个号 · 缺 ${miss}` : `${total} 个号`;
 }
 function modeTextOf(mode) {
@@ -1437,7 +1667,12 @@ async function toggleBgMode() {
 }
 
 onMounted(async () => {
+  // 「业务方向」下拉要有策略列表：没加载过配置就先拉一次（失败不阻断页面，下拉空着也不影响生成）
+  if (!store.config || !store.config.strategyDefaults) {
+    try { await store.loadConfig() } catch (_) {}
+  }
   loadBgMode();      // 后台模式开关初值（从配置读，读不到按"开"）
+  ipProbe.value = readIpProbe();   // 环境健康卡：读环境页最近一次出口探活快照
   loadReq();         // 「我的要求」当前生效内容（出厂默认 / 用户改过的）
   // 运行进度 5 秒拉一次：调度器日志是实时写的，5 秒够跟上又不会太费
   refreshRunProgress();
@@ -1528,74 +1763,271 @@ window.addEventListener('paste', onPaste);
 </script>
 
 <style scoped>
-/* ===== 环境体检卡片（2026-12-01）===== */
-.health-card {
-  border: 1px solid rgba(255, 165, 0, 0.38);
-  background: rgba(255, 165, 0, 0.07);
-  border-radius: 8px;
-  padding: 12px 14px;
-  margin: 10px 0 14px;
-}
-.hc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; }
-.hc-list { margin: 0 0 10px; padding-left: 18px; font-size: 13px; line-height: 1.95; }
-.hc-label { font-weight: 600; margin-right: 8px; }
-.hc-detail { color: #b9b9b9; margin-right: 8px; word-break: break-all; }
-.hc-hint { color: #7fb3ff; }
-.hc-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.hc-btn {
-  padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer;
-  border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(255, 255, 255, 0.06); color: inherit;
-}
-.hc-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.13); }
-.hc-btn:disabled { opacity: 0.55; cursor: default; }
-.hc-btn.primary { border-color: rgba(90, 160, 255, 0.6); background: rgba(90, 160, 255, 0.16); }
-.hc-err { color: #ff7b7b; font-size: 12px; }
+/* ============================================================
+   控制台（Dashboard）
+   规则：
+   1. 颜色一律取 theme.css 的变量，本文件零 hex / 零 rgba。
+   2. 表头背景、行高、行 hover 由全局 `.x-card thead th` / `.x-card tbody td` 提供，
+      这里**不重复写**（写了就会把全局规则压回去）。
+   3. 不用渐变、不用发光、不用玻璃拟态；层级靠 --surface / --surface-2 / --border。
+   ============================================================ */
 
-/* ===== 运行进度卡（定时/批量任务，2026-12-01）=====
-   跟环境体检卡同一套骨架（边框 + 淡底 + 8px 圆角），换成蓝色系表示"正在跑"，
-   这样首页上两张卡并排也不打架。 */
-.run-card {
-  border: 1px solid rgba(90, 160, 255, 0.38);
-  background: rgba(90, 160, 255, 0.07);
-  border-radius: 8px;
-  padding: 7px 14px 8px;
-  margin: 8px 0 10px;
+/* ── 页面骨架 + 视觉顺序（DOM 顺序不动，只改 order）──
+   老板每天真正用的是「内容生成」，所以把它提到任务表/历史前面。 */
+.dashboard-page { display: flex; flex-direction: column; gap: var(--sp-3); }
+.dashboard-page > * { order: 20; }
+.dashboard-page > .x-head { order: 1; }
+.dashboard-page > .health-card { order: 2; }
+.dashboard-page > .run-card { order: 3; }
+.dashboard-page > .status-strip { order: 4; }
+.dashboard-page > .stats-row { order: 5; }
+.dashboard-page > .welcome-card { order: 6; }
+.dashboard-page > .gen-card { order: 7; }
+.dashboard-page > .preview-card { order: 8; }
+.dashboard-page > .plan-card { order: 9; }
+.dashboard-page > .runs-card { order: 10; }
+.dashboard-page > .done-banner { order: 11; }
+.dashboard-page > .alert-bar { order: 12; }
+
+/* 卡片自己当尺寸容器：窗口缩窄 / 侧栏拖宽都能触发下面的窄屏规则 */
+.dashboard-page > .x-card { container-type: inline-size; }
+
+/* ── 顶部指标（最多 4 个）── */
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-3);
 }
-/* 单行 + 4px 细条，整张卡约 41px 高（老板要的「1/3 高度」）。
-   只留三样：跑到第几个号、百分比、还要多久 —— 其余信息挪去日志里看。 */
-.rc-line { display: flex; align-items: center; gap: 7px; font-size: 13px; line-height: 18px; }
-.rc-title { font-weight: 600; word-break: break-all; }
-.rc-eta { font-weight: 600; color: #ffc061; white-space: nowrap; }
-.rc-pct { font-weight: 600; color: #7fb3ff; }
-.rc-dim { color: #9a9a9a; white-space: nowrap; }
-.rc-sep { opacity: 0.45; }
+
+/* ── 提示条 / 体检卡（soft 底，不用大面积实色块）── */
+.health-card { align-items: flex-start; }
+.hc-body { flex: 1 1 auto; min-width: 0; }
+.hc-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+.hc-head b { color: var(--text); font-weight: 600; }
+.hc-list { margin: 0 0 var(--sp-2); padding-left: var(--sp-4); font-size: var(--fs-callout); line-height: 1.9; }
+.hc-label { color: var(--text); font-weight: 600; margin-right: var(--sp-2); }
+.hc-detail { color: var(--text-2); margin-right: var(--sp-2); word-break: break-all; }
+.hc-hint { color: var(--info); }
+.hc-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.hc-err { color: var(--danger); font-size: var(--fs-subhead); }
+.iph-when { color: var(--text-3); font-size: var(--fs-subhead); white-space: nowrap; }
+
+/* ── 运行进度卡（定时/批量任务）──
+   单行 + 一条细进度条，只留三样：跑到第几个号、百分比、还要多久。 */
+.run-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+}
+.rc-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-callout);
+  line-height: var(--lh-callout);
+  color: var(--text-2);
+  min-width: 0;
+}
+.rc-title { font-weight: 600; color: var(--text); word-break: break-all; }
+.rc-eta { font-weight: 600; color: var(--brand); white-space: nowrap; }
+.rc-pct { font-weight: 600; color: var(--brand); font-variant-numeric: tabular-nums; }
+.rc-dim { color: var(--text-3); white-space: nowrap; }
+.rc-sep { color: var(--text-3); }
 /* 自己撑开：.x-spacer 只在 .x-head / .x-card-head 下有 flex:1，这张卡两个都不是 */
 .rc-grow { flex: 1; }
 .rc-bar {
-  margin-top: 5px; height: 4px; border-radius: 99px;
-  background: rgba(255, 255, 255, 0.09); overflow: hidden;
+  margin-top: var(--sp-2);
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
 }
+/* 实色填充，不做渐变 */
 .rc-fill {
-  height: 100%; border-radius: 99px;
-  background: linear-gradient(90deg, #5aa0ff, #a855f7);
-  transition: width 0.6s ease;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--brand-fill);
+  transition: width var(--dur-3) var(--ease);
 }
-/* ── 页面骨架 ── */
-.dashboard-page { display: flex; flex-direction: column; gap: 14px; }
 
-/* ── 失败红条（P0-3）── */
+/* ── 状态条：「一切就绪」= soft 绿，异常 = soft 黄 ── */
+.status-strip { align-items: center; }
+.status-strip:not(.warn) {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+.status-strip .x-dot { flex: 0 0 7px; }
+.status-text { flex: 1; min-width: 0; color: var(--text); }
+.status-badges { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1); min-width: 0; justify-content: flex-end; }
+.status-badges .x-tag.mute { font-family: var(--font-mono); }
+
+/* ── 字段行 ── */
+/* 操作列放宽（主题的「批量」、上传截图） */
+.x-field.gen-row { grid-template-columns: 132px minmax(0, 1fr) 148px; }
+.x-actions.act-col { flex-direction: column; align-items: stretch; }
+.stack { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.res-line { font-size: var(--fs-footnote); line-height: 1.5; color: var(--text-3); }
+.res-line.ok { color: var(--ok); }
+.res-line .link { margin-left: var(--sp-1); color: var(--text-2); text-decoration: underline; cursor: pointer; }
+.res-line .link:hover { color: var(--brand); }
+
+/* 我的要求：两列（标签 + 内容），比 gen-row 少一列操作区 */
+.x-field.req-field { grid-template-columns: 132px minmax(0, 1fr); align-items: start; }
+.x-field.req-field > .x-label { padding-top: var(--sp-1); }
+.req-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
+.req-error { font-size: var(--fs-subhead); color: var(--danger); line-height: 1.5; }
+.req-full {
+  font-family: var(--font-mono);
+  font-size: var(--fs-subhead);
+  line-height: 1.65;
+  min-height: 220px;
+}
+
+/* ── 高级选项折叠（默认收起：主路径只留「我的要求 + 立即生成」）── */
+.adv { margin-top: var(--sp-2); border-top: 1px solid var(--border); }
+.adv > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-2);
+  font-size: var(--fs-callout);
+  user-select: none;
+}
+.adv > summary::-webkit-details-marker { display: none; }
+/* 自己画折叠指示：收起时朝右，展开时朝下 */
+.adv > summary::before {
+  content: '';
+  width: 0;
+  height: 0;
+  flex: 0 0 auto;
+  border-left: 5px solid var(--text-3);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform var(--dur-1) var(--ease);
+}
+.adv[open] > summary::before { transform: rotate(90deg); }
+.adv > summary:hover { color: var(--text); }
+.adv-title { font-weight: 500; color: var(--text); }
+.adv-hint { font-size: var(--fs-subhead); color: var(--text-3); }
+.adv-body { padding-bottom: var(--sp-1); }
+
+/* ── 分段选择（配音语言）── */
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--stroke-2);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+.seg-btn {
+  height: var(--ctl-h);
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-subhead);
+  font-family: var(--font-ui);
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.seg-btn:last-child { border-right: 0; }
+.seg-btn:hover { background: var(--ctl-bg-hover); color: var(--text); }
+.seg-btn.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+
+/* 卡片底部提示条 + 主操作行 */
+.drop-tip { margin-top: var(--sp-2); }
+.drop-tip b { color: var(--text); font-weight: 600; }
+.gen-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+/* 拖拽悬停：整张卡片描边高亮（不发光） */
+.gen-card.dragging { border-color: var(--brand-line); }
+
+/* ── 进度（在生成卡片内）── */
+.spin {
+  width: 13px; height: 13px; flex: 0 0 13px; border-radius: 50%;
+  border: 2px solid var(--stroke-2); border-top-color: var(--brand);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.progress-box {
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+.progress-top { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-2); }
+.progress-title { flex: 1; font-size: var(--fs-callout); font-weight: 600; color: var(--text); }
+.progress-step-label { font-size: var(--fs-subhead); color: var(--text-2); margin-bottom: var(--sp-2); }
+.progress-bar { height: 6px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; margin-bottom: var(--sp-2); }
+.progress-fill {
+  height: 100%; min-width: 2%; border-radius: var(--r-pill);
+  background: var(--brand-fill);
+  transition: width var(--dur-3) var(--ease);
+}
+.progress-log {
+  max-height: 132px; overflow-y: auto; padding: var(--sp-2);
+  background: var(--background); border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.progress-line { display: flex; gap: var(--sp-2); font-family: var(--font-mono); font-size: var(--fs-footnote); line-height: 1.65; }
+.progress-line-time { flex: 0 0 58px; color: var(--text-3); }
+.progress-line-msg { color: var(--text-2); word-break: break-word; }
+.progress-line.success .progress-line-msg { color: var(--ok); }
+.progress-line.error .progress-line-msg { color: var(--danger); }
+.progress-line.warning .progress-line-msg { color: var(--warn); }
+
+/* ── 完成横幅 ── */
+.done-banner { background: var(--ok-soft); border-color: var(--ok-line); }
+.done-inner { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
+.done-ic { display: flex; align-items: center; }
+.done-ic svg { width: 17px; height: 17px; stroke: var(--ok); fill: none; stroke-width: 1.9; }
+.done-text { flex: 1; font-size: var(--fs-callout); font-weight: 600; color: var(--text); }
+
+/* ── 内容预览 ── */
+.preview-text {
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-callout);
+  line-height: 1.6;
+  color: var(--text-2);
+  max-height: 132px;
+  overflow-y: auto;
+}
+.preview-imgs { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding-bottom: var(--sp-1); }
+.preview-img {
+  width: 78px; height: 78px; object-fit: cover;
+  border-radius: var(--r-sm); border: 1px solid var(--border);
+}
+
+/* ── 失败红条 ── */
 .alert-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-sm);
-  font-size: 12.5px;
+  font-size: var(--fs-callout);
 }
 .alert-bar.danger {
   background: var(--danger-soft);
-  border: 1px solid rgba(255, 77, 109, 0.3);
-  color: var(--text-1);
+  border: 1px solid var(--danger-line);
+  color: var(--text);
 }
 .alert-bar .ab-ic { display: flex; flex: 0 0 16px; }
 .alert-bar .ab-ic svg { width: 16px; height: 16px; stroke: var(--danger); fill: none; }
@@ -1604,7 +2036,7 @@ window.addEventListener('paste', onPaste);
 .alert-bar .ab-text {
   color: var(--text-2);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-footnote);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1612,226 +2044,106 @@ window.addEventListener('paste', onPaste);
 }
 
 /* 顶栏里当按钮用的 router-link */
-a.x-btn { text-decoration: none; }
+a.x-btn,
+a.x-mini { text-decoration: none; }
 
-/* ── 状态条 ── */
-.status-strip { align-items: center; }
-.status-strip .x-dot { flex: 0 0 7px; }
-.status-strip .x-dot.warn { animation: pulse 1.5s infinite; }
-.status-text { flex: 1; min-width: 0; }
-.status-badges { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; min-width: 0; }
-.status-badges .x-tag.mute { font-family: var(--font-mono); }
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+/* ── 任务表（时间靠左 · 状态靠右）──
+   ⚠️ 表头背景色 / 表头内边距 / 行高 / 行 hover 全部由全局
+   `.x-card thead th`、`.x-card tbody td`、`.x-card tbody tr:hover` 提供，
+   这里只写列宽和单元格内的小元素。 */
+table.plan,
+table.runs { width: 100%; }
 
-/* ── KPI 小卡（系统状态） ── */
-.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.kpi {
-  background: var(--bg2);
-  border: 1px solid var(--stroke);
-  border-radius: var(--r-md);
-  padding: 13px 15px;
-  min-width: 0;
-}
-.kpi .k { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text-3); }
-.kpi .v {
-  display: flex; align-items: center; gap: 8px;
-  margin-top: 6px; font-size: 20px; font-weight: 680; letter-spacing: 0.3px;
-  color: var(--text); min-width: 0;
-}
-.kpi .v small {
-  font-size: 11px; font-weight: 500; color: var(--text-3);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.kpi .v .x-tag { flex: 0 0 auto; }
-.kpi.on .v { color: var(--ok); }
-.kpi .v.err { color: var(--danger); }
-.x-card-head .x-tag { flex: 0 0 auto; }
-
-/* ── 字段行：操作列放宽（生成 / 批量、上传截图） ── */
-.x-field.gen-row { grid-template-columns: 150px minmax(0, 1fr) 186px; }
-.x-actions.act-col { flex-direction: column; align-items: stretch; }
-.stack { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.res-line { font-size: 11.5px; line-height: 1.5; color: var(--text-3); }
-
-/* 我的要求（2026-12-01）：两列 —— 标签 + 内容，比 gen-row 少一列操作区 */
-.x-field.req-field { grid-template-columns: 150px minmax(0, 1fr); align-items: start; }
-.x-field.req-field > .x-label { padding-top: 7px; }
-.req-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.req-error { font-size: 12.5px; color: #ff6b6b; line-height: 1.5; }
-.req-full {
-  font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.65;
-  min-height: 220px;
-}
-.res-line.ok { color: var(--ok); }
-.res-line .link { margin-left: 6px; color: var(--text-2); text-decoration: underline; cursor: pointer; }
-.res-line .link:hover { color: var(--brand); }
-
-/* ── 分段选择（配音语言） ── */
-.seg {
-  display: inline-flex;
-  border: 1px solid var(--stroke-2);
+.c-time { width: 104px; white-space: nowrap; }
+.c-time b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.c-time .day {
+  display: inline-block;
+  font-size: var(--fs-footnote);
+  padding: 0 5px;
+  margin-right: var(--sp-1);
   border-radius: var(--r-sm);
-  overflow: hidden;
+  color: var(--warn);
+  background: var(--warn-soft);
+  vertical-align: 1px;
 }
-.seg-btn {
-  height: 32px;
-  padding: 0 14px;
-  font-size: 12.5px;
-  font-family: var(--font-ui);
-  color: var(--text-2);
-  background: transparent;
-  border: 0;
-  border-right: 1px solid var(--stroke);
-  cursor: pointer;
-  transition: background 0.16s, color 0.16s;
-}
-.seg-btn:last-child { border-right: 0; }
-.seg-btn:hover { background: var(--bg3); color: var(--text); }
-.seg-btn.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+.c-task { min-width: 0; }
+table.plan .c-task,
+table.runs .c-task { color: var(--text); }
+.c-acc { width: 26%; color: var(--text-2); }
+.c-state { width: 190px; text-align: right; white-space: nowrap; }
+.c-state .x-tag { vertical-align: middle; }
+.c-state .fin { margin-left: var(--sp-1); font-size: var(--fs-footnote); color: var(--text-3); }
+.c-accs { width: auto; min-width: 168px; white-space: normal; }
 
-/* 批量开关的开启态 */
-.x-btn.on { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+table.plan .dim,
+table.runs .dim { color: var(--text-3); }
 
-/* 卡片底部提示条 + 主操作行 */
-.drop-tip { margin-top: 10px; }
-.drop-tip b { color: var(--text); font-weight: 600; }
-.gen-actions {
-  display: flex; flex-wrap: wrap; gap: 8px;
-  margin-top: 12px; padding-top: 12px;
-  border-top: 1px dashed var(--stroke);
-}
-/* 拖拽悬停：整张卡片高亮，给用户明确反馈 */
-.gen-card.dragging { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
-/* ── 进度（在生成卡片内） ── */
-.x-btn.danger { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
-.spin {
-  width: 13px; height: 13px; flex: 0 0 13px; border-radius: 50%;
-  border: 2px solid var(--stroke-2); border-top-color: var(--brand-2);
-  animation: spin 0.8s linear infinite;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
-.progress-box {
-  margin: 8px 0 4px; padding: 12px;
-  background: var(--bg1); border: 1px solid var(--stroke); border-radius: var(--r-sm);
-}
-.progress-top { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
-.progress-title { flex: 1; font-size: 13px; font-weight: 600; color: var(--text); }
-.progress-step-label { font-size: 12.5px; color: var(--text-2); margin-bottom: 8px; }
-.progress-bar { height: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; margin-bottom: 10px; }
-.progress-fill { height: 100%; min-width: 2%; border-radius: 3px; background: var(--brand-grad); transition: width 0.5s ease; }
-.progress-log {
-  max-height: 132px; overflow-y: auto; padding: 8px 10px;
-  background: var(--bg0); border: 1px solid var(--stroke); border-radius: var(--r-sm);
-}
-.progress-line { display: flex; gap: 10px; font-family: var(--font-mono); font-size: 11px; line-height: 1.65; }
-.progress-line-time { flex: 0 0 62px; color: var(--text-3); }
-.progress-line-msg { color: var(--text-2); word-break: break-word; }
-.progress-line.success .progress-line-msg { color: var(--ok); }
-.progress-line.error .progress-line-msg { color: var(--danger); }
-.progress-line.warning .progress-line-msg { color: var(--warn); }
+/* 连续失败标：紧跟任务名，别让它把「时间/账号」列挤窄 */
+table.plan .streak-tag,
+table.runs .streak-tag { margin-left: var(--sp-1); height: 18px; font-size: var(--fs-footnote); padding: 0 6px; vertical-align: 1px; }
 
-/* ── 完成横幅 ── */
-.done-inner { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
-.done-ic { display: flex; align-items: center; }
-.done-ic svg { width: 17px; height: 17px; stroke: var(--ok); fill: none; stroke-width: 1.9; }
-.done-text { flex: 1; font-size: 13px; font-weight: 600; color: var(--ok); }
+/* 下一条要跑的那行：极淡的主色底，不抢状态徽章 */
+table.plan tr.next td { background: var(--brand-soft); }
+table.plan tr.done-row td { color: var(--text-2); }
 
-/* ── 内容预览 ── */
-.preview-text {
-  margin: 10px 0 8px; font-size: 12.5px; line-height: 1.6;
-  color: var(--text-2); max-height: 132px; overflow-y: auto;
-}
-.preview-imgs { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 4px; }
-.preview-img {
-  width: 78px; height: 78px; object-fit: cover;
-  border-radius: var(--r-sm); border: 1px solid var(--stroke);
+/* 日期分隔行（「今天 · 3 轮」「今天已经跑完的 N 条」）：内嵌块观感，不加表头底色逻辑 */
+table.plan tr.sep td,
+table.runs tr.sep td {
+  padding: var(--sp-3) var(--sp-3) var(--sp-1);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-footnote);
+  color: var(--text-3);
+  letter-spacing: var(--tr-footnote);
 }
 
-/* ── 卡片底部工具行 / 提示条里的按钮 ── */
-.card-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 12px; border-top: 1px solid var(--stroke); }
-.x-tip .x-mini { margin-left: auto; }
-.x-tip b { color: var(--text); font-weight: 600; }
+table.runs tr.run-row { cursor: pointer; }
+table.runs tr.run-row.open td { background: var(--brand-soft); }
+tr.run-detail td { background: var(--surface-2); }
+.rd-list { display: flex; flex-direction: column; gap: 3px; }
+.rd-row { display: flex; align-items: baseline; gap: var(--sp-1); font-size: var(--fs-footnote); }
+.rd-row .acc-chip { flex: none; }
+.rd-text { color: var(--text-2); white-space: normal; word-break: break-all; }
+.rd-empty,
+.rd-reason { font-size: var(--fs-footnote); color: var(--text-3); }
+.rd-reason { margin-top: var(--sp-1); }
 
-/* ── 最近费用 ── */
-.cost-body { display: flex; flex-wrap: wrap; gap: 26px; padding: 12px 16px 14px; }
-.cost-item { display: flex; flex-direction: column; gap: 3px; }
-.cost-metric { font-size: 11px; color: var(--text-3); }
-.cost-value { font-size: 15px; font-weight: 680; color: var(--text); font-family: var(--font-mono); }
-.cost-total .cost-value { font-size: 17px; color: var(--brand); }
-
-/* ── 采集数据概览 ── */
-.plat-grid { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0 4px; }
-.plat-card {
-  flex: 1 1 160px; min-width: 150px;
-  background: var(--bg1); border: 1px solid var(--stroke);
-  border-radius: var(--r-sm); padding: 10px 12px;
+/* 逐号小圆牌：只用状态色，不做装饰 */
+.acc-chip {
+  display: inline-block;
+  min-width: 22px;
+  text-align: center;
+  padding: 1px 5px;
+  margin-right: 4px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-footnote);
+  font-variant-numeric: tabular-nums;
+  border: 1px solid currentColor;
 }
-.plat-name { font-size: 12px; font-weight: 650; color: var(--text); margin-bottom: 6px; }
-.plat-stats { display: flex; flex-wrap: wrap; gap: 4px 14px; }
-.stat-item { display: flex; gap: 5px; font-size: 11px; }
-.stat-label { color: var(--text-3); }
-.stat-value { color: var(--text-2); font-weight: 600; font-family: var(--font-mono); }
+.acc-chip.lv-ok { color: var(--ok); background: var(--ok-soft); }
+.acc-chip.lv-warn { color: var(--warn); background: var(--warn-soft); }
+.acc-chip.lv-error { color: var(--danger); background: var(--danger-soft); }
+/* 计划里有、这一轮却没有结论的号：虚线灰牌，别让用户以为"没让它跑" */
+.acc-chip.lv-none { color: var(--text-3); background: transparent; border-style: dashed; opacity: 0.85; }
+/* 预检跳过的号（明确没让它跑）比"缺号"（该跑却没结论）更弱一档 */
+.acc-chip.is-skip { color: var(--text-3); border-style: dotted; opacity: 0.55; }
 
-/* ── 今日产出 ── */
-.today-list { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 4px; }
-.item-card {
-  display: flex; align-items: center; gap: 12px; padding: 10px;
-  background: var(--bg1); border: 1px solid var(--stroke);
-  border-radius: var(--r-sm); transition: background 0.16s, border-color 0.16s;
-}
-.item-card:hover { background: var(--bg3); border-color: var(--stroke-2); }
-.item-thumb {
-  width: 56px; height: 56px; flex: 0 0 56px; border-radius: var(--r-sm);
-  overflow: hidden; background: var(--bg0);
-  display: flex; align-items: center; justify-content: center;
-}
-.thumb-img { width: 100%; height: 100%; object-fit: cover; }
-.thumb-ph { display: flex; align-items: center; justify-content: center; }
-.thumb-ph svg { width: 20px; height: 20px; stroke: var(--text-3); fill: none; stroke-width: 1.7; }
-.item-body { flex: 1; min-width: 0; }
-.item-title { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.item-meta {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
-  margin-top: 4px; font-size: 11.5px; color: var(--text-3);
-}
-.item-status.ok { color: var(--ok); }
-.item-status.warn { color: var(--warn); }
-
-/* 骨架屏：覆盖全局 style.css 的旧配色 */
-.skeleton-card { background: var(--bg1); border: 1px solid var(--stroke); border-radius: var(--r-sm); }
-.skeleton-thumb, .skeleton-line { background: var(--bg3); }
-.x-empty svg { width: 26px; height: 26px; stroke: var(--text-3); fill: none; stroke-width: 1.6; }
-
-/* ── 表格（待发布列表） ── */
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-thead th {
-  text-align: left; font-size: 11.5px; font-weight: 600; color: var(--text-3);
-  padding: 9px 16px; background: var(--bg1); border-bottom: 1px solid var(--stroke);
-}
-tbody td { padding: 9px 16px; border-bottom: 1px solid var(--stroke); vertical-align: middle; }
-tbody tr:last-child td { border-bottom: 0; }
-td.num { text-align: right; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-3); }
-
-/* 目标账号下拉：和「含旧会话」同一行，字号压低一点免得抢走按钮的视觉重心 */
-.pub-target {
+.plan-more { padding: var(--sp-2) var(--sp-3) var(--sp-3); font-size: var(--fs-footnote); color: var(--text-3); }
+/* 表脚：折叠/展开按钮 + 一行说明 */
+.runs-foot {
   display: flex;
-  flex: none;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-2);
-  white-space: nowrap;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  font-size: var(--fs-footnote);
+  color: var(--text-3);
 }
-.pub-target .x-select {
-  height: 26px;
-  min-width: 132px;
-  font-size: 12px;
-  padding: 0 8px;
-}
+.runs-foot .x-mini { flex: 0 0 auto; }
 
-/* 发布确认卡：账号发错撤不回来，所以在动手前把「发到谁、几条」摆出来 */
+.runs-scroll { overflow-x: auto; }
+
+/* ── 发布确认卡 ── */
 .pub-mask {
   position: fixed;
   inset: 0;
@@ -1839,271 +2151,98 @@ td.num { text-align: right; font-family: var(--font-mono); font-size: 11.5px; co
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(8, 10, 16, 0.55);
-  backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--background) 78%, transparent);
 }
-.pub-dialog {
-  width: 380px;
-  max-width: calc(100vw - 40px);
-  background: var(--bg0);
-  border: 1px solid var(--stroke);
-  border-radius: var(--r);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
-  overflow: hidden;
-}
-.pub-dialog-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 16px;
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--text);
-  border-bottom: 1px solid var(--stroke);
-}
-.pub-dialog-body { padding: 12px 16px; display: flex; flex-direction: column; gap: 9px; }
-.pub-row { display: flex; gap: 10px; font-size: 12px; }
+.pub-dialog { width: 400px; max-width: calc(100vw - 40px); }
+.pub-row { display: flex; gap: var(--sp-2); font-size: var(--fs-callout); }
+.pub-row + .pub-row { margin-top: var(--sp-2); }
 .pub-k { width: 34px; flex: none; color: var(--text-3); }
 .pub-v { color: var(--text-2); }
-.pub-v b { color: var(--text); font-weight: 650; }
+.pub-v b { color: var(--text); font-weight: 600; }
 .pub-warn { color: var(--warn); font-style: normal; margin-left: 4px; }
-.pub-tip { margin-top: 2px; }
-.pub-dialog-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 10px 16px 12px;
-  border-top: 1px solid var(--stroke);
-  background: var(--bg1);
-}
+.pub-tip { margin-top: var(--sp-3); }
 
-/* ── 日志区域（可折叠） ── */
-.log-head { cursor: pointer; }
-.log-container {
-  border-top: 1px solid var(--stroke);
-  padding: 10px 16px 12px;
-  max-height: 420px;
-  overflow-y: auto;
-}
-.log-container.collapsed { display: none; }
-.log-line { display: flex; gap: 12px; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.7; }
-.log-time { flex: 0 0 142px; color: var(--text-3); }
-.log-msg { color: var(--text-2); word-break: break-word; }
-.log-line.success .log-msg { color: var(--ok); }
-.log-line.error .log-msg { color: var(--danger); }
-.log-line.warning .log-msg { color: var(--warn); }
-/* ── 调度进度卡片 ── */
-.sched-progress .x-card-body { padding-top: 12px; }
-.sp-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 12.5px;
-}
-.sp-stage {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--text);
-}
-.sp-stage b { font-weight: 640; }
-.sp-stage.failed b { color: var(--danger); }
-.sp-dir {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-3);
-  background: var(--bg3);
-  border-radius: 5px;
-  padding: 1px 6px;
-}
-.sp-time { font-size: 11.5px; color: var(--text-3); }
-.sp-time.mono { font-family: var(--font-mono); color: var(--text-2); }
-.sp-bar {
-  position: relative;
-  height: 4px;
-  border-radius: 3px;
-  background: var(--bg3);
-  overflow: hidden;
-  margin: 10px 0 9px;
-}
-.sp-bar i {
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-  width: 38%;
-  border-radius: 3px;
-  background: linear-gradient(90deg, transparent, var(--brand-2), transparent);
-  animation: sp-slide 1.5s ease-in-out infinite;
-}
-@keyframes sp-slide {
-  0% { left: -40%; }
-  100% { left: 100%; }
-}
-.sp-steps {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.sp-step {
-  font-size: 11px;
-  color: var(--text-3);
-  border: 1px solid var(--stroke);
-  background: var(--bg1);
-  border-radius: 20px;
-  padding: 2px 9px;
-}
-.sp-step.on {
-  color: var(--text-2);
-  border-color: var(--stroke-2);
-}
-.sp-step.cur {
-  color: var(--brand);
-  border-color: color-mix(in srgb, var(--brand) 50%, transparent);
-  background: var(--brand-soft);
-  font-weight: 640;
-}
-.sp-next { display: flex; flex-direction: column; gap: 6px; }
-.sp-next-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 12.5px;
-  color: var(--text-2);
-  padding: 6px 9px;
-  border-radius: var(--r-sm);
-  background: var(--bg1);
-  border: 1px solid var(--stroke);
-}
-.sp-t {
-  font-family: var(--font-mono);
-  font-weight: 700;
-  color: var(--text);
-  font-size: 13px;
-}
-.sp-n { color: var(--text-2); }
-.sp-in { font-size: 11.5px; color: var(--text-3); }
-.sp-last { margin-top: 8px; font-size: 11.5px; color: var(--text-3); }
-.sp-log {
-  margin-top: 11px;
-  padding: 9px 11px;
-  border-radius: var(--r-sm);
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid var(--stroke);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.65;
-  color: var(--text-3);
-  overflow: hidden;
-}
-.sp-line {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sp-line:last-child { color: var(--text-2); }
-/* ── 首页任务表（2026-10-23 用户要求：首页能看清「待执行的任务」） ── */
-table.plan { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-table.plan th {
-  text-align: left; font-weight: 600; font-size: 11px; color: var(--text-3);
-  padding: 0 8px 6px; border-bottom: 1px solid var(--stroke);
-}
-table.plan td {
-  padding: 7px 8px; border-bottom: 1px solid var(--stroke);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-table.plan tr:last-child td { border-bottom: none; }
-table.plan tr.next td { background: color-mix(in srgb, var(--brand) 6%, transparent); }
-table.plan tr.done-row td { color: var(--text-3); }
-table.plan tr.sep td {
-  padding: 12px 8px 4px; font-size: 11px; color: var(--text-3);
-  border-bottom: 1px solid var(--stroke); background: none;
-}
-.c-time { width: 96px; }
-.c-time b { font-variant-numeric: tabular-nums; }
-.c-time .day {
-  font-size: 10px; padding: 0 4px; margin-right: 4px; border-radius: 3px;
-  color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent);
-}
-.c-acc { width: 30%; color: var(--text-2); }
-.c-state { width: 190px; text-align: right; }
-.c-state .fin { margin-left: 6px; font-size: 10.5px; color: var(--text-3); }
-table.plan .dim { color: var(--text-3); }
-/* 连续失败标：紧跟任务名，别让它把「时间/账号」列挤窄 */
-table.plan .streak-tag,
-table.runs .streak-tag { margin-left: 6px; font-size: 10px; padding: 1px 5px; vertical-align: 1px; }
-.plan-more { padding: 8px 10px 0; font-size: 11.5px; color: var(--text-3); }
-
-/* ── 已完成任务（2026-11-01 替代「待发布内容」） ── */
-table.runs { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-table.runs th {
-  text-align: left; font-weight: 600; font-size: 11px; color: var(--text-3);
-  padding: 0 8px 6px; border-bottom: 1px solid var(--stroke);
-}
-table.runs td {
-  padding: 7px 8px; border-bottom: 1px solid var(--stroke);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-table.runs tr:last-child td { border-bottom: none; }
-table.runs tr.sep td {
-  padding: 12px 8px 4px; font-size: 11px; color: var(--text-3);
-  border-bottom: 1px solid var(--stroke); background: none;
-}
-table.runs tr.run-row { cursor: pointer; }
-table.runs tr.run-row:hover td { background: color-mix(in srgb, var(--brand) 5%, transparent); }
-table.runs tr.run-row.open td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
-table.runs .dim { color: var(--text-3); }
-.c-accs { width: 168px; }
-/* 表脚：折叠/展开按钮 + 一行说明（折叠是首屏减负的主要手段，按钮不能被说明文字挤掉） */
-.runs-foot {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-  padding: 8px 10px 2px; font-size: 11.5px; color: var(--text-3);
-}
-.runs-foot .x-mini { flex: 0 0 auto; }
-/* 逐号小圆牌：只用状态色，别拿品牌色做装饰 */
-.acc-chip {
-  display: inline-block; min-width: 22px; text-align: center;
-  padding: 1px 5px; margin-right: 4px; border-radius: 999px;
-  font-size: 10.5px; font-variant-numeric: tabular-nums;
-  border: 1px solid currentColor; opacity: .95;
-}
-.acc-chip.lv-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
-.acc-chip.lv-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
-.acc-chip.lv-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
-/* 计划里有、这一轮却没有结论的号：虚线灰牌，别让用户以为"没让它跑" */
-.acc-chip.lv-none { color: var(--text-3); background: transparent; border-style: dashed; opacity: .8; }
-tr.run-detail td { padding: 6px 8px 10px 8px; background: color-mix(in srgb, var(--brand) 4%, transparent); }
-.rd-list { display: flex; flex-direction: column; gap: 3px; }
-.rd-row { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; }
-.rd-row .acc-chip { flex: none; }
-.rd-text { color: var(--text-2); white-space: normal; word-break: break-all; }
-.rd-empty, .rd-reason { font-size: 11.5px; color: var(--text-3); }
-.rd-reason { margin-top: 4px; }
-/* ── 后台模式开关（首页顶栏，2026-11-15）── */
-/* 必须显式 row + nowrap：.x-head 是 flex 容器，label 里的 span/div 会被当成
-   flex item 竖着排（2026-11-15 真机截图：后台模式/开关/提示 各占了一行）。 */
+/* ── 后台模式开关（首页顶栏）──
+   必须显式 row + nowrap：.x-head 是 flex 容器，label 里的 span/div 会被当成
+   flex item 竖着排。 */
 .bgmode {
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
-  justify-content: flex-start;
-  gap: 7px;
+  gap: var(--sp-2);
   flex: 0 0 auto;
   white-space: nowrap;
-  margin-left: 14px;
-  padding: 3px 10px 3px 8px;
-  border-radius: 999px;
-  background: var(--bg3);
-  border: 1px solid var(--stroke);
+  padding: 4px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: transparent;
+  border: 1px solid var(--border);
   cursor: pointer;
   user-select: none;
   line-height: 1;
+  transition: border-color var(--dur-1) var(--ease);
 }
 .bgmode > span,
 .bgmode > div { flex: 0 0 auto; }
-.bgmode:hover { border-color: var(--brand); }
-.bgmode-label { font-size: 12px; color: var(--text-2); }
-.bgmode .x-switch { transform: scale(0.82); }
-.bgmode-hint { font-size: 11px; color: var(--text-3); }
+.bgmode:hover { border-color: var(--border-strong); }
+.bgmode-label { font-size: var(--fs-subhead); color: var(--text-3); }
+/* 哪一侧亮 = 哪一侧正在生效（开着亮「后台模式」，关着亮「窗口正常显示」）。
+   纯色，不做流光动画。 */
+.bgmode-label.lit,
+.bgmode-hint.lit { color: var(--ok); font-weight: 600; }
+.bgmode .x-switch { transform: scale(1); }
+.bgmode-hint { font-size: var(--fs-footnote); color: var(--text-3); }
+
+/* 滑块里的方向箭头：左 = 窗口被收到屏幕外；右 = 窗口在屏幕上。
+   方向由 path 的 d 直接切换（不靠 CSS rotate —— Electron 里对 svg 子元素的
+   transform:rotate 实测不生效）。 */
+.bgmode-switch i { display: flex; align-items: center; justify-content: center; }
+.bgmode-arrow {
+  width: 9px;
+  height: 9px;
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke var(--dur-1) var(--ease);
+}
+.bgmode-switch.on .bgmode-arrow { stroke: var(--brand-3); }
+
+/* ───────── 窄窗口适配 ─────────
+   老板经常把窗口缩到最小（最小 900×600）。表格列优先级：
+   任务 → 状态 → 时间 → 账号 → 逐号，宽度不够时先让掉账号列。 */
+@container (max-width: 720px) {
+  /* 账号列和逐号列里的号名重复：卡片窄时让给逐号（那里还带成败色） */
+  table.plan .c-acc,
+  table.runs .c-acc { display: none; }
+  .c-time { width: 68px; }
+  /* 时长/结束时间在小屏是噪音；点开那一行，展开区里有完整信息 */
+  .c-time .dim,
+  .c-state .fin { display: none; }
+  .c-state { width: auto; min-width: 92px; }
+  .acc-chip { min-width: 0; padding: 1px 4px; margin-right: 3px; }
+  .adv-hint { display: none; }
+}
+
+@container (max-width: 560px) {
+  /* 任务名是唯一必须整句读的列，卡片更窄时允许折行，不许省略号 */
+  table.plan .c-task,
+  table.runs .c-task { white-space: normal; }
+  tr.run-detail td { padding-left: var(--sp-2); }
+}
+
+@media (max-width: 1000px) {
+  .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .x-field.gen-row { grid-template-columns: 104px minmax(0, 1fr); }
+  .x-field.gen-row > .x-actions { grid-column: 2; justify-content: flex-start; }
+  .x-field.req-field { grid-template-columns: 104px minmax(0, 1fr); }
+}
+
+@media (max-width: 820px) {
+  .x-field.gen-row,
+  .x-field.req-field { grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
+  .x-field.gen-row > .x-actions { grid-column: auto; }
+  .adv-hint { display: none; }
+}
 </style>

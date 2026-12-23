@@ -30,12 +30,17 @@ describe('我的要求：出厂文案', () => {
     }
   });
 
+  // 2026-12-15：出厂文案改成行业中性（老板要求「软件纯净、各行各业的用户自己填」），
+  // 原来的「0.03 元起」「涨粉慢」是 XNOW 刷量业务的专有口径，不能留在出厂默认里。
+  // 红线本身一条不删，只把业务专有词换成等价的中性说法。
   test('合规红线原文必须保留（价格口径 / 痛点写法 / 联系方式）', () => {
     const t = fs.readFileSync(DEF_PATH, 'utf-8');
-    assert.ok(t.includes('0.03 元起'), '唯一允许的价格口径被删了');
-    assert.ok(t.includes('不许说"涨粉慢"'), '痛点写法示例被删了');
+    assert.ok(t.includes('写具体价格'), '价格口径红线被删了');
+    assert.ok(t.includes('用具体场景'), '痛点写法要求被删了');
     assert.ok(t.includes('留微信'), '联系方式红线被删了');
-    assert.ok(t.includes('上游服务商'), '品牌归属红线被删了');
+    assert.ok(t.includes('上游供应商'), '品牌归属红线被删了');
+    assert.ok(!t.includes('xnow.taikon.top'), '出厂文案不许出现具体业务网址');
+    assert.ok(!t.includes('VPN'), '出厂文案不许出现具体业务品类');
   });
 });
 

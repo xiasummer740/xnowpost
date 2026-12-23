@@ -17,9 +17,11 @@ import {
   resolveKernel,
   startKernel,
   buildHealthItems,
+  migrateKernelData,
 } from '../../src/kernel-bootstrap.js';
+import { resolveFoxDataDir } from '../../src/paths.js';
 
-const ENV_KEYS = ['FOXPROFILE_HOME', 'FOXPROFILE_DATA', 'LOCALAPPDATA'];
+const ENV_KEYS = ['FOXPROFILE_HOME', 'FOXPROFILE_DATA', 'LOCALAPPDATA', 'XNOWPOST_KERNEL_BUNDLED', 'XNOWPOST_DATA_DIR'];
 const ORIGINAL_ENV = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 const tempDirs = [];
 
@@ -521,4 +523,167 @@ test('buildHealthItems：显式 ok:false 仍然算没装（不能因为兜底放
   assert.equal(byId.ffmpeg.detail, '执行报错', '失败要把原因写出来');
   assert.equal(byId.ffprobe.ok, false);
   assert.equal(byId.edgeTts.ok, false);
+});
+
+// ─────────────────── 自带内核（A' 方案：代码随包，数据进 AppData） ───────────────────
+
+test('resolveKernel：包内自带内核优先，pythonw 取 kernel\\python，数据目录指到 AppData', () => {
+  clearEnv();
+  const resRoot = tempDir('xnow-res-');
+  const kernel = path.join(resRoot, 'kernel');
+  fs.mkdirSync(path.join(kernel, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(kernel, 'src', 'main.py'), '');
+  fs.mkdirSync(path.join(kernel, 'python'), { recursive: true });
+  fs.writeFileSync(path.join(kernel, 'python', 'pythonw.exe'), '');
+  process.env.LOCALAPPDATA = tempDir('xnow-b-');
+
+  const saved = process.resourcesPath;
+  process.resourcesPath = resRoot;
+  try {
+    const r = resolveKernel();
+    assert.equal(r.source, 'bundled');
+    assert.equal(r.bundled, true);
+    assert.equal(r.hasSrc, true);
+    assert.ok(r.pythonExe.endsWith('pythonw.exe'), `pythonExe=${r.pythonExe}`);
+    assert.ok(r.env, '自带内核必须带数据目录环境变量');
+    assert.ok(r.env.FOXPROFILE_DATA_DIR.endsWith(path.join('kernel-data', 'camoufox_data')));
+    assert.ok(r.env.FOXPROFILE_PROFILES_FILE.endsWith('profiles.json'));
+    assert.ok(r.env.FOXPROFILE_LOG_DIR.endsWith('logs'));
+  } finally {
+    if (saved === undefined) delete process.resourcesPath;
+    else process.resourcesPath = saved;
+  }
+});
+
+test('resolveKernel：没有 resourcesPath 时不认包内内核（单测/开发不受 build 目录影响）', () => {
+  clearEnv();
+  process.env.LOCALAPPDATA = tempDir('xnow-nb-');
+  const saved = process.resourcesPath;
+  delete process.resourcesPath;
+  try {
+    const r = resolveKernel();
+    assert.notEqual(r.source, 'bundled');
+    assert.equal(r.bundled, false);
+    assert.equal(r.env, null);
+  } finally {
+    if (saved !== undefined) process.resourcesPath = saved;
+  }
+});
+
+test('startKernel：传了 env 就合并进子进程环境（保留 PATH），没传则不带 env', async () => {
+  const clock = fakeClock();
+  const seen = [];
+  const spawn = (_exe, _args, opts) => {
+    seen.push(opts);
+    return { pid: 4321, unref() {} };
+  };
+  const probe = async () => ({ ok: true, running: [] });
+
+  await startKernel(
+    { home: 'C:/FoxProfile', pythonExe: 'C:/FoxProfile/python/pythonw.exe', timeoutMs: 3000, env: { FOXPROFILE_DATA_DIR: 'D:/kernel-data/camoufox_data' } },
+    { spawn, probe, sleep: clock.sleep, now: clock.now },
+  );
+  assert.equal(seen[0].env.FOXPROFILE_DATA_DIR, 'D:/kernel-data/camoufox_data');
+  // Windows 上环境变量键名保留系统给的大小写（实测是 Path 而不是 PATH），
+  // 所以按大小写不敏感找一次 —— 要证明的是「父进程的 PATH 没在合并时丢掉」。
+  const pathKey = Object.keys(seen[0].env).find((k) => k.toLowerCase() === 'path');
+  assert.ok(pathKey, '合并 env 时不能把父进程的 PATH 弄丢');
+  assert.equal(seen[0].env[pathKey], process.env[pathKey]);
+
+  seen.length = 0;
+  await startKernel(
+    { home: 'C:/FoxProfile', pythonExe: 'C:/FoxProfile/python/pythonw.exe', timeoutMs: 3000 },
+    { spawn, probe, sleep: clock.sleep, now: clock.now },
+  );
+  assert.equal(seen[0].env, undefined, '没传 env 时沿用 spawn 默认（继承父进程）');
+});
+
+test('migrateKernelData：老 FoxProfile 的 profiles.json 拷过来，camoufox_data 用 junction 接上', () => {
+  clearEnv();
+  const localApp = tempDir('xnow-mig-');
+  const legacy = path.join(localApp, 'FoxProfile');
+  fs.mkdirSync(path.join(legacy, 'camoufox_data', 'TK01'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'profiles.json'), '{"TK01":{}}');
+  process.env.LOCALAPPDATA = localApp;
+
+  const dataRoot = tempDir('xnow-kdata-');
+  const r = migrateKernelData({ bundled: true, dataRoot });
+  assert.equal(r.ok, true);
+  assert.equal(r.migrated, true);
+  assert.equal(fs.readFileSync(path.join(dataRoot, 'profiles.json'), 'utf8'), '{"TK01":{}}');
+  // junction 能穿透读到老目录里的环境
+  assert.deepEqual(fs.readdirSync(path.join(dataRoot, 'camoufox_data')), ['TK01']);
+});
+
+test('migrateKernelData：目标已存在就不动（用户在新版里建的环境不能被老数据顶掉）', () => {
+  clearEnv();
+  const localApp = tempDir('xnow-mig2-');
+  const legacy = path.join(localApp, 'FoxProfile');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'profiles.json'), '{"OLD":1}');
+  process.env.LOCALAPPDATA = localApp;
+
+  const dataRoot = tempDir('xnow-kdata2-');
+  fs.writeFileSync(path.join(dataRoot, 'profiles.json'), '{"NEW":2}');
+  const r = migrateKernelData({ bundled: true, dataRoot });
+  assert.equal(fs.readFileSync(path.join(dataRoot, 'profiles.json'), 'utf8'), '{"NEW":2}');
+  assert.equal(r.migrated, false);
+});
+
+test('migrateKernelData：不是包内内核时什么都不做', () => {
+  const r = migrateKernelData({ bundled: false });
+  assert.equal(r.ok, false);
+  assert.equal(r.migrated, false);
+});
+
+test('migrateKernelData 之后 resolveFoxDataDir 真的切到 kernel-data（这条联动是 P0-1 的防线）', () => {
+  clearEnv();
+  const localApp = tempDir('xnow-mig5-');
+  const legacy = path.join(localApp, 'FoxProfile');
+  fs.mkdirSync(path.join(legacy, 'camoufox_data', 'TK09'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'profiles.json'), '{"TK09":{}}');
+  process.env.LOCALAPPDATA = localApp;
+  const dataDir = tempDir('xnow-data5-');
+  process.env.XNOWPOST_DATA_DIR = dataDir;
+
+  // 迁移前：老目录里有数据，node 侧读的就是老目录
+  assert.equal(resolveFoxDataDir(), path.join(legacy, 'camoufox_data'));
+
+  // 不传 dataRoot，走真联动（传了就把这条最危险的链路绕过去了 —— 复审 P1-3）
+  const r = migrateKernelData({ bundled: true });
+  assert.equal(r.ok, true);
+  const after = resolveFoxDataDir();
+  assert.equal(after, path.join(dataDir, 'kernel-data', 'camoufox_data'));
+  // junction 建对了才会看到老环境
+  assert.deepEqual(fs.readdirSync(after), ['TK09']);
+});
+
+test('migrateKernelData：kernel-data 下已有一个空的 camoufox_data 时先删再 link（复审 P1-2）', () => {
+  clearEnv();
+  const localApp = tempDir('xnow-mig6-');
+  const legacy = path.join(localApp, 'FoxProfile');
+  fs.mkdirSync(path.join(legacy, 'camoufox_data', 'TK07'), { recursive: true });
+  process.env.LOCALAPPDATA = localApp;
+  const dataRoot = tempDir('xnow-kdata6-');
+  // 内核自己跑过一次就会建出这个空目录：只判「存在」的话老数据永远接不进来
+  fs.mkdirSync(path.join(dataRoot, 'camoufox_data'), { recursive: true });
+
+  const r = migrateKernelData({ bundled: true, dataRoot });
+  assert.equal(r.ok, true);
+  assert.deepEqual(fs.readdirSync(path.join(dataRoot, 'camoufox_data')), ['TK07']);
+});
+
+test('XNOWPOST_KERNEL_BUNDLED=1 时开发目录 build/kernel 也算包内内核（复审 P1-3，全仓此前 0 覆盖）', () => {
+  clearEnv();
+  const built = path.join(process.cwd(), 'build', 'kernel');
+  // 没组装过内核的机器（CI）上跳过；有的话必须认出来
+  if (!fs.existsSync(path.join(built, 'src', 'main.py')) || !fs.existsSync(path.join(built, 'python', 'pythonw.exe'))) {
+    return;
+  }
+  assert.notEqual(resolveKernel().source, 'bundled', '不设开关时不认开发目录，否则单测语义会被磁盘上的 build/kernel 改掉');
+  process.env.XNOWPOST_KERNEL_BUNDLED = '1';
+  const r = resolveKernel();
+  assert.equal(r.source, 'bundled');
+  assert.equal(r.bundled, true);
+  assert.ok(String(r.env?.FOXPROFILE_DATA_DIR || '').endsWith(path.join('kernel-data', 'camoufox_data')));
 });

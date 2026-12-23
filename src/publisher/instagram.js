@@ -29,6 +29,7 @@ import { markerFileFor } from '../publish-marker.js';
 import { resolveDataDir } from '../paths.js';
 import { checkVideoForPlatform } from './video-spec.js';
 import { clickLabel } from './page-act.js';
+import { captionFits, visibleLen } from './clipboard.js';
 
 /**
  * 按环境名反查 Ins 用户名（发布成功后要打开自己主页读作品链接）。
@@ -154,6 +155,9 @@ export function isRetryableInsError(err) {
   if (err instanceof WindControlError || err?.name === 'WindControlError') return false;
   if (err instanceof BudgetExceededError || err?.name === 'BudgetExceededError') return false;
   if (err?.posted === true) return false;          // 已点 Share：重试 = 重复发帖
+  // 文案填不准是确定性失败（同一个编辑器 + 同一段文案，重试只会再传一遍视频再失败），
+  // 2026-12-17 复审 P1：不能靠错误文案恰好不含「上传/找不到/超时」才碰巧不重试。
+  if (err?.code === 'CAPTION_INCOMPLETE') return false;
   const msg = String(err?.message || '').toLowerCase();
   if (msg.includes('未登录')) return false;
   if (msg.includes('没有视频可发布')) return false;
@@ -692,6 +696,8 @@ async function publishToInstagramCore(options) {
     //   （保存后等于没写）。项目里改账号资料时踩过同一个坑，这里用
     //   「点进去 → Ctrl+A → Delete → insertText」。
     let filled = false;
+    const wantCaption = visibleLen(finalCaption);
+    let lastGotLen = 0;
     for (const sel of INS_SELECTORS.caption) {
       try {
         const loc = page.locator(sel).first();
@@ -707,20 +713,29 @@ async function publishToInstagramCore(options) {
           if (!el) return '';
           return el.isContentEditable ? el.innerText : (el.value || '');
         }, { s: sel }).catch(() => '');
-        if (got && got.trim().length >= Math.min(10, finalCaption.trim().length)) {
+        // 2026-12-17 与 TikTok 同一类缺陷（复审 P1 举一反三）：原来只要读回 ≥10 字就算写入成功，
+        // 250 字的文案只进去 10 个字也会照样点 Share 发出去。改成和 TikTok 同一把尺：±max(2, 2%)。
+        // 字数口径用 visibleLen（去掉零宽字符再数）——`trim()` 不去 U+200B，
+        // 页面上几个零宽就能把「少了 #aigc」抬进合格区间（复审 P0）。
+        const gotLen = visibleLen(got);
+        lastGotLen = gotLen;
+        // wantCaption === 0（这条内容本来就没配文案）不算失败
+        if (!wantCaption || captionFits(gotLen, wantCaption)) {
           filled = true;
-          log(`  ✍️ 文案已写入（${got.trim().length} 字，${sel}）`);
+          log(`  ✍️ 文案已写入（${gotLen} 字，${sel}）`);
           break;
         }
-        log(`  · ${sel} 写进去读回是空的（${(got || '').length} 字），换下一个写法`);
+        log(`  · ${sel} 读回 ${gotLen} 字 / 预期 ${wantCaption} 字，没填准，换下一个写法`);
       } catch (e) {
         log(`  · 用 ${sel} 填文案失败：${String(e.message || e).split('\n')[0]}`);
       }
     }
     if (!filled) {
       const st = await dumpStuck(page, sessionPath, 'caption-fill', log);
-      throw new Error(`文案写不进去（换过 ${INS_SELECTORS.caption.length} 种写法都读回空）。`
+      const err = new Error(`文案没填准（${lastGotLen}/${wantCaption} 字，换过 ${INS_SELECTORS.caption.length} 种写法），已停止发布，避免发出缺字或重复内容。`
         + `页面按钮: ${st.buttons.slice(0, 12).join(' / ') || '无'}`);
+      err.code = 'CAPTION_INCOMPLETE';
+      throw err;
     }
 
     // ── 6. 演练模式：走到这里正好停（还没点 Share，什么都没有真的发出去）────
@@ -852,6 +867,9 @@ async function publishToInstagramCore(options) {
     if (posted && !confirmed) {
       try {
         writeMarker({
+          platform: 'instagram',
+          // env 必写：`output-scan` 的「整号暂停」靠标记里的 env 认号（复审 P1）
+          ...(String(envId || '').trim() ? { env: String(envId).trim().toUpperCase() } : {}),
           note: 'share-clicked-unconfirmed',
           confirmed: false,
           unconfirmedReason: String(err.message || err).slice(0, 300),
@@ -861,7 +879,16 @@ async function publishToInstagramCore(options) {
     }
     throw err;
   } finally {
-    if (options.keepWindow !== true) {
+    if (options.keepWindow !== true && page) {
+      // 发布收尾顺手采集一次（与 tiktok.js 同口径，2026-12-10 晚）：
+      // 窗口还在、登录态刚用过，单号多花 3~6 秒；事后再重开环境要 30~60 秒。
+      // keepWindow 时**不采** —— 那路径是留给人工看失败现场的，一导航就看不见了。
+      try {
+        const { collectAndLog } = await import('../collector/quick.js');
+        await collectAndLog(page, (m) => console.log(m), { env: envId });
+      } catch (e) {
+        console.warn(`  ⚠️ 发布后顺手采数跳过（不影响发布结果）：${String(e?.message || e).slice(0, 120)}`);
+      }
       try { await closeFoxPage(envId, process.env.FOXPROFILE_API || ''); }
       catch (e) { console.warn(`  ⚠️ 关闭环境 ${envId} 失败: ${e.message}`); }
     }

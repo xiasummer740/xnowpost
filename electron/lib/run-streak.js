@@ -24,6 +24,22 @@
 export const FAIL_RESULTS = ['failed', 'timeout'];
 
 /**
+ * 记录里绝大多数号其实跑成了，就不算「这一轮失败」（2026-12-04 加）。
+ *
+ * 起因：老板看着页首「批量生成+发布 已连续失败 3 轮」来问，翻记录发现每轮 16 个号里
+ * 14~15 个都发布成功了，只有 1 个号卡在视频生成环节。整轮 result 记 failed 没错，
+ * 但把它算进"连续失败"就是在放大问题：页首喊崩、已发出去的 14 条被埋掉。
+ *
+ * 判据保守：逐号结论 ≥3 条且 ok 过半才豁免。手写记录/老记录没有 accounts 字段 → 行为不变。
+ */
+function mostlyOk(rec) {
+  const accs = Array.isArray(rec?.accounts) ? rec.accounts : [];
+  if (accs.length < 3) return false;
+  const okN = accs.filter((a) => a && a.level === 'ok').length;
+  return okN >= Math.ceil(accs.length / 2);
+}
+
+/**
  * @param {Array<object>} records `data/runs/*.json` 的内容数组（顺序无所谓）
  * @param {object} [opts]
  * @param {number} [opts.minCount] 连续几轮才算"连续失败"（默认 2）
@@ -52,6 +68,7 @@ export function computeRunStreaks(records, { minCount = 2 } = {}) {
     for (const rec of list) {
       const res = String(rec.result || 'failed');
       if (!fails.has(res)) break;   // 成功 / 部分 / 中断 / 跳过 / 数据不足 / 未确认 → 连续段结束
+      if (mostlyOk(rec)) break;     // 多数号已成功（2026-12-04）→ 断链，别拿 1/16 喊"连续失败"
       const label = String(rec.label || '').trim();
       if (segLabel === null) segLabel = label;
       else if (label !== segLabel) break;  // 同一个 id 换了任务（改名/换模式）→ 不是"同一件事"

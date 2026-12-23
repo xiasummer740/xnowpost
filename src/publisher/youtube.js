@@ -53,6 +53,7 @@ import { resolveVideoSpec, classifyVideo, describeSpec } from '../platform-spec.
 import { humanPause, jitterPoint, mouseGlide } from './humanize.js';
 // 风控停手：命中即不可重试，交给调度器熔断 / 人工
 import { assertNoRisk } from './risk-guard.js';
+import { captionFits, visibleLen } from './clipboard.js';
 
 const STUDIO_URL = 'https://studio.youtube.com/?hl=zh-CN';
 
@@ -368,16 +369,36 @@ export const youtubeAdapter = defineAdapter({
     const n = await page.locator('#textbox').count().catch(() => 0);
     if (!n) throw new Error('[youtube] 找不到标题输入框 #textbox');
 
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const wantTitle = norm(title);
     const back = await typeIntoBox(page, 0, title, log);
-    if (back !== title.replace(/\s+/g, ' ').trim()) {
-      log(`    ⚠️ [youtube] 标题读回「${back.slice(0, 40)}」与预期不一致（已尽量补写）`);
+    if (back !== wantTitle) {
+      // 2026-12-17 与 TikTok 同一类缺陷（复审 P1 举一反三）：原来标题读回不一致只打一行警告就继续，
+      // 读回 10 个字 / 预期 60 个字也照样发出去。字数差太多 → 停止发布。
+      const gotLen = visibleLen(back);
+      const wantLen = visibleLen(wantTitle);
+      if (!captionFits(gotLen, wantLen)) {
+        const err = new Error(`[youtube] 标题没填准（${gotLen}/${wantLen} 字），已停止发布，避免发出缺字或重复内容`);
+        err.code = 'CAPTION_INCOMPLETE';
+        throw err;
+      }
+      log(`    ⚠️ [youtube] 标题读回「${back.slice(0, 40)}」与预期字面不同但字数对得上（${gotLen}/${wantLen}），继续`);
     } else {
       log(`    ✍️ [youtube] 标题已填（读回一致）: ${title.slice(0, 40)}${title.length > 40 ? '…' : ''}`);
     }
 
     if (desc && n > 1) {
+      const wantDesc = norm(desc);
       const backDesc = await typeIntoBox(page, 1, desc, log);
       log(`    ✍️ [youtube] 描述已填（读回 ${backDesc.length} 字 / 预期 ${desc.length} 字）`);
+      // 2026-12-17 复审：期望侧走了 norm()（\n\n 折成 1 个空格），读回侧不折叠会多算字 → 两侧同尺
+      const gotDescLen = visibleLen(norm(backDesc));
+      const wantDescLen = visibleLen(wantDesc);
+      if (!captionFits(gotDescLen, wantDescLen)) {
+        const err = new Error(`[youtube] 描述没填准（${gotDescLen}/${wantDescLen} 字），已停止发布，避免发出缺字或重复内容`);
+        err.code = 'CAPTION_INCOMPLETE';
+        throw err;
+      }
     }
   },
 
@@ -474,7 +495,11 @@ export const youtubeAdapter = defineAdapter({
     }
     log('    🖱️ [youtube] 点「发布」...');
     const clickedAt = new Date().toISOString();
-    await clickSafe(page, btn.el, btn.sel, log);
+    const clickedOk = await clickSafe(page, btn.el, btn.sel, log);
+    if (!clickedOk) {
+      // 2026-12-17 复审：原来丢掉返回值，点没点上都被当成「已点击未确认」→ 内容被永久 skip
+      throw new Error('[youtube] 点「发布」没点上（元素点击与坐标点击都没成功）—— 本轮未发布');
+    }
 
     // 点完 20 秒内应该出现发布弹窗（正在处理视频 / 分享链接），没有就先喊一声（verify 还会继续等）
     for (let i = 0; i < 10; i++) {

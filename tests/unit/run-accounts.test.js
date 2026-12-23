@@ -8,7 +8,7 @@ const WARM_WARN = '⚠️ TK05 看了 4 条（真播 3 条，共 38 秒） · �
 const WARM_ERR = '❌ TK09 养号失败：环境 TK09 的浏览器进程起来了，但页面 150 秒都没就绪（上一轮可能还在收尾）。';
 const BATCH_OK = '✅ 批量 · 账号 01（1/11） 完成';
 const BATCH_ERR = '❌ 批量 · 账号 02（2/11） 失败：退出码 3';
-const COLLECT_OK = '✅ 01: {"views":4,"profile_views":3,"likes":4,"shares":0} (@xnow.matrix)';
+const COLLECT_OK = '✅ 01: {"views":4,"profile_views":3,"likes":4,"shares":0} (@demo_legacy_handle)';
 const COLLECT_ERR = '❌ 03: 打不开环境';
 
 test('养号三种结论都能认出来（✅ / ⚠️ / ❌）', () => {
@@ -183,6 +183,41 @@ test('按计划补位：一条结论都没有时**不铺灰牌**（全缺 ≠ �
   const partial = mergePlannedAccounts([{ env: 'TK05', level: 'ok', text: '✅' }], ['TK05', 'TK06']);
   assert.equal(partial.empty, false);
   assert.deepEqual(partial.rows.map((r) => [r.env, r.level]), [['TK05', 'ok'], ['TK06', 'none']]);
+});
+
+test('预检跳过的号：画灰牌带原因、**不算缺**，也不进 accounts（2026-12-13）', () => {
+  // 老板口径：闹钟配 28 个号、预检判死 1 个（未登录）、实养 27 个全成功 ——
+  // 界面要能看出「少了哪个号、为什么少」，但不能把它算成漏跑（那会变黄牌/假缺号）。
+  const planned = ['TK01', 'TK02', 'TK05'];
+  const accounts = [
+    { env: 'TK01', level: 'ok', text: '✅ TK01 看了 40 条' },
+    { env: 'TK02', level: 'ok', text: '✅ TK02 看了 38 条' },
+  ];
+  const { rows, missing, skipped } = mergePlannedAccounts(accounts, planned, [{ env: 'TK05', reason: '未登录' }]);
+  assert.deepEqual(skipped, ['TK05'], '跳过的号单独报出来');
+  assert.deepEqual(missing, [], '跳过 ≠ 缺：missing 必须是空的（否则界面写「缺 1」）');
+  const row = rows.find((r) => r.env === 'TK05');
+  assert.equal(row.level, 'none', '灰牌，不染黄/红');
+  assert.equal(row.skipped, true);
+  assert.match(row.text, /本轮跳过：未登录/, '原因要写进牌面，展开就看得到');
+  assert.deepEqual(rows.map((r) => r.env), ['TK01', 'TK02', 'TK05'], '跳过的号仍然要画出来（不能从界面消失）');
+
+  // 真缺（没结论、也没跳过记录）和跳过要分开数：两个号同时出现时各归各的
+  const both = mergePlannedAccounts(accounts, ['TK01', 'TK02', 'TK05', 'TK09'], [{ env: 'TK05', reason: '已封禁' }]);
+  assert.deepEqual(both.skipped, ['TK05']);
+  assert.deepEqual(both.missing, ['TK09'], 'TK09 才是真缺');
+
+  // 原因缺失也要能画（老记录/空原因）
+  const noReason = mergePlannedAccounts(accounts, planned, [{ env: 'TK05' }]);
+  assert.match(noReason.rows.find((r) => r.env === 'TK05').text, /预检未通过/);
+  // 字符串形式也认（调度器日志里就是纯环境名）
+  const asString = mergePlannedAccounts(accounts, planned, ['TK05']);
+  assert.deepEqual(asString.skipped, ['TK05']);
+
+  // 一条逐号结论都没有时：跳过名单仍然要说出来，且不能算进 missing
+  const emptyRun = mergePlannedAccounts([], planned, [{ env: 'TK05', reason: '未登录' }]);
+  assert.deepEqual(emptyRun.skipped, ['TK05']);
+  assert.deepEqual(emptyRun.missing, ['TK01', 'TK02'], '整轮没结论时，只有没被跳过的号才算缺');
 });
 
 /* ── 环境名前缀不再写死 TK|INS（2026-11-29）────────────────────────────────

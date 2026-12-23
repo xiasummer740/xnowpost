@@ -334,6 +334,173 @@ async function main() {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
       await page.waitForTimeout(5000);
 
+      /**
+       * GDPR 同意页拦截（2026-12-07 老板真机「盯浏览器」才发现的）。
+       *
+       * 英国/欧洲出口的号（如 INS04 @tadyvaah4，出口 72.245.201.219）打开任何
+       * instagram.com 页面都会被重定向到
+       *   /consent/?flow=ad_free_subscription&params=...
+       * 中间一个蓝色 `Get started` 按钮，页面上**没有任何资料结构**。
+       * 于是 EXTRACT 读到空 → `posts=? followers=?`、`⚠️ 没读到头像地址`，
+       * 而旧代码 `rec.ok = true` 无条件置真 → 界面还显示「已拉取」。
+       *
+       * 这里先自动点掉同意页（只点一次，点不掉就报明确原因），
+       * 免得每次都要人工过一遍，也免得把「被挡住」误当成「抓到了」。
+       */
+      const consentGuarded = await (async () => {
+        const onConsent = () => /\/consent\//.test(page.url());
+        if (!onConsent()) return { blocked: false, clicked: false };
+        console.log('  🛡️ 被 Instagram 的「数据用于广告」同意页拦住（欧洲/英国出口常见）→ 自动过');
+        /**
+         * 这是**多屏**流程，而且第二屏必须先选中一个单选才能点 Continue。
+         * 2026-12-07 盯浏览器实测到的完整流程：
+         *
+         *   第 1 屏：`Choose if we process your data for ads` + 蓝色 `Get started`
+         *   第 2 屏：`Want to subscribe or continue using our products free of charge with ads?`
+         *            ○ Subscribe to use without ads   (HUF2,350/月)
+         *            ○ Use free of charge with ads    ← 必须选这个（灰色 Continue 才会亮）
+         *            [Continue]  ← 未选时是 disabled
+         *   之后可能还有 1~2 屏（Allow all cookies 之类）
+         *
+         * 只点按钮文字永远过不去：Continue 是 disabled，点了没反应，
+         * URL 一直停在 `/consent/`。所以每轮按「选单选 → Continue → 其它按钮」
+         * 的优先级只做一个动作，最多 8 轮。
+         */
+        let anyClicked = false;
+        for (let round = 1; round <= 8; round++) {
+          if (!onConsent()) break;
+          const step = await page.evaluate(() => {
+            const norm = (e) => String(e.innerText || e.textContent || '').trim().toLowerCase();
+            const visible = (e) => {
+              const r = e.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
+            const click = (e) => {
+              try { e.click(); return true; } catch { return false; }
+            };
+
+            // ① 选「免费含广告」那一项 —— **只有还没选中时才选**
+            //    （2026-12-07：第一版没判 checked，于是 2~8 轮疯狂重复「选中」，
+            //     永远轮不到点 Continue，白跑 8 轮还是停在同意页）
+            const pick = ['use free of charge with ads', 'free of charge with ads', 'use free with ads',
+              '使用免费', '免费使用', '含广告'];
+            const rows = [...document.querySelectorAll(
+              'label, [role="radio"], [role="checkbox"], div[tabindex], li, [data-visualcompletion]',
+            )].filter(visible);
+            let alreadyPicked = false;
+            for (const w of pick) {
+              for (const r of rows) {
+                const t = norm(r);
+                if (!t || t.length > 260) continue;
+                if (!t.includes(w)) continue;
+                const radio = r.querySelector('input[type="radio"], [role="radio"]');
+                const isOn = radio
+                  ? (radio.checked === true || radio.getAttribute('aria-checked') === 'true')
+                  : (r.getAttribute('aria-checked') === 'true');
+                if (isOn) { alreadyPicked = true; break; }
+                if (radio && click(radio)) return `选中「${w}」`;
+                if (click(r)) return `选中「${w}」`;
+              }
+              if (alreadyPicked) break;
+            }
+
+            // ② Continue / Next / Done（只有选完单选才会 enabled）
+            for (const w of ['continue', 'next', 'done', '确认', '继续', '下一步']) {
+              for (const b of [...document.querySelectorAll('button, [role="button"], div[role="button"]')].filter(visible)) {
+                const t = norm(b);
+                if (t !== w && !t.startsWith(w)) continue;
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                if (click(b)) return `点「${b.innerText.trim()}」`;
+              }
+            }
+
+            // ③ 第一屏 / 兜底的通过类按钮
+            /**
+             * Meta 的同意流程每一屏按钮文案都不同，2026-12-07 盯浏览器+页面 dump
+             * 实测到的完整 6 屏（都踩过一遍才知道）：
+             *   1 `Get started`
+             *   2 选 `Use free of charge with ads`（单选，不选 Continue 是灰的）
+             *   3 `Continue`
+             *   4 `Agree`
+             *   5 `Continue with personalized ads`
+             *   6 `Confirm` / `Go back`  ← 最后一屏
+             * 所以词表要按这个顺序覆盖，漏一个就卡在那一屏。
+             */
+            for (const w of [
+              'get started', 'agree', 'confirm', 'done', 'finish', 'got it', 'ok',
+              'allow all cookies', 'allow all', 'accept all cookies', 'accept all', 'accept',
+              '同意并继续', '确认', '完成', '同意', '允许全部', '接受全部',
+            ]) {
+              for (const b of [...document.querySelectorAll(
+                'button, [role="button"], a[role="button"], div[tabindex]',
+              )].filter(visible)) {
+                const t = norm(b);
+                if (!t || t.length > 40) continue;
+                /**
+                 * 短词必须精确匹配：`'ok'` 用 includes 会命中 "c**ok**ies"，
+                 * 把不该点的元素点掉。≤4 字符的词只认完全相等。
+                 */
+                const hit = w.length <= 4 ? t === w : (t === w || t.startsWith(w) || t.includes(w));
+                if (hit) {
+                  if (click(b)) return `点「${b.innerText.trim()}」`;
+                }
+              }
+            }
+            return '';
+          }).catch(() => '');
+          if (step) {
+            anyClicked = true;
+            console.log(`  🛡️ 第 ${round} 轮：${step}`);
+            await page.waitForTimeout(4500);
+          } else {
+            /**
+             * 卡住时把这一屏的**真实结构**打出来（2026-12-07：
+             * 只靠截图抓不到时机，第三屏长什么样全靠猜）。
+             * 有这段，下次有人遇到新的一屏能直接把按钮文案补进上面的词表。
+             */
+            const dump = await page.evaluate(() => {
+              const vis = (e) => {
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const btns = [...document.querySelectorAll(
+                'button, [role="button"], a[role="radio"], input[type="radio"], input[type="checkbox"], [role="checkbox"]',
+              )].filter(vis).slice(0, 40).map((e) => {
+                const t = String(e.innerText || e.textContent || '').trim().slice(0, 40);
+                const flag = e.disabled || e.getAttribute('aria-disabled') === 'true' ? '(禁用)' : '';
+                const chk = e.checked || e.getAttribute('aria-checked') === 'true' ? '(已选)' : '';
+                return `${e.tagName.toLowerCase()}${e.type ? `[${e.type}]` : ''}${flag}${chk} "${t}"`;
+              });
+              return {
+                url: location.href,
+                text: String(document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 700),
+                btns,
+              };
+            }).catch(() => ({}));
+            console.log(`  🛡️ 第 ${round} 轮：卡住，当前 ${dump.url || '?'}`);
+            if (dump.text) console.log(`  🛡️ 页面文本：${dump.text}`);
+            if (dump.btns && dump.btns.length) console.log(`  🛡️ 可点元素：${dump.btns.join(' | ')}`);
+            await page.waitForTimeout(3000);
+            break;
+          }
+        }
+        if (!onConsent() && anyClicked) {
+          // 过了同意页 → 回到资料页（同意流程常把页面带到首页）
+          if (!page.url().includes(wantUser)) {
+            await page.goto(url, { waitUntil: 'domcontentloaded' }).catch(() => {});
+            await page.waitForTimeout(5000);
+          }
+          console.log('  ✅ 同意页已过');
+        }
+        return { blocked: onConsent(), clicked: anyClicked };
+      })();
+      if (consentGuarded.blocked) {
+        throw new Error(
+          'Instagram 的「数据用于广告」同意页挡住，自动点了 '
+          + 'Get started / Allow all 仍没通过 —— 这个号在浏览器里手工点一次就能过（出口在英国/欧洲时常见）',
+        );
+      }
+
       // 等头像/统计数字出来（新号主页可能慢）
       let d = null;
       for (let attempt = 0; attempt < 8; attempt++) {
@@ -395,7 +562,9 @@ async function main() {
             const sha = crypto.createHash('sha1').update(buf).digest('hex');
             const file = path.join(AVATAR_DIR, `${env}.jpg`);
             fs.writeFileSync(file, buf);
-            out.avatarFile = file;
+            // 只存文件名（2026-12-07 同 tk-profile-sync）：绝对路径一搬家就断，
+            // 读方 electron/main.js 的 resolveAvatarFile 拼当前数据目录
+            out.avatarFile = path.basename(file);
             out.avatarSha = sha;
             if (prev.avatarSha && prev.avatarSha !== sha) {
               out.avatarChangedAt = new Date().toISOString();
@@ -415,6 +584,28 @@ async function main() {
       }
 
       if (!DRY) {
+        /**
+         * 2026-12-07 修「假成功」。
+         *
+         * 原写法这两行是**无条件**执行的：
+         *   `profiles[env] = { ...prev, ...out, accountState: 'ok' }`
+         *   `rec.ok = true`
+         * 于是「posts=? followers=? 没读到头像」这种彻底空的抓取，也写进资料表、
+         * 也标账号健康、汇总打 ✅ —— 界面上那个「24/24 已拉取」就是这么来的，
+         * 实际 INS04/INS05 一个字段都没有。老板盯浏览器才发现（同意页挡着）。
+         *
+         * 现在：三个数全空 **且** 没拿到头像地址 = 什么都没抓到 → 抛错走失败分支，
+         * 不覆盖已有资料、不把账号标成 ok。
+         */
+        const nothingGot =
+          !out.avatarUrl
+          && out.posts == null && out.followers == null && out.following == null;
+        if (nothingGot) {
+          throw new Error(
+            '三个数和头像一个都没读到（页面结构不对/被同意页或验证挡住）—— '
+            + '已保留上一次的资料，账号状态没动',
+          );
+        }
         // 抓到了 → 账号健康，清掉之前的异常标记
         profiles[env] = { ...prev, ...out, accountState: 'ok', accountStateAt: new Date().toISOString() };
         /**
@@ -468,7 +659,19 @@ async function main() {
     console.log(`${r.ok ? '✅' : '❌'} ${r.env} @${r.username}${r.ok ? '' : ` —— ${r.note}`}`);
   }
   console.log(`\n成功 ${ok}/${results.length}`);
-  process.exit(ok === results.length ? 0 : (ok === 0 ? 1 : 3));
+  /**
+   * 2026-12-07 真机踩到：`process.exit()` 直接退，Windows 上会崩在
+   *   `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), src\win\async.c:94`
+   * 退出码变成 `-1073740791`(0xC0000409)。
+   *
+   * 此时**资料已经写盘成功了**（上面那行「💾 已写入」），但主进程只看退出码，
+   * 界面就报「❌ 失败」—— 假失败，比真失败更误导人。
+   *
+   * 改成：先设 exitCode，给事件循环 300ms 让 CDP/管道 handle 收干净，再硬退。
+   */
+  const code = ok === results.length ? 0 : (ok === 0 ? 1 : 3);
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 300);
 }
 
 const isMain = process.argv[1] && process.argv[1].includes('ins-profile-sync');

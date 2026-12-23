@@ -114,7 +114,8 @@ function writeAtomic(filePath, data, mode = DATA_FILE_MODE) {
  * 子进程/单测里只要传了 dataDir 就完全可控。
  */
 function resolveDataDir(explicit) {
-  const raw = explicit || process.env.XNOWPOST_DATA_DIR || '.';
+  // trim：cmd 里 `set VAR=路径 & 下一条` 会把尾随空格写进变量值，路径一偏就整套读不到
+  const raw = explicit || String(process.env.XNOWPOST_DATA_DIR || '').trim() || '.';
   return path.resolve(String(raw));
 }
 

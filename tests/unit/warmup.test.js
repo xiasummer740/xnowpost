@@ -46,13 +46,16 @@ test('剩余时间不够一条时，不会超支（宁可 0 也不看半条）',
   assert.equal(planWatchSeconds(rng, [8, 25], 5), 5, '剩 5 秒就看 5 秒');
 });
 
-test('动作预算不超过硬上限（关注最多 1 个）', () => {
+test('动作预算不超过硬上限（默认区间的上下界）', () => {
   const rng = seeded(23);
+  // 区间绑 WARMUP_DEFAULTS：这条测的是「抽出来的值必须落在默认区间内」，
+  // 不是「关注最多 1 个」这个具体数字（12-14 把上限提到 2）。
+  const inRange = (v, range) => v >= Math.min(...range) && v <= Math.max(...range);
   for (let i = 0; i < 300; i++) {
     const b = planBudgets(rng);
-    assert.ok(b.likes >= 2 && b.likes <= 4, `点赞预算越界: ${b.likes}`);
-    assert.ok(b.favorites >= 0 && b.favorites <= 2, `收藏预算越界: ${b.favorites}`);
-    assert.ok(b.follows >= 0 && b.follows <= 1, `关注预算越界: ${b.follows}`);
+    assert.ok(inRange(b.likes, WARMUP_DEFAULTS.likes), `点赞预算越界: ${b.likes}`);
+    assert.ok(inRange(b.favorites, WARMUP_DEFAULTS.favorites), `收藏预算越界: ${b.favorites}`);
+    assert.ok(inRange(b.follows, WARMUP_DEFAULTS.follows), `关注预算越界: ${b.follows}`);
     assert.equal(b.comments, 0, '默认不评论');
   }
 });
@@ -144,9 +147,30 @@ test('正常翻页：9 条 9 种不同视频 → 通过', () => {
 test('传 undefined 不能把默认预算吃掉（2026-10-22 真机踩到的 赞≤0 bug）', () => {
   const rng = seeded(9);
   const b = planBudgets(rng, { likes: undefined, favorites: undefined, follows: undefined });
-  assert.ok(b.likes >= 2 && b.likes <= 4, `默认点赞预算被吃掉了: ${b.likes}`);
-  assert.ok(b.favorites >= 0 && b.favorites <= 2);
-  assert.ok(b.follows >= 0 && b.follows <= 1);
+  // 断言绑到 WARMUP_DEFAULTS 的区间上，而不是写死数字：
+  // 这条测的是「undefined 不能把默认值吃掉」，跟默认区间本身调没调无关
+  // （12-14 把收藏/关注默认下限从 0 提到 1，写死的 0..1 就假红了）。
+  const inRange = (v, range) => v >= Math.min(...range) && v <= Math.max(...range);
+  assert.ok(inRange(b.likes, WARMUP_DEFAULTS.likes), `默认点赞预算被吃掉了: ${b.likes}`);
+  assert.ok(inRange(b.favorites, WARMUP_DEFAULTS.favorites), `默认收藏预算被吃掉了: ${b.favorites}`);
+  assert.ok(inRange(b.follows, WARMUP_DEFAULTS.follows), `默认关注预算被吃掉了: ${b.follows}`);
+});
+test('默认收藏/关注预算下限必须 ≥1（12-14：整轮零关注不像真人）', () => {
+  // 16:28 那轮 6 个号 264 条视频、0 个关注：因为默认区间是 [0,N]，抽到 0 就整轮不互动。
+  // 这里锁死「默认不会抽到 0」这个产品口径，谁再改回 0 下限就红。
+  assert.ok(Math.min(...WARMUP_DEFAULTS.favorites) >= 1, `收藏默认下限: ${WARMUP_DEFAULTS.favorites}`);
+  assert.ok(Math.min(...WARMUP_DEFAULTS.follows) >= 1, `关注默认下限: ${WARMUP_DEFAULTS.follows}`);
+  for (let i = 0; i < 50; i++) {
+    const b = planBudgets(seeded(i));
+    assert.ok(b.favorites >= 1, `第 ${i} 次抽到收藏 ${b.favorites}`);
+    assert.ok(b.follows >= 1, `第 ${i} 次抽到关注 ${b.follows}`);
+  }
+});
+test('读不到按钮的条数要进 problems（12-14：TK01 零动作只能靠翻日志猜）', () => {
+  const recs = Array.from({ length: 5 }, () => ({ played: true, watchedSec: 20, actions: [], key: Math.random().toString(36) }));
+  const r = judgeWarmupRun(recs, null, { noBtn: 5 });
+  assert.equal(r.ok, false);
+  assert.ok(r.problems.some((p) => p.includes('读不到动作按钮')), r.problems.join('; '));
 });
 
 test('显式传 0 才是真的关掉（命令行 --likes 0 生效）', () => {
@@ -275,7 +299,9 @@ test('总结行会带上"卡住N次"（日志/回报一眼能看出是翻页问�
   assert.match(line, /卡住20次/);
 });
 
-import { videosCapFor } from '../../src/warmup.js';
+import { videosCapFor, searchEnabled } from '../../src/warmup.js';
+import { normalizeWarmupDefaults, applyWarmupDefaults } from '../../src/warmup-defaults.js';
+import { DEFAULT_KEYWORDS } from '../../src/warmup-keywords.js';
 
 // 2026-11-16 真机：02:00 那轮 11 个号全都看满 40 条就收工（约 9~10 分钟），
 // 15~30 分钟的预算一半没用上。条数上限必须随分钟数放大。
@@ -289,4 +315,60 @@ test('videosCapFor：随分钟数放大，显式 --videos 优先', () => {
   // 12 条就被掐掉（预算 5~10 分钟只用了 2~4 分钟）
   assert.equal(videosCapFor(10, 0, { perMinute: 3, floor: 12 }), 30);
   assert.equal(videosCapFor(2, 0, { perMinute: 3, floor: 12 }), 12);
+});
+
+// ── 「0 = 关搜索」要从界面一路穿到脚本（2026-12-16 老板口径）─────────────────
+// 这条链上三个判空点任何一个把 0 当"没设"，界面上填的 0 就会退回到"刷 3~5 条搜一次"，
+// 用户以为关了搜索，实际每轮还在跳 4~6 次搜索页。
+
+test('searchEnabled：区间任一端 > 0 才算开，[0,0] / 空值都算关', () => {
+  assert.equal(searchEnabled([0, 0]), false);
+  assert.equal(searchEnabled([3, 5]), true);
+  assert.equal(searchEnabled([0, 3]), true);
+  assert.equal(searchEnabled(undefined), false);
+  // 界面输入框的值是字符串，'0' 必须和 0 一个意思（不能因为非空就当成"设了"）
+  assert.equal(searchEnabled(['0', '0']), false);
+});
+
+test('normalizeWarmupDefaults：填 0 的搜索节奏不会被当成"没设"丢掉', () => {
+  assert.deepEqual(normalizeWarmupDefaults({ searchEveryMin: 0, searchEveryMax: 0 }), {
+    searchEveryMin: 0,
+    searchEveryMax: 0,
+  });
+});
+
+test('applyWarmupDefaults：全局把搜索设成 0 要能落到闹钟上', () => {
+  assert.equal(applyWarmupDefaults({}, { searchEveryMin: 0 }).warmupSearchEveryMin, 0);
+});
+
+test('DEFAULT_KEYWORDS：不含自家品牌词 xnow（自己号搜自家词 = 自曝关联）', () => {
+  assert.ok(!DEFAULT_KEYWORDS.includes('xnow'));
+});
+
+// ── 掉登录要单独成条（2026-12-21）───────────────────────────────────────────
+// 起因：tk-warmup 开场验到首页被重定向到 /login 时只打日志、不进 problems，
+// 证据文件里只剩「一条视频都没看（页面可能没打开）」。老板早上看到会去查页面/网络/内核，
+// 实际要做的是重新登录这个环境 —— 两类活差得远。这几条钉死：根因必须排在第一句。
+
+test('掉登录：带重定向 URL 时，问题列表第一句就是"掉登录 + 去哪个地址"', () => {
+  const r = judgeWarmupRun([], null, { loginBlocked: 'https://www.tiktok.com/login?redirect_url=%2Fforyou' });
+  assert.equal(r.ok, false);
+  assert.equal(r.loginBlocked, true);
+  assert.match(r.problems[0], /^掉登录：首页被重定向到 https:\/\/www\.tiktok\.com\/login/, r.problems.join('; '));
+  assert.ok(r.problems[0].includes('重新登录'), r.problems[0]);
+});
+
+test('掉登录：只知道失效、拿不到 URL 时也要说清是登录问题', () => {
+  const r = judgeWarmupRun([], null, { loginBlocked: true });
+  assert.equal(r.ok, false);
+  assert.match(r.problems[0], /掉登录/);
+  assert.match(r.problems[0], /重新登录/);
+});
+
+test('没掉登录的正常轮次不许冒出"掉登录"字样（防误报把真失败盖住）', () => {
+  const recs = Array.from({ length: 12 }, (_, i) => ({ played: true, watchedSec: 15, actions: [], key: `v-${i}` }));
+  const r = judgeWarmupRun(recs, null, { stuck: 0 });
+  assert.equal(r.ok, true);
+  assert.equal(r.loginBlocked, false);
+  assert.ok(!r.problems.join('; ').includes('掉登录'), r.problems.join('; '));
 });

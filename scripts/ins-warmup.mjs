@@ -25,13 +25,15 @@
 import fs from 'fs-extra';
 import path from 'path';
 import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
-import { resolveDataDir } from '../src/paths.js';
+// 即时采集：关窗前顺手把这个号的数据抓一次（不开窗、不清窗，2026-12-10）
+import { collectAndLog } from '../src/collector/quick.js';
+import { resolveDataDir, warnIfDataDirUnset } from '../src/paths.js';
 import { checkLogin } from '../src/login-state.js';
 // 账号状态（challenge / suspended）落盘：账号页要靠它把"要验证"标出来（2026-11-15 审计 P0-4）
 import { markAccountState, classifyInsAccountState } from '../src/account-state.js';
 // 环境抖动（FoxProfile 没起 / 浏览器还在启动）重跑一次 —— 2026-11-15 审计 P1-5
 import { withOneRetry } from '../src/warmup-retry.js';
-import { videosCapFor } from '../src/warmup.js';
+import { videosCapFor, WARMUP_DEFAULTS, pickInt } from '../src/warmup.js';
 // 互斥闸门：定时那轮在跑时别从命令行再起一个（会关掉它正在用的浏览器）
 import { checkScheduledRound } from '../src/warmup-guard.js';
 
@@ -79,6 +81,15 @@ let MAX_VIDEOS = VIDEOS_EXPLICIT > 0 ? VIDEOS_EXPLICIT : 12;
 const LIKES = num('likes', -1);       // -1 = 按比例自动
 const FOLLOWS = num('follows', -1);
 const GAP_SEC = num('gap', 30);
+// 号间休息区间（比 GAP_SEC 优先）：传了 --gap-min/--gap-max 就按区间随机，否则仍用固定 --gap
+const GAP_RANGE = (() => {
+  const lo = num('gap-min', -1);
+  const hi = num('gap-max', -1);
+  if (lo < 0 && hi < 0) return null;
+  const a = lo >= 0 ? lo : (hi >= 0 ? hi : GAP_SEC);
+  const b = hi >= 0 ? hi : a;
+  return [Math.max(0, Math.min(a, b)), Math.max(0, Math.max(a, b))];
+})();
 // hl=en：选择器按英文写，界面语言必须稳定英文（手动看数据那次才用中文）
 const REELS_URL = 'https://www.instagram.com/reels/?hl=en';
 
@@ -446,7 +457,8 @@ async function warmOne(env, minutes, acct) {
     endedEarly: '',
   };
 
-  // 预算：没显式给就按"每分钟大约 1 个赞、5 分钟 1 个关注"估，且封顶
+  // 预算：没显式给就按"每分钟大约 0.3 个赞"估（封顶按条数摊概率），
+  // 关注则从 WARMUP_DEFAULTS.follows（[1,2]）随机取一个当本轮上限（2026-12-19 修，见下）
   // ⚠️ 必须是 let：下面每点一次要扣减（用 const 会在第一次点赞时抛
   //    `Assignment to constant variable.`，而且异常被 catch 吞掉、还照报"正常完成"）
   /**
@@ -458,11 +470,18 @@ async function warmOne(env, minutes, acct) {
    *
    * 现在：
    *   · 点赞 ≈ 每分钟 0.3 个（3 分钟 1 个、15 分钟 4~5 个）→ 9 条里 1 个 ≈ 11%
-   *   · 关注 ≈ 每 15 分钟 1 个（短轮次经常 0 个 —— 真人刷一会儿不关注才正常）
+   *   · 关注：默认每轮从 `WARMUP_DEFAULTS.follows`（[1,2]）随机取 1 个整数当**本轮硬上限**
    * 显式传 --likes / --follows 仍按数字来（演练/验收场景，不追真实感）。
+   *
+   * ⚠️ 关注额度原来是 `Math.max(0, Math.floor(minutes / 15))`：默认轮次 8~15 分钟，
+   *    9/15 = 0.6 向下取整 → **恒为 0**，等于 Ins 号永远不关注任何人。
+   *    2026-12-19 第 8 轮真机实测：INS04 / INS06 各看 23 / 18 条视频，关注数都是 0 ——
+   *    不是"随机没中"，是额度一开始就是 0，后面 `followBudget > 0` 的分支永远进不去。
+   *    现在改成和 TikTok 同口径（`src/warmup.js` 的 `planBudgets` 用 `pickInt(rng, follows)`），
+   *    随机取 1~2 个，随机性交给"哪一条视频触发"的概率，而不是让额度整轮为 0。
    */
   let likeBudget = LIKES >= 0 ? LIKES : Math.max(0, Math.round(minutes * 0.3));
-  let followBudget = FOLLOWS >= 0 ? FOLLOWS : Math.max(0, Math.floor(minutes / 15));
+  let followBudget = FOLLOWS >= 0 ? FOLLOWS : pickInt(rng, WARMUP_DEFAULTS.follows);
   record.budgets = { likes: likeBudget, follows: followBudget, videos: MAX_VIDEOS };
 
   console.log(`\n──── ${env}${record.account ? ` @${record.account}` : ''} 养号 ${minutes} 分钟`
@@ -679,7 +698,15 @@ async function warmOne(env, minutes, acct) {
         // 关注：只有出现 Follow 且预算还有才点，点完按钮消失/变 Following 才算成功
         if (st && st.followBtn && followBudget > 0) {
           // 显式 --follows N 同样不放概率（关注是最敏感的动作，给了数字就按数字来）
-          const p = FOLLOWS >= 0 ? 1 : Math.min(0.75, (followBudget / Math.max(1, stRemain * 2)) * 2);
+          /**
+           * 没显式给额度时：概率 = 剩余额度 / 剩余条数，剩余条数不够分时必做 ——
+           * 口径就是 `src/warmup.js` 的 `shouldAct`（那边 `left <= rem` 直接 return true），
+           * 好处是额度一定会在整轮里摊着花掉，而不是"开头连点两个、后面再也不点"或"一个都没花"。
+           * 2026-12-19：原式 `Math.min(0.75, followBudget / (stRemain*2) * 2)` 在额度=2、剩 30 条时
+           * 只有 ~6.7%，再被 0.75 削一刀，配合恒为 0 的额度就是"永远不关注"；现在额度≥1 时
+           * 概率随条数递减、剩 1~2 条时必中，额度能花完。
+           */
+          const p = FOLLOWS >= 0 ? 1 : Math.min(1, followBudget / Math.max(1, stRemain));
           if (rng() < p) {
             followBudget -= 1;
             const r = await clickAndVerify(page, st.followBtn, async () => {
@@ -704,6 +731,17 @@ async function warmOne(env, minutes, acct) {
       if (mv.moved) stuckStreak = 0;
       else console.log('   ⚠️ 翻页后内容没变（可能卡住）');
     }
+    /*
+     * 即时采集（2026-12-10）：窗口还开着、下一个动作就是关窗，顺手把数据抓一次。
+     *
+     * ⚠️ 两个坑（复审 reviewer3 抓到的，别改回去）：
+     *   1. 这一行必须在 **try 块末尾**（循环之后、catch 之前）。
+     *      放到 `} finally {` 前面看着也一样，实际会落进 catch —— 于是成功路径永远不采集，
+     *      异常路径反而去采集。
+     *   2. ins 脚本**没有 `log` 函数**（全篇用 console.log），这里必须直接传 console.log，
+     *      传 `log` 会 ReferenceError，把原本要报的异常顶掉。
+     */
+    await collectAndLog(page, console.log, { env, dry: DRY });
   } catch (e) {
     record.problems.push(String(e.message || e));
     // 异常必须体现在判定里：否则"看了 3 条然后炸了"会被报成「正常完成」
@@ -767,6 +805,8 @@ function resolveEnvs() {
 }
 
 async function main() {
+  // 数据目录没设会静默写到代码目录（界面看不到、顺手采数全跳过），先自检说清楚
+  warnIfDataDirUnset();
   // 定时那轮在跑 → 别从命令行抢环境（2026-11-16 19:54 事故）
   const guard = checkScheduledRound(DATA);
   if (!guard.ok) {
@@ -810,9 +850,12 @@ async function main() {
     });
     if (attempt.value) results.push(attempt.value);
     else results.push({ env, platform: 'instagram', ok: false, error: attempt.lastError && attempt.lastError.message, summary: { videos: 0, watchedSec: 0, likes: 0, follows: 0 }, problems: [String(attempt.lastError && attempt.lastError.message || '')] });
-    if (GAP_SEC > 0 && i < list.length - 1) {
-      console.log(`  ⏳ 等 ${GAP_SEC} 秒再养下一个...`);
-      await sleep(GAP_SEC * 1000);
+    const gapSec = GAP_RANGE
+      ? Math.round(GAP_RANGE[0] + Math.random() * (GAP_RANGE[1] - GAP_RANGE[0]))
+      : GAP_SEC;
+    if (gapSec > 0 && i < list.length - 1) {
+      console.log(`  ⏳ 等 ${gapSec} 秒再养下一个...`);
+      await sleep(gapSec * 1000);
     }
   }
 

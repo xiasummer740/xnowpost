@@ -1,119 +1,54 @@
-# xnowpost
+## 当前断点（2026-12-23 21:0x，1.13.159 任务表合并交付）
 
-> 状态接力文件。**上限 120 行**，超了把最旧的内容整段移到 `PROGRESS-archive/YYYY-MM.md`。
-> 第 2 节每次收工**整节覆盖重写**（不追加）——这是它能保持可信的唯一原因。
-> 第 3、4 节只追加不覆盖。
-> 归档工具：`node F:\summer\vs-code\dsh-brain\tools\archive-progress.mjs --dry-run`
-> **详细的按日流水在 `.claude/PROGRESS.md`（2529 行，开工先读前 40 行拿断点）**；本文件只放"每次都要知道"的。
+**正在做**：老板 19:59 提问「发布一个任务，任务表显示 3 个」→ 已修完、打包 1.13.159、装 B 机并真机实拍。**等老板装到 A 机**（A 机只读，我装不了）。
 
-## 1. 这是什么 / 怎么跑
+**修的是什么**：首页「任务表」把一个组任务（通宵养号 1221 = TikTok 56 号 / Instagram 2 号 / YouTube 1 号）按「槽 × 任务」展开成 3 行同名；现只在首页展示层合并成 1 行（`59 个号 · TikTok 56 / Instagram 2 / YouTube 1 · 3/3 批`）。新增 `electron/lib/schedule-plan-group.js`（`mergeGroupRows` / `groupAccountsText`）；`main.js` 的 `schedule:plan` 多带 `group/platform/shownAccounts` 并在排序前调一次；`Dashboard.vue` 任务列 `groupTotal > 1` 显示 `· N/M 批`，账号列 title 放全名单。**调度器、去重键、轮次落盘、补跑队列一行没动**；`label` 没改。合并键 `组id|槽位|哪一天`（不含 time，错峰也合并）；行 `time` 保留第一批；running 行合并后倒计时归零。
 
-- **一句话定位**：TikTok 账号矩阵自动化运营桌面工具（Electron + Vue3 + Vite）。批量登录多号、采集主页数据、AI 生成中英文案、发布视频、定时调度、日报推送 Telegram。
-- **启动（改代码看效果用这个）**：`npm run dev:hot` —— Vite(5173) + Electron 一键起，界面热替换、逻辑自动重启，**不需要打包**。
-- **启动（老写法）**：`npm run dev`（= `electron . --use-gl=swiftshader --no-sandbox`；**没有 `npm start`**）。
-  部署版：先 `set ELECTRON_RUN_AS_NODE=` 清掉再双击 exe，否则秒退。
-- **关键路径**：源码 `src/`（主进程）、`electron/main.js`（入口）、`src/renderer/`（界面）；
-  产物 `output/`（视频/截图，实测 1323 MB）；运行数据 `data/`；账号文件 `env-accounts.json`。
-- **凭据从哪读**：`env-accounts.json`（**明文，故意为之**，DPAPI 换机解不开）、`.env`（TG token，打包版不读）。
-- **版本口径**：`package.json` 1.12.0 = git tag `v1.12.0`（2026-11-30 已对齐，历史上有过 20 个版本脱账）。
+**证据（详见 `.tmp\vmA-watch\findings.md` 1.13.159 段）**：
 
-## 2. 停在哪 / 下一步
+1. `node --test tests/unit/schedule-plan-group.test.js` → 12 / 12 / 0；`npm test` → **2009 / 105 / 0**（动前 1997 / 105 / 0）。
+2. `node scripts/package.mjs --no-publish` exit 0；`release\XNOWPost-Setup-1.13.159.exe` 250,837,975 B；asar `9D7219AC…E8F01`；B 机回读版本 1.13.159、哈希一致；旧 158 asar 备份 `.tmp\vmA-watch\pull\b-app-asar-1.13.158.bak`。
+3. B 机实拍 `.tmp\vmA-watch\pull\ab-159-plan2.png`（20:52）→ 任务表 **1 行**、表头「接下来 1 条」；与老板原图（附件 sha256:5ee62e0d…）核对是同一块「任务表」，不是「已完成任务」。
 
-**上次停在哪**：2026-12-02 20:45，**账号库清理 + 4 个界面 bug 修完，已上生产版并验收**。
+**下一步**：① 老板把 1.13.159 装 A 机；② 发布 GitHub：三校 `release\latest.yml` 后 `gh release create v1.13.159 …`（不要 `--publish always`）；③ 复跑 `node --test tests/unit/schedule-plan-group.test.js`、`npm test`、`node .tmp\vmA-watch\verify-plan-merge.mjs`。
 
-| 事项 | 结果 |
-|---|---|
-| 撤 4 个死号 | INS03(slhldynkhrsny145)、INS08(ez54502)、INS09(bong37277)、INS10(antony43141) 从账号库删；**INS03 环境整目录删**（322 MB / 473 文件），INS08/09/10 环境保留但 cookie 已清空成干净环境。账号库 23 → **19** 条 |
-| 踩坑：「需手机验证」不是 user.json | 它是独立的 `data/need-phone-verify.txt`（`环境 \| 用户名 \| 密码 \| 2FA \| 卡点 \| 时间`）。只删 user.json，界面上这一条删不掉 |
-| 数据源一并清 | `account-meta.json`、`env-accounts.json` 删 INS03/08/09/10；`ins.txt`、`ins-accounts.txt` 删对应行；`proxy-assign.json` 释放 INS03 的 1107 槽（23 → 22 slots）。备份后缀 `.bak-clean-20261202122505` |
-| 修 bug① YT01 显示「需登录」 | `readEnvCookieState`（electron/main.js:5630）手写 SQL 只认 tiktok/instagram，YouTube 的 SID/SAPISID 查不到 → 补 youtube/google 分支。实测 YT01 有 107 条 cookie、12 条真会话 cookie，本来就登录着 |
-| 修 bug② 顶部常挂「还没有配置网络节点」 | `envs:list` 用 `readNode()` 读老的单节点文件 `data/proxy-node.json`（早就不写了），多节点 `proxy-nodes.json`（32 个）它看不见 → `configured` 永远 false。改成 `!!(engineNode \|\| nodeList.length)` |
-| 修 bug③ 点「启动内核」报「启动失败：还没配置节点」 | 同一根因：`startProxyEngine`（main.js:1111）、`proxy:test`、`proxy:restart` 三处都只认单节点，全部加多节点兜底 |
-| 修 bug④ 横幅「代理内核没在跑」误报 | `isRunning()` 只看模块级 `child` 变量；xray 是上次运行留下的孤儿进程时 `child=null` → 判死。改 `engineAlive = isRunning() \|\| liveEnginePorts.length > 0`，和文件里 `proxyPortsListening` 那段注释的口径统一 |
+**登记未修（等老板定）**：合并行不再显示逐号名单（改悬停 title）、「3/3 批」偏术语；「已完成任务」区仍按轮次 3 行；复审遗留 done 行 `tookSec`/`finishedAt` 只取第一批。**沿用**：`npm run dev` 起不来（`electron/main.js:12338`）；`Config.vue:1306`；1.13.156+ 未发 GitHub；B 机残留安装器 pid 10316。**vmrun 坑**：`copyFileFromGuestToHost` host 目标要绝对路径；起 exe 用 `cmd /c start ""`；B 机滚屏见 `.tmp\vmA-watch\scroll-down8.ps1`。
+## 2026-12-22 当天摘要（14 条；原文 `PROGRESS-archive\archived-2026-12-22.md`，45,519 B）
+> 账目：当天共 13 个 `###` 节 / 410 行；21:00 那节（154 行）含「装治本」和「内核 A′」两块，拆成第 1、2 条；末尾另加 00:05 那节 = **14 条**。
 
-**生产版**：`app.asar 2125594 B`（12/02 20:41:52），备份 `E:\software\XNOWPost\.bak-20261202-204313`。验收：环境页 22 环境 / 已登录 19 / 无横幅 / `出口 内核运行中`；出口实测 INS01=198.65.2.3、TK01=205.238.47.147、YT01=205.238.47.75，全部对上台账。
+1. **21:00 装治本/AI去写死/配置UX 打成 1.13.155 并装机** —— 内核重复拉起根因是 `main.js:13266` 与 `:13268` 同 tick 各起一次、`startFoxProfileWatchdog()` 顶层从未被调用；`npm test` 1975/1975/0，exe 250,828,607 B，B 上 `pythonw.exe` 4→1。
+2. **内核 A′ 落地：venv 不可重定位 → embeddable Python 自足** —— venv 不可重定位（改 home 后退出码 103），换 embeddable Python 3.11.9 自足（退出码 0）；`build/kernel` 304.4 MB，安装包 239.2 MB，`npm test` 1969/1969/0。
+3. **18:00 四条「未验证」逐条验证** —— 无系统 Python 能跑、edge-tts 判没装均成立；NSIS `/S` 卡死根因是起安装器的方式，换 `-interactive`+`cmd`+`start` 后约 9 分钟装完，版本 +1 到 1.13.153。
+4. **18:38 发布 v1.13.153** —— 手工 `gh release create` 绕开 `--publish always`，`EXIT=0 elapsed=101s`；exe 250825392 B 三校全 true，`Range: bytes=0-1023` 得 206 且 magic `MZ`，旧 latest.yml 仍 354 B。
+5. **19:00 自动任务 vs 闹钟只读分析** —— 两条闹钟是出厂模板（`src/scheduler.js:107-110`）+ 重装不清数据目录；组在 `:1955-1967` 展开成普通 job，不是两套执行链；全文落 `docs/schedule-alarm-analysis.md`。
+6. **19:30 A 方案第一批落地** —— 删 `DEFAULT_JOBS` 改 `const SEED_JOBS = []`，`npm test` 1975/1975/0；复审另抓到 `Schedule.vue` `load()` 里的 `resetDefaults()` 自造两条示例，已删到全项目 0 处。
+7. **20:10 远程清 B 旧模板** —— 先 taskkill 再写 `[]`，回读 `SIZE=4`、xnowpost 进程 0；`vmrun` 在 `F:\VMware\vmrun.exe`；bat 必须纯 ASCII+CRLF，中文注释被 GBK 吞掉下一行（第二次踩）。
+8. **19:35 真机复现旧包把种子造回来** —— 磁盘 4 B `[]` 而界面「闹钟 2」；点「保存全部」后 4 B→386 B 落下 `08:30 batch`/`02:00 warmup`，真凶是 `resetDefaults()` 非 `DEFAULT_JOBS`，清文件治不了。
+9. **19:45 打 1.13.154 并发 GitHub** —— `ELECTRON_BUILDER_CACHE` 指空目录逼重建 winCodeSign 撞符号链接特权，PACKAGE_EXIT=1，删掉该变量后 0；exe 250,825,877 B，`GH_EXIT=0 elapsed=98.4s`。
+10. **20:11 B 装 1.13.154 终验** —— 卡住是弹窗 `Failed to uninstall old application files`，先跑旧卸载器再装 2 分钟成功；同配置下 153 显示闹钟 2、保存后 386 B，154 显示 0、磁盘 `[]` 2 B 不变。
+11. **11:00 删 B 上 51 条空壳环境、内核分发改 A'** —— `profiles.json` 是顶层键对象非数组，写 `{}` 后 7 B、API 200 `{"profiles":[],"total":0}`；A 字面 ≈5.4 GB 撞 GitHub 2 GiB 上限故改 A'。
+12. **00:40 发 1.13.152 并端到端验通自动更新** —— exe 160,471,260 B，B 上 CDP 调 `checkUpdate`/`installUpdate` 零点击从 151 更到 152，240 秒下齐，`spawn node ENOENT` 0 次，测试 1966/1966/0。
+13. **00:1x 装机不再丢 node** —— 根因 `findNodeExe()`（`main.js:348-360`、`scheduler.js:90-104`）优先找安装目录 `node.exe` 而包里从来没有；改 `extraFiles` 内置 92279112 B，包 153 MB，ENOENT=0。
+14. **00:05 通宵养号抓到 P0 当场修** —— `scripts/tk-warmup.mjs:1112` 引用 try 块内 `const` 抛 `ReferenceError: loginBlocked is not defined`，TK01 连炸 2 次各烧 11 分钟；提到 897-902 后热替换 69445 B 重启。
 
-**本轮（12-02 21:10 起，按老板「按顺序修」修完 20 条）**：打包失败 / 收托盘杀引擎 / 凭空建采集 / 配置读坏清零账号 / 空端口共用 0 号出口 / 重启撞端口，加 P1 五条（发布重发、等锁丢轮次、PID 复用锁死、pid 误杀、采集超时）与 P2 九条（异常不退、页不关、日志流、原子写、端口池、整轮预算、id 正则、跨午夜、闸门顺序）。**逐条改动位置与验证证据 → `PROGRESS-archive/2026-12-02-审查修复明细.md` A 部分**。一句话结论：**20 条全改完、1370 条单测全过、已打包上生产（21:33），生产配置实测确认「空端口不再共用 0 号出口」生效**。
+## 长期有效的纪律（结论留这，原文在 archive；`ap` = `PROGRESS-archive\archived-pre-2026-12-22.md`）
 
+1. **本机只放源码**：凡「软件」「生产机」「真实测试」「跑一下看效果」→ 去虚拟机 `D:\VM\Win11\Windows11.vmx`；改完要实测就得装机到 VM 上跑（`ap:4171`、`ap:2854`）。
+2. **asar 与 `app.asar.unpacked\src` 必须同版本一起换**（逐文件挑 → ENOENT）；判据：`npx @electron/asar list app.asar` 的 `\src\*.js` 文件名集合 ⊆ guest `unpacked\src`（`ap:2727`、`ap:2530`）。
+3. **养号在跑时不要停 xnowpost 主进程**（`127.0.0.1:8000` 一没，每号白烧 6 分钟）；要装机先停养号（`ap:19`）。
+4. **装机三件事**：先杀进程（否则 exe/asar 被占用，`robocopy` 跳过却像装好了）；asar 里搜不到源码 ≠ 没打进去 —— `src\*` 在 `app.asar.unpacked`（可热替换）、`electron\main.js` 在 asar 内；`asar extract-file` 只写到 cwd（`ap:4166`、`ap:4165`、`ap:4886`、`ap:3180`）。
+5. **发布走 draft 窗**：`gh release create --draft --target master` → 核资产字节 == 本地 → `gh release edit --draft=false`；`latest.yml` 与 exe 必须同批产物（`ap:3711-3722`）。
+6. **VM 里拉 GUI**：`vmrun ... -noWait -interactive -activeWindow`，`-interactive` 必须落在 vmx 路径之后、程序路径之前；`captureScreen` 带 `-gu/-gp`（`ap:52`、`ap:852`）。
+7. **打包前要有 120 分钟内、≥800×500 的界面截图**，`verify-delivery` 硬卡（`ap:4164`）。
 
-**单测总数 1351 → 1370**（第一批 0 + 第二批新增 16 条：config-recover 9 + xray 2 + port-wait 5；第三批新增 3 条：catch-up 2 + scheduled-run 1），跑 `node --test tests/unit/*.test.js` 全过。另把 run-dedupe 里那条「四位 id 不认」的断言（锁着旧行为）改成认 1000 与 13 位时间戳。
+> 判据可复跑：`Select-String PROGRESS-archive\*.md -Pattern '铁律|口径|下次照'` 命中 83 行，逐条判定后只有这 7 条是跨轮规则，其余为当轮业务口径或已被后续版本取代。
 
-**第三批真机验证（P2 这轮补上了）**：拿 `XNOWPOST_DATA_DIR` 指到 `F:\summer\vs-code\xnowpost\.tmp-run\data` 起了一次**真调度器**（5 秒后杀掉）—— 启动行 / 锁目录 `scheduler-instance.lock\data\run.lock` / 日志 / 默认 schedule.json 全部正常生成，stderr 空，退出干净（证明 P2-20 提前抢锁没有 TDZ 之类的问题）。又用隔离 dataDir 真起了一次 **xray 内核**（21900/21901 两条假节点、2 inbound / 4 outbound）：配置是合法 JSON（P2-15）、两端口真监听、`stopEngine` 后 pid 文件删除 + 端口释放 + 日志里「启动内核」与「内核退出」两段都在（P2-14）。12 项检查全过，脚本跑完即删；生产 xray(23072) 与 4 个 XNOWPost 一个没动。
+## 历史原文在哪（每天一节，倒序；用 `Select-String` 查关键词）
 
-**生产已部署（12-02 21:33，20 条改动全部生效）**：`scripts\deploy-prod.ps1` 跑通（vite build 1.93s + electron-builder + robocopy），`app.asar 2132644 B`（21:32:22）。重启后 4 个 XNOWPost + xray(6376) + 调度器(node 3148) 全起，**128 个端口在听**，调度器 21:33:58 重新加载 3 个闹钟（#27 07:00 批量 / #33 02:20 养号 / #35 13:20 养号）。**生产配置实测**：`routing.rules` 130 条 = `block` 106 + `proxy-N` 23 + `direct` 1，走 `proxy-0` 的只有 **1100**（INS08 自己）—— A6「空端口不再共用 0 号出口」在生产上确认生效。备份 `E:\software\XNOWPost\.bak-20261202-213345`；回滚：`Copy-Item 'E:\software\XNOWPost\.bak-20261202-213345\XNOWPost.exe' 'E:\software\XNOWPost\' -Force; Copy-Item 'E:\software\XNOWPost\.bak-20261202-213345\app.asar' 'E:\software\XNOWPost\resources\' -Force`。
-
-**下一步**：
-1. ~~出口 IP 撞车~~ **已按老板口径处理完（12-02 20:55）**：只动 TK、INS 一个不动。`proxy-assign.json` 里 TK03 node5→**17**、TK05 node7→**18**、TK08 node10→**19**，备份 `.bak-swap-20261202124955`。22 槽位 = 22 个唯一节点，**零撞车**；22 个端口逐个实测出口，22/22 与台账一致。老板口径：「一个环境配一个 SK5，不要总是私自更换」——**以后任何节点调整先报他，不许自己动**。
-2. **孤儿 xray 根治**：主进程重启后 xray 变孤儿（child=null），现在靠端口探测兜底；根治要在启动时判断「端口在听但 child 为空 → 杀掉重启」。
-3. INS08/09/10 是干净空环境（指纹在、端口在、cookie 已清），下次开新号直接在里面登录，不用新建环境。
-4. 待查：`data/xray/config.json` 里 inbounds 有 **128** 个，但实际只有 23 个端口在听 —— 疑似每次重建配置时累加没清干净，暂不影响功能（22 端口全通），下次动内核代码时一起看。
-5. **本轮 6 条里 2 条没做真机运行验证（故意的，原因在）**：① 收托盘不杀引擎 —— 起 dev 会读同一份 `E:\software\XNOWPost-data`，和生产实例抢台账；② xray 空端口改 block、内核重启等端口 —— 要重启内核才生效，会打断正在跑的 22 个号。**部署后第一次点「×」、第一次「换节点」时各看一眼**：点×后日志有「已最小化到系统托盘」且 xray 还在；换节点后日志没有「端口没监听」。
-6. **第三批 5 条（P1-7~P1-11）也没做真机运行验证**，原因同上再加一条：调度器一启动就会抢 `data/scheduler-instance.lock` 与 `data/run.lock`，而生产的调度器正在跑（4 个 XNOWPost + xray）；cron 一注册，`02:00 养号 / 06:00 采集 / 07:00 批量` 都可能真触发。**验证只到「语法 + 1370 条单测 + 4 项静态检查 + build 全过」**，函数级逻辑由新增 3 条单测锁住。部署后按这几处看：① 发布失败时日志**只出现一次**「发布失败」不重跑整批；② 界面占用时闹钟等锁超时后，日志有「↺ 已撤回「今天跑过」登记」；③ 应用重启后日志里没有「已经有一个调度器在跑」的假警报。**P2 的 12~20 这批已补真机验证**（拿 `XNOWPOST_DATA_DIR` 指到临时目录，起过真调度器和真 xray 内核，12 项检查全过）；但 P1-7~P1-11 那 5 条仍是「语法 + 单测」级别 —— 它们改的是调度器内部逻辑，要等部署后第一次真实发布/采集才看得到。
-7. **第三批改动前没做 `.snapshot` 快照（违反工作区第 4 条）**：5 个文件（scheduler / tiktok / catch-up / scheduled-run / engine）是先改后补存的，`.snapshot\20261202-211730\` 存的是**改后**状态，只能作为以后回滚的基线，回不到改前。改动内容全在本轮对话里有精确 old/new 记录，要还原可照着走。**以后每批先快照再动手。**
-
-**更早（12-01 夜）**：「我的要求」功能（用户写一句话 → AI 翻译成完整要求，必须显示、能改、改坏了能恢复、清空要拦）已装机 1.12.2 并验收通过，明细见归档 **B 部分**。
-
-## 3. 否掉的方案
-
-| 方案 | 为什么否掉 | 日期 |
+| 日期范围 | 文件 | 字节 |
 |---|---|---|
-| 用 `spawnSync` 跑定时任务 | 阻塞主进程、会丢轮次（chunk ≠ 行边界、超时杀不掉进程树） | 2026-11 |
-| 主进程直接用 OpenAI SDK 发 DeepSeek 请求 | 必然 `Premature close`；改走原生 fetch，模型名不写死、记账按回包 `model` | 2026-11 |
-| 人机验证自动破解 | 不做。人工接管（`--captcha-wait 300`），这是产品边界不是技术限制 | 2026-11 |
-| 定时任务期间允许两轮并发 | 串行排队，绝不丢轮；`run.lock` 防重入 | 2026-11 |
+| 2026-12-22（13 节 / 410 行，含末尾 00:05 那节） | `PROGRESS-archive\archived-2026-12-22.md` | 45,519 |
+| 2026-12-21 及以前（106 节 / 5,229 行） | `PROGRESS-archive\archived-pre-2026-12-22.md` | 607,896 |
+| 更早的归档 | `archived-2026-12-08.md` / `archived-2026-12-04.md` / `2026-12-02-审查修复明细.md` | 192,999 / 28,300 / 14,119 |
 
-## 4. 踩过的坑
-
-| 坑 | 症状 | 怎么绕 | 日期 |
-|---|---|---|---|
-| 在仓库里跑 CLI 不带 `XNOWPOST_DATA_DIR` | 报「FoxProfile 里没有名为 xxx 的环境」 | 跑 CLI 必须带 `XNOWPOST_DATA_DIR=<数据目录>` | 2026-11 |
-| 启动部署版前没清 `ELECTRON_RUN_AS_NODE` | 秒退、退出码 0、**没有任何日志** | 先 `set ELECTRON_RUN_AS_NODE=` 再启动 | 2026-11 |
-| `robocopy /MIR` 没加 `-XD import` | **把用户账号文件删光**（/MIR 会镜像删除多余文件） | 必须写成 `robocopy src dst /MIR /XD import` | 2026-11 |
-| 端口池文档写"1080–1109 共 30 条" | 2026-11-30 已扩到 128 条（1080–1207），照旧文档配会配错 | 以 `src/proxy/xray-config.js` 的 `ENGINE_PORT_COUNT=128` 为准 | 2026-11-30 |
-| 从终端 `Start-Process <exe>` 起 Electron，判断「包坏了」 | 秒退、看不到窗口、退出码 0，但 explorer 双击正常 | 一律 `Start-Process explorer.exe "<路径>"`；或先确认 `ELECTRON_RUN_AS_NODE` 已清 | 2026-12-01 |
-| Vite 在跑时改前端文件，edit 工具报 `ReplaceFileW EIO (Win32 32)` | 文件写不进去，被迫停 Vite | 用 `[System.IO.File]::WriteAllText(path, text)` 原地写，不需停 Vite | 2026-12-01 |
-| 装版恢复默认后红字不撤 | `resetReq()` 只重置正文没清 `req.error` → 装版实测发现，补 `req.error = ''` | 2026-12-01 || `npm run package` 卡在 check-windows-hide | `scripts/dev-hot.mjs` 两处 `windowsHide: false`（Electron 与 Vite 的 spawn），检查器只认 `true`，一改注释行号就把它顶出来 | 全改 `windowsHide: true`（只隐藏控制台黑框，Electron 主窗口照常显示） | 2026-12-01 || `dev:hot` 起了但界面是旧的那份 | Electron 优先加载 `dist/index.html`（`electron/main.js:687`），只有 dist 不存在才去连 5173 —— 所以 Vite HMR 其实没被用上 | 改完界面跑 `node node_modules/vite/bin/vite.js build` 再刷新，别指望热替换 | 2026-12-01 |
-| 用浏览器直连 5173 只看到「需要桌面版」 | 界面检测 `window.xnowpost` 不存在就直接锁死，纯浏览器永远进不去 | 验收必须连 Electron：`--remote-debugging-port=9222` + Playwright `connectOverCDP` | 2026-12-01 |
-## 5. 一句话 → 自动配好要求（2026-12-01 深夜，已装机 1.12.2）
-> 📦 本节明细（新增文件表 / 验收证据 / 装机记录 / 数据落点）已归档到 `PROGRESS-archive/2026-12-02-审查修复明细.md` **B 部分**。结论：功能已装机 1.12.2 并验收通过。
-## 6. 新踩的坑（2026-12-01 深夜）
-
-| 坑 | 症状 | 怎么绕 |
-|---|---|---|
-| 以为「AI 翻译」没调用 DeepSeek | 其实是 Key 只在本机 user.json 里，安装包里的 default.json 是空的 | 查 Key 来源要看三处：user.json（用户填的）、config/default.json（打进包的）、DEFAULT_CONFIG（代码兜底） |
-| node --check 查不出「变量声明被删、赋值还在」 | PowerShell 批量替换漏了一行 lastErr = e;，let lastErr 已删，语法检查照过 | 替换后用 Select-String 反查残留变量名 |
-| 测试脚本点「恢复默认」超时 30s | 该按钮在「已是出厂」时是 disabled，Playwright 一直等 enabled | 先 isEnabled() 判断，disabled 就跳过 |
-| 装版实测截图拍成「正在生成」画面 | 点「立即生成」后页面自己滚到进度区 | 截图前 scrollIntoViewIfNeeded() 到 .req-field，并先点「取消」停引擎 |
-| PowerShell 双引号 here-string 里的反引号包裹路径 | 反引号被当转义，报 Unicode 转义序列无效；严重时静默吃掉字符 | 中文长段落一律用单引号 here-string @' '@，写完 Select-String 反查关键句 |
-
-## 7. INS 批量登录（2026-12-02 凌晨，已通 2 个）
-
-- **端口→节点由 `data/proxy-assign.json` 的 slots 决定**（`src/proxy/xray-config.js:117-139`）：不在台账里的端口静默兜底 `proxy-0`（157.238.145.123，被 Ins 封登录页）。手改 `data/xray/config.json` 会被 XNOWPost 主程序按台账覆盖重写。
-- 改台账后让配置生效：`stopEngine()` + `startEngine({dataDir, bin})`（`src/proxy/engine.js:368`）；主程序杀掉 xray 后**不会**自动重启它，必须手动起。
-- 2FA 两个脚本 bug 已修（`scripts/ins-login-batch.mjs:539,593`）：① 键盘输入在 Ins 2FA 框叠成 12 位（`958619958619`）→ 改原生 setter 注入并打印实际值；② 重试时 `totp(secret, totpTried)` 算的是下一个 30 秒窗口、必错 → 改成等窗口过去仍用 offset 0，上限 2 次。修复后 INS02 一次就过，证明秘钥本身没问题。
-- `parent.lock` 残留（0 字节）会让 camoufox `LAUNCH_FAILED`，删 `E:\software\FoxProfile\camoufox_data\<env>\parent.lock` 即恢复。
-- **32 节点实况**（`scripts/check-ins-ip.ps1`，`-ExecutionPolicy Bypass` 必带）：200 只有 9 个且全在 TK01~TK11/YT01 手上，21 个 429，2 个 000。`157.238.*`(11)、`72.245.*`(5) 整段废。IP 持续在掉：1 小时内 proxy-14、proxy-10(198.65.2.3) 从 200 变 429。第三方信誉站（scamalytics）查不出 IG 封禁 —— 唯一判据是打 `/accounts/login/` 看 200/429。
-- 已登录：**INS01 @xaztaguaag5**（198.65.2.3 / proxy-10）、**INS02 @daxtavha5**（直连 179.255.144.221，DMIT 洛杉矶机房，未借 TK）。剩 INS03~07 共 5 个号无可用 IP。
-## 8. INS04~06 建号登录 + 账号库页面（2026-12-02 晚）
-
-**结果**：INS04 @tadyvaah4 / INS05 @xaztagua5 / INS06 @lazyuaha5 三个号全部登上（`/accounts/onetap/`），8 个 IG 号有 sessionid。账号库页面 GUI 实测：需手机验证 1 个（INS03）、可用 20 个（8 IG + 11 TK + 1 YT）。
-
-**关键事实（以后别再踩）**：
-
-| 坑 | 现象 | 正确做法 |
-|---|---|---|
-| `ELECTRON_RUN_AS_NODE=1` 在用户环境变量里 | GUI 起不来，报 `Cannot read properties of undefined (reading 'requestSingleInstanceLock')` | `Remove-Item Env:ELECTRON_RUN_AS_NODE`；`='0'` 无效（非空串仍算真）。已从用户级永久清除 |
-| 内核 pw 动作卡 30 秒 | `locator().fill()`／`mouse.click()`／`keyboard.*` 一律 TimeoutError，而 `/page/evaluate` 秒回 | `scripts/ins-login-batch.mjs` 的 `installFastInput()`：把 mouse/keyboard 换成 evaluate 实现 |
-| IG 登录表单是 React 受控 | 键盘清空后 type → 框里变 `lazyuaha5lazyuaha5`，登录必败 | 原生 `HTMLInputElement.value` setter + input/change/blur 事件注入 |
-| 落地页小字「登录 或 注册」 | 老正则 `^(...|登录)\b` 匹配不到（JS 的 `\b` 在中文后不成立） | 去掉 `\b`，并加 `log in or sign up` |
-| 2FA 页「出错了 页面无法加载」 | 密码对了跳到 `/two_step_verification` 却白屏 | 点页面上的「重新加载页面」，8 秒后验证码框和「信任这台设备」都出来 |
-| TOTP 只剩几秒时填码 | Ins 回「验证码无效」，白送一次失败 | `totpLeft() < 10` 就等下一个 30 秒窗口 |
-| 2FA 密钥张冠李戴 | 用 tadyvaah4 的 `67JDQ3S6LRMF32EU` 给 lazyuaha5 算码 | 每个号的密钥跟着行绑定，别串行 |
-| GUI 数据目录不对 | 账号库页面显示 TK 也「Instagram 已登录」、INS01/02 却「未登录」 | 项目 `config/user.json` 必须写 `"dataDir": "E:\\software\\XNOWPost-data"`；否则 DATA_DIR 退回项目目录，读不到真实台账 |
-| 新环境没进 user.json | 环境建了、cookie 也有，页面仍显示「未登录」 | `accounts:list` 按账号配置里的 `platform` 选 cookie 规则；没配置就按 tiktok 规则找 IG cookie，必然 0 条 → 建环境后要补 `accounts` 条目 |
-
-**环境/出口**：INS04/05/06 端口 1108/1109/1110 → 节点 26/27/28（72.245.201.219/.11/.201，IG 全 200）；台账 `data/proxy-assign.json` 改完必须重启 xray（`resources/bin/xray.exe run -c data/xray/config.json`，用 WMI 起，别挂在会被 kill 的 pwsh job 里）。
-
-**页面**：`src/renderer/views/AccountsLibrary.vue` + 路由 `/accounts-library` + `accounts:library` IPC（读 `data/need-phone-verify.txt`）。平台列按账号字段+环境名前缀兜底，需手机验证的环境从「可用/未登录」剔除。
-
-**待办**：INS03 仍卡手机验证（+86 收不到 Meta 短信）；INS07 环境未建（台账 1111/节点 21 占位）。
+- 查法：`Select-String -Path PROGRESS-archive\*.md -Pattern '关键词'`，取 `LineNumber` 再 `Get-Content -TotalCount` 看整节。本文件只放「断点 + 当天摘要 + 纪律」；一天以上的搬 archive 并在此加一条摘要，收工替换第 1 节、不叠加。

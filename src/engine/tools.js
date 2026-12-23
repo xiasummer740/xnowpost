@@ -7,7 +7,7 @@
 //  3. 找不到时返回裸命令名，由 verifyMediaTools() 统一报错，
 //     避免在 import 阶段直接抛异常导致堆栈难读
 import fs from 'fs-extra';
-import { spawnSync } from 'child_process';
+import { spawnSync, execSync } from 'child_process';
 import path from 'path';
 import os from 'os';
 
@@ -101,38 +101,54 @@ export function findFFprobe() {
 }
 
 export function findEdgeTTS() {
+  const home = os.homedir();
   // 1. 扫描 Python Scripts 目录
+  //    注意：Windows 版 Python 官方安装器默认装在 %LOCALAPPDATA%\Python3xx（**没有 Programs 段**），
+  //    旧实现只认 Programs/Python，实际路径漏扫，只能退回 PATH 裸名；
+  //    裸名靠 CreateProcess 补 .exe 解析，冷启动要 8 秒以上，撞上 10 秒版本检查就 ETIMEDOUT。
   const pythonDirs = [
-    path.join(os.homedir(), 'AppData/Local/Programs/Python'),
-    path.join(os.homedir(), 'AppData/Roaming/Python'),
+    path.join(home, 'AppData/Local/Programs/Python'),
+    path.join(home, 'AppData/Local'),
+    path.join(home, 'AppData/Roaming/Python'),
+    path.join(home, 'AppData/Local/Programs/Python/Launcher'),
     'C:/Python',
   ];
 
+  const candidates = [];
   try {
     for (const base of pythonDirs) {
       if (!fs.existsSync(base)) continue;
       const versions = fs.readdirSync(base);
       for (const v of versions) {
-        const exe = path.join(base, v, 'Scripts', 'edge-tts.exe');
-        if (fs.existsSync(exe)) return exe;
+        // AppData/Local 目录下混着几十个无关目录，只认 Python3xx / Python 形状
+        if (base === path.join(home, 'AppData/Local') && !/^Python\d/i.test(v)) continue;
+        candidates.push(path.join(base, v, 'Scripts', 'edge-tts.exe'));
       }
     }
   } catch (_) {
     /* ignore */
   }
 
-  // 2. PATH 查找
+  // 2. 项目内 venv（camoufox 环境等）—— 用绝对路径直接跑 python -m edge_tts 兜底时也会用到
+  candidates.push(path.join(home, 'AppData/Local/FoxProfile/.venv/Scripts/edge-tts.exe'));
+
+  const hit = firstExisting(candidates);
+  if (hit) return hit;
+
+  // 3. PATH 查找
   return fromPath('edge-tts');
 }
 
 /** 实际执行一次版本命令，确认「找得到」且「跑得起来」 */
-export function verifyTool(exePath, versionFlag = '-version') {
+export function verifyTool(exePath, versionFlag = '-version', timeoutMs = 20000) {
   try {
     // 用 spawnSync + argv 数组，不再拼 shell 字符串（P1-7）：
     // 路径里带 & 或空格时，拼字符串会被 cmd 当成命令分隔符
+    // 超时给 20s 不是 10s：edge-tts.exe 是 pip 生成的启动器，冷启动要现 import
+    // Python 与一堆依赖，实测宿主机 8.5s、虚拟机空闲 0.9s —— 10s 在负载高时必然误判。
     const r = spawnSync(exePath, [versionFlag], {
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 10000,
+      timeout: timeoutMs,
       encoding: 'utf-8',
       windowsHide: true,
     });
@@ -140,7 +156,11 @@ export function verifyTool(exePath, versionFlag = '-version') {
     if (r.status !== 0) throw new Error(`退出码 ${r.status}`);
     return { ok: true, version: String(r.stdout || '').split('\n')[0].trim() };
   } catch (e) {
-    return { ok: false, error: (e.message || String(e)).split('\n')[0] };
+    const timedOut = e && (e.code === 'ETIMEDOUT' || /ETIMEDOUT/.test(e.message || ''));
+    const msg = timedOut
+      ? `启动超时（${timeoutMs}ms）— 机器负载高或该程序冷启动慢，不代表工具损坏`
+      : (e.message || String(e)).split('\n')[0];
+    return { ok: false, error: msg, timedOut: Boolean(timedOut) };
   }
 }
 
@@ -151,47 +171,85 @@ export function verifyTool(exePath, versionFlag = '-version') {
  * 真去合成却直接 403（实测 edge-tts 7.2.7，升到 7.3.1 才恢复）。
  * 这个探测只花几百毫秒、完全免费，但能挡住"烧完 9 张图才发现配音坏了"。
  */
-export function probeEdgeTTS(exePath, timeoutMs = 25000) {
-  const probeFile = path.join(os.tmpdir(), `xnowpost-tts-probe-${process.pid}.mp3`);
-  try {
-    const r = spawnSync(exePath, [
-      '--voice', 'zh-CN-XiaoxiaoNeural',
-      '--text', '测试',
-      '--write-media', probeFile,
-    ], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: timeoutMs,
-      encoding: 'utf-8',
-      windowsHide: true,
-    });
-    if (r.error) throw r.error;
-    const size = fs.existsSync(probeFile) ? fs.statSync(probeFile).size : 0;
-    if (size <= 0) {
-      const detail = String(r.stderr || '')
-        .split('\n').map(l => l.trim()).filter(Boolean).pop() || `退出码 ${r.status}`;
-      throw new Error(`无法合成语音（${detail.substring(0, 160)}）`);
+export function probeEdgeTTS(exePath, timeoutMs = 60000) {
+  // 单次真实合成：实测 3.7s（虚拟机空闲）/ 8.5s（宿主机冷启动）。
+  // 默认给 60s 而不是 25s：25s 在批量任务并发、磁盘/网络抖动时会被顶掉，
+  // 而这里一旦超时，index.js 会整轮中止，等于白等一场。
+  // 超时后再重试一次（2 倍预算）——超时是"没测出结果"，不是"工具坏了"。
+  const attempt = (budget) => {
+    const probeFile = path.join(os.tmpdir(), `xnowpost-tts-probe-${process.pid}.mp3`);
+    try {
+      const r = spawnSync(exePath, [
+        '--voice', 'zh-CN-XiaoxiaoNeural',
+        '--text', '测试',
+        '--write-media', probeFile,
+      ], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: budget,
+        encoding: 'utf-8',
+        windowsHide: true,
+      });
+      if (r.error) throw r.error;
+      const size = fs.existsSync(probeFile) ? fs.statSync(probeFile).size : 0;
+      if (size <= 0) {
+        const detail = String(r.stderr || '')
+          .split('\n').map(l => l.trim()).filter(Boolean).pop() || `退出码 ${r.status}`;
+        throw new Error(`无法合成语音（${detail.substring(0, 160)}）`);
+      }
+      return { ok: true, bytes: size };
+    } catch (e) {
+      const code = e && e.code;
+      const timedOut = code === 'ETIMEDOUT' || /ETIMEDOUT/.test(e.message || '');
+      return { ok: false, timedOut, error: (e.message || String(e)).split('\n')[0] };
+    } finally {
+      try { fs.removeSync(probeFile); } catch (_) { /* 清理失败不影响结果 */ }
     }
-    return { ok: true, bytes: size };
-  } catch (e) {
-    return { ok: false, error: (e.message || String(e)).split('\n')[0] };
-  } finally {
-    try { fs.removeSync(probeFile); } catch (_) { /* 清理失败不影响结果 */ }
-  }
+  };
+
+  const first = attempt(timeoutMs);
+  if (first.ok || !first.timedOut) return first;
+  const second = attempt(timeoutMs * 2);
+  // 第二次只要不是超时，就必须原样返回它的真实原因（403 / 0 字节 / 退出码）——
+  // 无条件改写成"都超时"会把「客户端过期要 pip 升级」这条唯一有用的提示吞掉。
+  if (second.ok || !second.timedOut) return second;
+  return {
+    ok: false,
+    timedOut: true,
+    error: `两次合成探测都超时（${timeoutMs}ms / ${timeoutMs * 2}ms）— 机器负载过高，未证明工具损坏`,
+  };
 }
 
-/** 三项外部依赖的整体体检结果（供启动预检 / 环境检查复用） */
-export function verifyMediaTools() {
+/**
+ * 三项外部依赖的整体体检结果（供启动预检 / 环境检查复用）
+ *
+ * 全部是 **spawnSync 同步调用**，会占满调用线程。所以超时必须可调：
+ * 引擎侧（子进程，随便等）用默认的 20s/60s+重试；
+ * Electron 主进程（`electron/main.js` 环境检查）跑在 UI 线程上，必须传短预算，
+ * 否则 edge-tts 冷启动慢的时候主窗口会冻住几分钟。
+ *
+ * @param {{verifyTimeoutMs?: number, probeTimeoutMs?: number}} [opts]
+ */
+export function verifyMediaTools(opts = {}) {
+  const verifyMs = Number(opts.verifyTimeoutMs) > 0 ? Number(opts.verifyTimeoutMs) : 20000;
+  const probeMs = Number(opts.probeTimeoutMs) > 0 ? Number(opts.probeTimeoutMs) : 60000;
   const ffmpeg = findFFmpeg();
   const ffprobe = findFFprobe();
   const edgeTts = findEdgeTTS();
-  const edgeTtsInfo = { path: edgeTts, ...verifyTool(edgeTts, '--version') };
+  const edgeTtsInfo = { path: edgeTts, ...verifyTool(edgeTts, '--version', verifyMs) };
   return {
-    ffmpeg: { path: ffmpeg, ...verifyTool(ffmpeg) },
-    ffprobe: { path: ffprobe, ...verifyTool(ffprobe) },
+    ffmpeg: { path: ffmpeg, ...verifyTool(ffmpeg, '-version', verifyMs) },
+    ffprobe: { path: ffprobe, ...verifyTool(ffprobe, '-version', verifyMs) },
     edgeTts: edgeTtsInfo,
     // 版本对 ≠ 能用：再加一次真实合成探测
     edgeTtsSpeech: edgeTtsInfo.ok
-      ? { path: edgeTts, ...probeEdgeTTS(edgeTts) }
-      : { ok: false, path: edgeTts, error: 'edge-tts 本身不可用，跳过合成探测' },
+      ? { path: edgeTts, ...probeEdgeTTS(edgeTts, probeMs) }
+      : {
+        ok: false,
+        path: edgeTts,
+        timedOut: Boolean(edgeTtsInfo.timedOut),
+        error: edgeTtsInfo.timedOut
+          ? `edge-tts 版本检查超时（未证明损坏）：${edgeTtsInfo.error}`
+          : 'edge-tts 本身不可用，跳过合成探测',
+      },
   };
 }

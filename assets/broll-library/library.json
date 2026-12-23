@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-10-20T14:11:34.109Z",
+  "updatedAt": "2026-12-07T18:10:21.501Z",
   "clips": [
     {
       "file": "clock__s4-1.mp4",
@@ -16,7 +16,8 @@
       "sharp": 491,
       "hash": "3f3cfcb7c2fbcf17",
       "source": "curated",
-      "used": 0
+      "used": 1,
+      "lastUsedAt": "2026-12-07T18:10:21.492Z"
     },
     {
       "file": "clock__s4-2.mp4",
@@ -48,7 +49,8 @@
       "sharp": 485,
       "hash": "4c4f4ecc8c8e8c9c",
       "source": "curated",
-      "used": 0
+      "used": 2,
+      "lastUsedAt": "2026-12-07T18:10:21.501Z"
     },
     {
       "file": "desk__s4-4.mp4",
@@ -65,7 +67,8 @@
       "sharp": 407,
       "hash": "a33d30c8f12780a6",
       "source": "curated",
-      "used": 0
+      "used": 2,
+      "lastUsedAt": "2026-12-07T18:10:15.562Z"
     },
     {
       "file": "desk__s4-5.mp4",
@@ -98,7 +101,8 @@
       "sharp": 213,
       "hash": "68300f1f1e9e4e66",
       "source": "curated",
-      "used": 0
+      "used": 1,
+      "lastUsedAt": "2026-12-07T18:10:15.553Z"
     },
     {
       "file": "editing__s1-3.mp4",
@@ -115,7 +119,8 @@
       "sharp": 1189,
       "hash": "310ee6fd63871727",
       "source": "curated",
-      "used": 0
+      "used": 1,
+      "lastUsedAt": "2026-12-07T18:08:12.053Z"
     },
     {
       "file": "editing__s1-4.mp4",
@@ -183,7 +188,8 @@
       "sharp": 255,
       "hash": "cbcb4c4141c7c789",
       "source": "curated",
-      "used": 0
+      "used": 2,
+      "lastUsedAt": "2026-12-07T18:10:15.572Z"
     },
     {
       "file": "phone__s5-5.mp4",
@@ -199,7 +205,8 @@
       "sharp": 305,
       "hash": "070e0bcece4e43cf",
       "source": "curated",
-      "used": 0
+      "used": 1,
+      "lastUsedAt": "2026-12-07T18:08:12.200Z"
     },
     {
       "file": "phone__s5-6.mp4",
@@ -215,7 +222,8 @@
       "sharp": 144,
       "hash": "1acadaf2fc50d486",
       "source": "curated",
-      "used": 0
+      "used": 2,
+      "lastUsedAt": "2026-12-07T18:10:15.544Z"
     },
     {
       "file": "server__s3-6.mp4",

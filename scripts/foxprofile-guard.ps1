@@ -20,11 +20,13 @@
 param(
   [switch]$Restore,
   [switch]$WithUI,
-  [int]$WaitSeconds = 90
+  [int]$WaitSeconds = 90,
+  # 内核根目录：XNOWPost 主进程会传（包内内核 = <安装目录>\resources\kernel）
+  [string]$CoreRoot = ''
 )
 
-# 内核安装目录：允许用环境变量覆盖（换盘/换目录不用改脚本）
-$root = if ($env:XNOWPOST_CORE_ROOT) { $env:XNOWPOST_CORE_ROOT } else { 'E:\software\FoxProfile' }
+# 内核安装目录：调用方传 > 环境变量 > 老开发机默认
+$root = if ($CoreRoot) { $CoreRoot } elseif ($env:XNOWPOST_CORE_ROOT) { $env:XNOWPOST_CORE_ROOT } else { 'E:\software\FoxProfile' }
 $api = 'http://127.0.0.1:8000/api/v1'
 $mini = Join-Path $PSScriptRoot 'minimize-foxprofile.ps1'
 
@@ -37,6 +39,34 @@ if ($Restore) {
   exit 0
 }
 
+# ── 清孤儿内核（2026-12-22 治本）────────────────────────────────────────
+# B 上实测一次启动能留下 4 个 pythonw、两套孤儿链：老 %LOCALAPPDATA%\FoxProfile\.venv
+# 一套 + 包内 resources\kernel 一套，抢到 8000 的那套是老的，另一套就一直空转。
+# 判据只用两条，缺一不可：① 父进程已不存在（活着的 app 实例一个都不碰）
+#                        ② 不持有 8000 端口（正在服务的那套动不得）
+# 这样内核正常应答时也能顺手把空转的清掉，而不是等它哪天自己垮。
+$holder = 0
+try {
+  $conn = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($conn) { $holder = [int]$conn.OwningProcess }
+} catch { }
+$livePid = @{}
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { $livePid[[int]$_.ProcessId] = $true }
+$kernelStale = @(
+  Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='XNOWPostCore.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.CommandLine -and
+      ($_.CommandLine -match 'src[\\/]main\.py' -or $_.CommandLine -match '-m\s+src\.main') -and
+      [int]$_.ProcessId -ne $holder -and
+      -not $livePid[[int]$_.ParentProcessId]
+    }
+)
+if ($kernelStale.Count -gt 0) {
+  foreach ($p in $kernelStale) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }
+  Start-Sleep -Seconds 2
+  Write-Output "killed-orphan-kernel $($kernelStale.Count) holder=$holder"
+}
+
 if (-not (Test-Api)) {
   # 后端已死：这时还活着的 flet 窗口都是**孤儿**（不清就会叠出两个窗口）
   $orphans = @(Get-Process -Name flet -ErrorAction SilentlyContinue)
@@ -46,17 +76,27 @@ if (-not (Test-Api)) {
     Write-Output "killed-orphan-flet $($orphans.Count)"
   }
 
-  # 入口优先用改名后的 XNOWPostCore.exe；没有就**现做一份**
-  # （换机器/首次运行时 .venv 里只有 pythonw.exe；同目录复制不改 pyvenv.cfg 的相对位置，
-  #   实测复制后 sys.prefix 仍指向 .venv，依赖能正常 import）
-  $coreExe = Join-Path $root '.venv\Scripts\XNOWPostCore.exe'
-  if (-not (Test-Path $coreExe)) {
-    $srcExe = Join-Path $root '.venv\Scripts\pythonw.exe'
-    if (Test-Path $srcExe) {
-      try { Copy-Item $srcExe $coreExe -Force; Write-Output "created-core-exe" } catch { }
-    }
+  # 入口两种布局，都要认：
+  #   包内内核（2026-12-22 A'）：<root>\python\pythonw.exe —— embeddable Python，自带 python311.dll
+  #   老开发机/老用户：     <root>\.venv\Scripts\pythonw.exe —— 需要基座 Python，不可重定位
+  # 优先改名成 XNOWPostCore.exe（进程列表里看不到 python），复制失败就直接用原名。
+  $coreExe = Join-Path $root 'python\XNOWPostCore.exe'
+  $srcExe = Join-Path $root 'python\pythonw.exe'
+  if (-not (Test-Path $coreExe) -and (Test-Path $srcExe)) {
+    try { Copy-Item $srcExe $coreExe -Force; Write-Output "created-core-exe" } catch { }
   }
-  if (-not (Test-Path $coreExe)) { $coreExe = Join-Path $root '.venv\Scripts\pythonw.exe' }
+  if (-not (Test-Path $coreExe)) { $coreExe = $srcExe }
+  if (-not (Test-Path $coreExe)) {
+    $coreExe = Join-Path $root '.venv\Scripts\XNOWPostCore.exe'
+    if (-not (Test-Path $coreExe)) {
+      $venvExe = Join-Path $root '.venv\Scripts\pythonw.exe'
+      if (Test-Path $venvExe) {
+        # 同目录复制不改 pyvenv.cfg 的相对位置，实测 sys.prefix 仍指向 .venv
+        try { Copy-Item $venvExe $coreExe -Force; Write-Output "created-core-exe" } catch { }
+      }
+    }
+    if (-not (Test-Path $coreExe)) { $coreExe = Join-Path $root '.venv\Scripts\pythonw.exe' }
+  }
   if (-not (Test-Path $coreExe)) { Write-Output "not running, no core exe"; exit 1 }
 
   Write-Output "starting-headless"

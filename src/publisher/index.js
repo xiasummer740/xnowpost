@@ -21,6 +21,7 @@ import { closeFoxProfile } from '../collector/foxprofile.js';
 import { scanUnpublished, summarizeSkips, DEFAULT_MAX_PER_RUN } from '../output-scan.js';
 import { markerFileFor } from '../publish-marker.js';
 import { runPublishPipeline } from './base.js';
+import { captionFailToday, bumpCaptionFail, captionGiveUpMessage, CAPTION_FAIL_GIVEUP } from './caption-attempts.js';
 // 适配器注册表（唯一注册处）—— 界面和 CLI 两个入口必须看到同一份
 import { getAdapter } from './adapters.js';
 
@@ -42,7 +43,8 @@ function localToday() {
  * @param {number} [options.maxCount=0] 0 = 不限
  */
 export function findUnpublished(options = {}) {
-  const { onlyToday = true, maxCount = 0, platform = '' } = options;
+  // env：本轮的号。传给扫描器才能做「整号暂停」（未发布的会话自己没有 env，复审 P0）
+  const { onlyToday = true, maxCount = 0, platform = '', env = '' } = options;
   const OUTPUT_DIR = outputDir();
   console.log(`  [PUB] DATA_DIR=${resolveDataDir()} OUTPUT_DIR=${OUTPUT_DIR}${platform ? ` 平台=${platform}` : ''}`);
 
@@ -53,7 +55,7 @@ export function findUnpublished(options = {}) {
   const today = localToday();
   // ⚠️ platform 必须传下去：每个平台只看自己那份发布标记，否则 TikTok 发过的内容
   // Ins 会当成"已发布"跳过（2026-11-13 用户口径「不要混在一起」）
-  const { items, skipped, pending } = scanUnpublished({ outputDir: OUTPUT_DIR, today, onlyToday, maxCount, platform });
+  const { items, skipped, pending } = scanUnpublished({ outputDir: OUTPUT_DIR, today, onlyToday, maxCount, platform, env });
   const scope = onlyToday ? `当天 ${today}` : '全部日期（--any-date）';
   console.log(`  📋 扫描范围：${scope}；未发布 ${pending.length} 个，本轮候选 ${items.length} 个`);
   const summary = summarizeSkips(skipped);
@@ -68,12 +70,15 @@ export function findUnpublished(options = {}) {
  * 写 .published 标记（原子写，避免半截 JSON 让下一轮误判为未发布 → 重复上传）。
  * ⚠️ 兜底写入一律带 `confirmed: false` —— 没有"确认点到过 Post"的证据就不许写成成功。
  */
-function markUnconfirmedMarker(sessionPath, url = '', reason = '发布器未写入标记，兜底写为未确认', platform = 'tiktok') {
+function markUnconfirmedMarker(sessionPath, url = '', reason = '发布器未写入标记，兜底写为未确认', platform = 'tiktok', env = '') {
   // 文件名必须按平台走 `markerFileFor()`：老代码写死 `.published`，
   // 于是 Ins 的"未确认"标记会污染 TikTok 的标记文件（2026-11-15 同批修的）。
+  // env 必须写进去：`output-scan` 的「整号暂停」靠它认号，缺了这条标记就等于没拦（复审 P1）
+  const envKey = String(env || '').trim().toUpperCase();
   writeJsonAtomicSync(path.join(sessionPath, markerFileFor(platform)), {
     publishedAt: new Date().toISOString(),
     platform,
+    ...(envKey ? { env: envKey } : {}),
     url,
     confirmed: false,
     note: 'post-clicked-unconfirmed',
@@ -125,7 +130,8 @@ export async function publishAll(options = {}) {
   // 平台：显式传入优先；否则按环境名去配置里查（--env INS01 → instagram）
   // 都没查到就按 tiktok（历史默认，也是唯一全能力平台）
   const platform = String(options.platform || platformOfEnv(envId) || 'tiktok').toLowerCase();
-  const items = findUnpublished({ onlyToday, maxCount: 0, platform });
+  // envId 传下去：同一个号只要有一条「点过 Post 未确认」，本次调用就该整号不发
+  const items = findUnpublished({ onlyToday, maxCount: 0, platform, env: envId });
 
   if (items.length === 0) {
     console.log('📭 没有未发布的内容');
@@ -245,35 +251,58 @@ export async function publishAll(options = {}) {
           skipped++;
           continue;
         }
-        const url = platform === 'instagram'
-          ? await publishToInstagram({
-            sessionPath: item.path,
-            videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
-            // 图文轮播（2026-11-13）：没有 mp4 但有 ≥2 张图时走这条路
-            imageFiles: (item.imageFiles || []).map(f => path.join(item.path, f)),
-            titleFile: item.txtFile,
-            envId,
-            budgetMs: itemBudgetMs,
-            dryRun,
-          })
-          : await publishToTikTok({
-            sessionPath: item.path,
-            videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
-            imageFiles: item.imageFiles.map(f => path.join(item.path, f)),
-            titleFile: item.txtFile,
-            envId,
-            apiKey,
-            budgetMs: itemBudgetMs,
-            /**
-             * 🧪 必须传 dryRun（2026-11-15 修的真 bug）。
-             *
-             * 上面 Ins 那个分支传了、TikTok 这个分支漏了 → `--dry-run` 对 TikTok **完全无效**，
-             * 一路真发。实锤：12:13 / 12:38 两次 `--dry-run --env TK01` 分别把
-             * am_0826、am_0748 真的发了出去（`.published` 里 confirmed:true）。
-             * 演练模式的安全网不能只覆盖一半平台。
-             */
-            dryRun,
-          });
+        /**
+         * 文案连续填不准的刹车（2026-12-17 复审 P0-3）。
+         *
+         * 这条路直连老发布器，既不经 `base.js` 也不经 `publish-one.js`，
+         * 三处刹车一处都盖不到 → 每轮重开环境 + 整段重传视频，永远不收敛。
+         */
+        if (!dryRun) {
+          const already = captionFailToday(item.path, { platform });
+          if (already >= CAPTION_FAIL_GIVEUP) {
+            console.log(`  ⏹️ ${captionGiveUpMessage(already)}`);
+            skipped++;
+            continue;
+          }
+        }
+        let url;
+        try {
+          url = platform === 'instagram'
+            ? await publishToInstagram({
+              sessionPath: item.path,
+              videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
+              // 图文轮播（2026-11-13）：没有 mp4 但有 ≥2 张图时走这条路
+              imageFiles: (item.imageFiles || []).map(f => path.join(item.path, f)),
+              titleFile: item.txtFile,
+              envId,
+              budgetMs: itemBudgetMs,
+              dryRun,
+            })
+            : await publishToTikTok({
+              sessionPath: item.path,
+              videoFile: item.videoFile ? path.join(item.path, item.videoFile) : null,
+              imageFiles: item.imageFiles.map(f => path.join(item.path, f)),
+              titleFile: item.txtFile,
+              envId,
+              apiKey,
+              budgetMs: itemBudgetMs,
+              /**
+               * 🧪 必须传 dryRun（2026-11-15 修的真 bug）。
+               *
+               * 上面 Ins 那个分支传了、TikTok 这个分支漏了 → `--dry-run` 对 TikTok **完全无效**，
+               * 一路真发。实锤：12:13 / 12:38 两次 `--dry-run --env TK01` 分别把
+               * am_0826、am_0748 真的发了出去（`.published` 里 confirmed:true）。
+               * 演练模式的安全网不能只覆盖一半平台。
+               */
+              dryRun,
+            });
+        } catch (e) {
+          if (e?.code === 'CAPTION_INCOMPLETE' && !dryRun) {
+            const n = bumpCaptionFail(item.path, e, { platform });
+            console.log(`  ⚠️ 文案没填准（今天第 ${n} 次，连续 ${CAPTION_FAIL_GIVEUP} 次后本条当天停发）`);
+          }
+          throw e;
+        }
         /**
          * 标记文件名必须**按平台区分**（2026-11-15 修的真 bug）。
          *
@@ -293,7 +322,7 @@ export async function publishAll(options = {}) {
           continue;
         }
         if (!fs.existsSync(markerPath)) {
-          markUnconfirmedMarker(item.path, typeof url === 'string' ? url : '', '发布器未写入标记，兜底写为未确认', platform);
+          markUnconfirmedMarker(item.path, typeof url === 'string' ? url : '', '发布器未写入标记，兜底写为未确认', platform, envId);
         }
         let marker = {};
         try { marker = fs.readJsonSync(markerPath); } catch (_) { /* ignore */ }

@@ -168,7 +168,7 @@ function shortDate(v) {
  * @param {object[]} ips    出口体检条目
  * @param {boolean} truncated 是否已经截断（末尾要补标记）
  */
-function composeLines(stats, probs, ips, truncated) {
+function composeLines(stats, probs, ips, truncated, brand = 'XNOW') {
   const s = safeObj(stats);
   const accounts = safeObj(s.accounts);
   const publish = safeObj(s.publish);
@@ -176,7 +176,7 @@ function composeLines(stats, probs, ips, truncated) {
   const collect = safeObj(s.collect);
 
   const lines = [];
-  lines.push(`📊 XNOW 日报 ${shortDate(s.date)}`);
+  lines.push(`📊 ${brand} 日报 ${shortDate(s.date)}`);
   lines.push(`账号 ${count(accounts.total)} 个（在跑 ${count(accounts.active)} / 休息 ${count(accounts.rest)}）`);
   lines.push(`发布 成功 ${count(publish.ok)} 失败 ${count(publish.fail)} 跳过 ${count(publish.skipped)}`);
 
@@ -237,7 +237,7 @@ function composeLines(stats, probs, ips, truncated) {
  * @param {object} [stats]
  * @returns {string}
  */
-export function renderReportText(stats = {}) {
+export function renderReportText(stats = {}, brand = 'XNOW') {
   const s = safeObj(stats);
   const probs = (Array.isArray(s.problems) ? s.problems : [])
     .slice(0, 5)
@@ -252,7 +252,7 @@ export function renderReportText(stats = {}) {
   let e = ips;
   for (;;) {
     const truncated = p.length < probs.length || e.length < ips.length;
-    const text = composeLines(s, p, e, truncated);
+    const text = composeLines(s, p, e, truncated, brand);
     if (text.length <= MAX_TEXT) return text;
     if (e.length) {
       e = e.slice(0, -1);

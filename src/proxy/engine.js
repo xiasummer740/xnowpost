@@ -67,6 +67,34 @@ export function resolveXrayBin({ resourcesPath = '', devRoot = '' } = {}) {
   return '';
 }
 
+/**
+ * 给「独立脚本 / CLI」用的内核定位（2026-12-07 复审第 6 条）。
+ *
+ * 这些脚本自己住在 `resources/app.asar.unpacked/scripts/`（打包后）或
+ * `<项目根>/scripts/`（开发时），所以传进来的 `root` 就是它们算出来的项目根：
+ *   · 打包：root = …\resources\app.asar.unpacked → 上一级 + app.asar.unpacked/bin 命中
+ *   · 开发：root = 项目根 → 落到 resources/bin
+ *
+ * 不要再用 `resolveXrayBin({ resourcesPath: '' })`：打包后它一个候选都命中不了，
+ * 而调用方通常**已经先把旧内核杀掉了**，于是全机器环境的代理一起断（1.13.37 事故）。
+ */
+export function resolveXrayBinForScript(root) {
+  const cands = [
+    path.resolve(root, '..', 'app.asar.unpacked', 'bin', 'xray.exe'), // 打包：resources/app.asar.unpacked/bin
+    path.join(root, 'bin', 'xray.exe'),                               // 打包：unpacked 根下
+    path.join(root, 'resources', 'bin', 'xray.exe'),                  // 开发：项目根/resources/bin
+    path.join(root, '..', 'resources', 'bin', 'xray.exe'),            // 脚本被拷到别处时的兜底
+  ];
+  for (const c of cands) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch (_) {
+      /* 继续找 */
+    }
+  }
+  return '';
+}
+
 export function readNode(dataDir) {
   try {
     const doc = readSecureJson(nodeFile(dataDir), null, { dataDir });
@@ -242,7 +270,10 @@ export function nodeKey(n) {
  * @param {Array} incoming 刚解析出来的节点（host/port/user/pass/raw）
  * @returns {{nodes:Array, added:number, skipped:number}}
  */
-export function mergeNodes(prev = [], incoming = []) {
+export function mergeNodes(prev = [], incoming = [], opts = {}) {
+  // opts.expiresAt：粘贴区「这批到期日」——只落到本次新加进来的节点上，
+  // 已有清单的到期日一个字不动（老板 2026-12-12：加新节点时顺手把到期日带上，别加完再逐条设）
+  const defaultExpiry = normalizeExpiry(opts.expiresAt);
   const list = (Array.isArray(prev) ? prev : [])
     .filter((n) => n && n.host && n.port)
     .map((n) => ({
@@ -274,8 +305,9 @@ export function mergeNodes(prev = [], incoming = []) {
       user: n.user || '',
       pass: n.pass || '',
       raw: n.raw || '',
-      // 新粘进来的节点也可能自带到期日（订阅链接的 expires 注释 / 手动填），别丢
-      expiresAt: normalizeExpiry(n.expiresAt),
+      // 新粘进来的节点也可能自带到期日（订阅链接的 expires 注释 / 手动填），别丢；
+      // 自己没带就用粘贴区填的「这批到期日」
+      expiresAt: normalizeExpiry(n.expiresAt) || defaultExpiry,
     });
   }
   const nodes = list.map((n, i) => ({
@@ -573,8 +605,21 @@ export async function stopEngine() {
 
 /** 重启（换节点、改端口后调用） */
 export async function restartEngine({ dataDir, bin, ports = ENGINE_PORTS, outbound, nodes, slots }) {
+  /**
+   * 2026-12-07 复审 P0（同 1.13.37 事故同型，换了个入口）：
+   * 旧实现无条件 `await stopEngine()` 再 `startEngine()`，而 bin 校验在
+   * `startEngine:409-410` —— bin 为空/失效时内核已经被杀，startEngine 才
+   * 返回 `{ ok:false }`，结果**全机器环境代理一起断**。
+   * 现在：入口先解析内核，拿不到就一个进程都不杀，直接返回失败。
+   */
+  const exe =
+    (bin && fs.existsSync(bin) ? bin : '') ||
+    resolveXrayBin({ resourcesPath: process.resourcesPath || '' });
+  if (!exe) {
+    return { ok: false, message: '找不到代理内核 xray.exe（没有停掉现有内核，代理还在跑）' };
+  }
   await stopEngine();
-  return startEngine({ dataDir, bin, ports, outbound, nodes, slots });
+  return startEngine({ dataDir, bin: exe, ports, outbound, nodes, slots });
 }
 
 export function portListening(port, host = '127.0.0.1', timeout = 1500) {
@@ -675,6 +720,203 @@ export function probeExitIp(port, { host = 'api.ipify.org', timeout = 12000 } = 
       });
     });
   });
+}
+
+// SOCKS5 CONNECT 应答码 → 用户能看懂的一句话（RFC1928 §6）
+const CONNECT_REP = {
+  1: '节点内部一般性失败',
+  2: '节点规则不允许这条连接',
+  3: '节点到目标网络不可达',
+  4: '节点到目标主机不可达',
+  5: '目标主机拒绝连接',
+  6: 'TTL 过期',
+  7: '节点不支持 CONNECT 命令',
+  8: '节点不支持目标地址类型',
+};
+
+/**
+ * 直连一条 SK5 节点体检（2026-12-12 老板：「打开这个页面都要自动测试通不通，不通是什么问题」）。
+ *
+ * 和 probeExitIp 的分工：那条要经过本机 socks 端口，只能测"当前正在用的"出口；
+ * 这条直接跟节点本身握手 —— 清单里每一条都能单独验，用没用都行，**不动内核、不写盘**。
+ *
+ * 失败原因分三类，界面原样显示，用户照这行就能去问卖家：
+ *   认证失败 → 服务器明确拒了用户名/密码（RFC1929 应答码非 0，等于账号没开通或密码不对）
+ *   连不上   → 端口没响应 / 拒绝连接 / 被墙
+ *   出口不通 → 节点活着，但它连不到目标站（CONNECT 码非 0，附码表解释）
+ */
+export function probeNode(node, { host = 'api.ipify.org', port = 80, timeout = 9000 } = {}) {
+  const t0 = Date.now();
+  const nHost = String(node?.host || '');
+  const nPort = Number(node?.port || 0);
+  const nIndex = node && node.index !== undefined ? Number(node.index) : -1;
+  const bad = (detail) =>
+    Promise.resolve({ index: nIndex, ok: false, ip: '', reason: '连不上', detail, ms: Date.now() - t0 });
+  // 端口/地址不合法时 net.connect 是**同步抛** ERR_SOCKET_BAD_PORT，
+  // 上层 await 拿不到结果会整批 reject —— 一条坏数据不能拖死整批 12 条
+  if (!nHost) return bad('这条没有地址');
+  if (!Number.isFinite(nPort) || nPort <= 0 || nPort > 65535) return bad('端口号不合法');
+  return new Promise((resolve) => {
+    let done = false;
+    let buf = Buffer.alloc(0);
+    let stage = 0; // 0 等握手方式 / 1 等认证结果 / 2 等 CONNECT 结果 / 3 等出口 IP
+    let sock = null;
+    try {
+      sock = net.connect({ host: nHost, port: nPort });
+    } catch (e) {
+      return resolve({ index: nIndex, ok: false, ip: '', reason: '连不上', detail: String(e.message || e), ms: Date.now() - t0 });
+    }
+    const fin = (r) => {
+      if (done) return;
+      done = true;
+      try {
+        sock.destroy();
+      } catch (_) {
+        /* 忽略 */
+      }
+      resolve({
+        index: nIndex,
+        ok: !!r.ok,
+        ip: r.ip || '',
+        reason: r.reason || '',
+        detail: r.detail || '',
+        ms: Date.now() - t0,
+      });
+    };
+    sock.setTimeout(timeout);
+    sock.once('timeout', () =>
+      fin({ ok: false, reason: '连不上', detail: `端口 ${nPort} 无响应（${timeout}ms 超时）` }),
+    );
+    sock.once('error', (e) =>
+      fin({
+        ok: false,
+        reason: '连不上',
+        detail:
+          e.code === 'ECONNREFUSED'
+            ? `端口 ${nPort} 拒绝连接`
+            : e.code === 'ENOTFOUND'
+              ? '地址解析不了'
+              : String(e.code || e.message || '连接失败'),
+      }),
+    );
+    sock.once('connect', () => {
+      const needAuth = !!(node?.user || node?.pass);
+      // 同时报两种方式：服务器自己挑，它不认认证也不会因为我们报了就说不行
+      sock.write(needAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
+    });
+    const sendConnect = () => {
+      const h = Buffer.from(host, 'utf8');
+      sock.write(
+        Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, 0x03, h.length]),
+          h,
+          Buffer.from([(port >> 8) & 0xff, port & 0xff]),
+        ]),
+      );
+    };
+    sock.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (stage === 0) {
+        if (buf.length < 2) return;
+        const method = buf[1];
+        buf = buf.subarray(2);
+        if (method === 0x02) {
+          const u = Buffer.from(String(node?.user || ''), 'utf8');
+          const p = Buffer.from(String(node?.pass || ''), 'utf8');
+          sock.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([p.length]), p]));
+          stage = 1;
+          return;
+        }
+        if (method === 0x00) {
+          stage = 2;
+          sendConnect();
+          return;
+        }
+        return fin({
+          ok: false,
+          reason: '握手失败',
+          detail: !needAuth && method === 0xff ? '这条没配账号密码，但节点要求认证' : '节点不接受免认证也不接受账号密码',
+        });
+      }
+      if (stage === 1) {
+        if (buf.length < 2) return;
+        const status = buf[1];
+        buf = buf.subarray(2);
+        if (status !== 0x00) {
+          return fin({
+            ok: false,
+            reason: '认证失败',
+            detail: `节点拒绝了这组用户名/密码（应答码 ${status}）—— 账号没开通或密码不对`,
+          });
+        }
+        stage = 2;
+        sendConnect();
+        return;
+      }
+      if (stage === 2) {
+        if (buf.length < 4) return;
+        const rep = buf[1];
+        if (rep !== 0x00) {
+          return fin({
+            ok: false,
+            reason: '出口不通',
+            detail: CONNECT_REP[rep] || `CONNECT 应答码 ${rep}`,
+          });
+        }
+        stage = 3;
+        buf = Buffer.alloc(0);
+        sock.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        return;
+      }
+      if (buf.length > 16384) buf = buf.subarray(0, 16384);
+      const text = buf.toString('utf8');
+      const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+      if (m) return fin({ ok: true, ip: m[1] });
+      // 故意不拿「收到 \r\n\r\n 就算没回 IP」收尾：响应头和响应体分两次到的健康节点
+      // 会在 4ms 内被判死（复审实测踩到过）。只有对端断开或绝对超时才判负。
+    });
+    // 对端优雅断开也必须给结论 —— 少了这一条，stage 0/1/2 被 FIN 时 Promise 永不 resolve，
+    // 界面就永远卡在「测速中」（复审严重①）
+    sock.once('close', () => {
+      if (done) return;
+      if (stage === 3) return fin({ ok: false, reason: '出口不通', detail: '节点通了但目标站没回 IP 就断了' });
+      return fin({ ok: false, reason: '连不上', detail: '节点没走完握手就把连接断了' });
+    });
+  });
+}
+
+/**
+ * 批量体检：并发跑，但限制在 concurrency 条 —— 54 条一起冲会把节点服务器当扫描打，
+ * 表现就是一批假"认证失败"，比不测更误导人。
+ */
+export async function probeNodes(nodes = [], { concurrency = 8, timeout = 9000, host, port } = {}) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (!list.length) return [];
+  const out = new Array(list.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const i = cursor;
+      cursor += 1;
+      const node = list[i];
+      try {
+        out[i] = await probeNode(node, { host, port, timeout });
+      } catch (e) {
+        // 单条炸了不能把整批 12 条一起带走（复审严重③）
+        out[i] = {
+          index: node && node.index !== undefined ? Number(node.index) : -1,
+          ok: false,
+          ip: '',
+          reason: '连不上',
+          detail: String((e && e.message) || e || '探测异常'),
+          ms: 0,
+        };
+      }
+    }
+  };
+  const workers = Math.max(1, Math.min(Number(concurrency) || 8, list.length));
+  await Promise.all(Array.from({ length: workers }, worker));
+  return out;
 }
 
 /** 界面用的一句话状态 */

@@ -1,4 +1,4 @@
-param(
+﻿param(
   [int]$IntervalSec = 2,
   [int]$ParentPid = 0
 )

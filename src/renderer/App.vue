@@ -21,13 +21,8 @@
   </div>
 
   <div v-else class="app-container x-aurora">
-    <aside class="sidebar">
+    <aside class="sidebar" :style="{ width: sidebarW + 'px' }">
       <div class="logo">
-        <div class="logo-mark">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3v12" /><path d="m7 12 5 5 5-5" /><path d="M4 19h16" />
-          </svg>
-        </div>
         <span class="logo-name">XNOWPost</span>
         <span v-if="isDev" class="dev-badge">DEV</span>
         <span class="ver">v{{ version }}</span>
@@ -37,35 +32,68 @@
         <!-- 三组：每天要用的 / 看结果的 / 一次性设置完的。11 项平铺时找东西靠扫，分组后一眼定位 -->
         <div class="nav-group">
           <span class="nav-group-title">工作台</span>
-          <router-link to="/" class="nav-item" :class="{ active: $route.path === '/' }">
+          <router-link to="/" class="nav-item" @click="jumpTo('/')" :class="{ active: $route.path === '/' || pendingPath === '/' }">
             <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5" /><path d="M5 10v10h14V10" /></svg>
             首页
           </router-link>
-          <router-link to="/accounts" class="nav-item" :class="{ active: $route.path === '/accounts' }">
+          <router-link to="/assistant" class="nav-item" @click="jumpTo('/assistant')" :class="{ active: $route.path === '/assistant' || pendingPath === '/assistant' }">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9z" />
+              <path d="M18 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z" />
+            </svg>
+            AI 助手
+          </router-link>
+          <router-link to="/accounts" class="nav-item" @click="jumpTo('/accounts')" :class="{ active: $route.path === '/accounts' || pendingPath === '/accounts' }">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>
             账号
           </router-link>
-          <router-link to="/accounts-library" class="nav-item" :class="{ active: $route.path === '/accounts-library' }">
+          <router-link to="/accounts-library" class="nav-item" @click="jumpTo('/accounts-library')" :class="{ active: $route.path === '/accounts-library' || pendingPath === '/accounts-library' }">
             <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z" /><path d="M8 4v16M4 8h4M4 12h4M4 16h4" /></svg>
             账号库
           </router-link>
-          <router-link to="/schedule" class="nav-item" :class="{ active: $route.path === '/schedule' }">
+          <!-- 封禁档案：被删死号的用户名/邮箱留档，加号前先查（2026-12-06） -->
+          <router-link to="/archive" class="nav-item" @click="jumpTo('/archive')" :class="{ active: $route.path === '/archive' || pendingPath === '/archive' }">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 3l8 3v6c0 4.5-3.2 7.8-8 9-4.8-1.2-8-4.5-8-9V6z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            封禁档案
+          </router-link>
+          <router-link to="/schedule" class="nav-item" @click="jumpTo('/schedule')" :class="{ active: $route.path === '/schedule' || pendingPath === '/schedule' }">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></svg>
-            定时
+            任务设定
+          </router-link>
+          <!-- 养号设置：搜索词/每号上限/节奏一次配好，省得每个闹钟填一遍（2026-12-10 老板要求） -->
+          <router-link to="/warmup-settings" class="nav-item" @click="jumpTo('/warmup-settings')" :class="{ active: $route.path === '/warmup-settings' || pendingPath === '/warmup-settings' }">
+            <svg viewBox="0 0 24 24">
+              <path d="M4 6h16M4 12h16M4 18h10" />
+              <circle cx="8" cy="6" r="1.6" />
+              <circle cx="15" cy="12" r="1.6" />
+              <circle cx="12" cy="18" r="1.6" />
+            </svg>
+            养号设置
+          </router-link>
+          <!-- 评论词库：养号时说的那些话，预置一份但可改（2026-12-16 老板：「评论内容不要写死预填」） -->
+          <router-link to="/warmup-comments" class="nav-item" @click="jumpTo('/warmup-comments')" :class="{ active: $route.path === '/warmup-comments' || pendingPath === '/warmup-comments' }">
+            <svg viewBox="0 0 24 24">
+              <path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H8l-5 3 1.6-4.6A8.5 8.5 0 1 1 21 11.5z" />
+              <path d="M8 10h8M8 14h5" />
+            </svg>
+            评论词库
           </router-link>
         </div>
 
         <div class="nav-group">
           <span class="nav-group-title">数据</span>
-          <router-link to="/report" class="nav-item" :class="{ active: $route.path === '/report' }">
+          <router-link to="/report" class="nav-item" @click="jumpTo('/report')" :class="{ active: $route.path === '/report' || pendingPath === '/report' }">
             <svg viewBox="0 0 24 24"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2" /></svg>
             日报
           </router-link>
-          <router-link to="/history" class="nav-item" :class="{ active: $route.path === '/history' }">
+          <router-link to="/history" class="nav-item" @click="jumpTo('/history')" :class="{ active: $route.path === '/history' || pendingPath === '/history' }">
             <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg>
             历史
           </router-link>
-          <router-link to="/logs" class="nav-item" :class="{ active: $route.path === '/logs' }">
+          <router-link to="/logs" class="nav-item" @click="jumpTo('/logs')" :class="{ active: $route.path === '/logs' || pendingPath === '/logs' }">
             <svg viewBox="0 0 24 24"><path d="M6 3h9l3 3v15H6z" /><path d="M9 9h6M9 13h6M9 17h4" /></svg>
             日志
           </router-link>
@@ -77,7 +105,8 @@
           <router-link
             to="/envs"
             class="nav-item"
-            :class="{ active: $route.path === '/envs' || $route.path === '/sk5' }"
+            @click="jumpTo('/envs')"
+            :class="{ active: $route.path === '/envs' || $route.path === '/sk5' || pendingPath === '/envs' }"
           >
             <svg viewBox="0 0 24 24">
               <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -85,7 +114,7 @@
             </svg>
             环境
           </router-link>
-          <router-link to="/platforms" class="nav-item" :class="{ active: $route.path === '/platforms' }">
+          <router-link to="/platforms" class="nav-item" @click="jumpTo('/platforms')" :class="{ active: $route.path === '/platforms' || pendingPath === '/platforms' }">
             <svg viewBox="0 0 24 24">
               <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
               <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
@@ -94,19 +123,12 @@
             </svg>
             平台
           </router-link>
-          <router-link to="/config" class="nav-item" :class="{ active: $route.path === '/config' }">
+          <router-link to="/config" class="nav-item" @click="jumpTo('/config')" :class="{ active: $route.path === '/config' || pendingPath === '/config' }">
             <svg viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1 2 2 0 1 1-4 0 1.6 1.6 0 0 0-2.7-1.1l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15a2 2 0 1 1 0-4 1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6a2 2 0 1 1 4 0 1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 11a2 2 0 1 1 0 4z" />
             </svg>
             配置
-          </router-link>
-          <router-link to="/assistant" class="nav-item" :class="{ active: $route.path === '/assistant' }">
-            <svg viewBox="0 0 24 24">
-              <path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9z" />
-              <path d="M18 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z" />
-            </svg>
-            AI 助手
           </router-link>
         </div>
       </nav>
@@ -129,6 +151,8 @@
         </button>
       </div>
     </aside>
+    <!-- 老板：左侧留空太宽 → 拖这条边改宽度，双击恢复默认（2026-12-06） -->
+    <div class="sidebar-resizer" :class="{ dragging: resizing }" @mousedown.prevent="startResize" @dblclick="resetSidebarW" title="拖动调宽度，双击恢复默认"></div>
 
     <main class="content">
       <router-view />
@@ -161,8 +185,8 @@
           <div class="guide-step" :class="{ done: guideStep > 2 }">
             <div class="gs-num">3</div>
             <div class="gs-body">
-              <strong>设置定时闹钟</strong>
-              <p>在定时页设置每天自动产出内容的时间，到点自动运行</p>
+              <strong>设置任务</strong>
+              <p>在任务设定页设置每天自动产出内容的时间，到点自动运行</p>
               <router-link to="/schedule" class="guide-link" @click="closeGuide">去设置 →</router-link>
             </div>
           </div>
@@ -194,10 +218,9 @@
               <span v-if="downloading && downloadProgress < 100" class="downloading-text">下载中 {{ downloadProgress }}%</span>
             </div>
           </div>
-          <div v-else-if="updateChecked && !updateAvailable" class="update-panel update-latest">
-            <p>已是最新版本</p>
-          </div>
-          <div v-else class="update-panel">
+          <!-- 按钮常驻：v1.13.6 之前误拆成互斥分支，一旦显示「已是最新」按钮就消失，用户无法手动重查 -->
+          <div v-else class="update-panel" :class="{ 'update-latest': updateChecked && !updateAvailable }">
+            <p v-if="updateChecked && !updateAvailable">已是最新版本</p>
             <button class="x-mini" @click="doCheck">检查更新</button>
           </div>
         </div>
@@ -209,11 +232,69 @@
 
 <script setup>
 import { useAppStore } from './stores/app.js';
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { version as pkgVersion } from '../../package.json';
 import CommandPalette from './components/CommandPalette.vue';
 
 const store = useAppStore();
+const route = useRoute();
+
+/**
+ * 点击即时反馈（2026-12-06）：路由 resolve 之前 active 类不会变，
+ * 用户看到的就是"点了没反应"。点击时先记下目标路径，高亮立刻跟手，路由一到就清空。
+ */
+const pendingPath = ref('');
+let pendingClearTimer = null;
+function jumpTo(p) {
+  pendingPath.value = p;
+  // 路由没跳成（chunk 取失败等）也要把高亮还回去，否则永远停在别的项上
+  clearTimeout(pendingClearTimer);
+  pendingClearTimer = setTimeout(() => { pendingPath.value = ''; }, 5000);
+}
+watch(() => route.path, () => {
+  clearTimeout(pendingClearTimer);
+  pendingPath.value = '';
+});
+
+/**
+ * 空闲预取 13 个视图 chunk：主进程 UI 线程忙时 file:// 取 chunk 会排队，
+ * 提前取进内存后第一次点就是瞬切。每取一个让出主线程，避免预取拖慢首屏。
+ */
+const PREFETCH_VIEWS = [
+  () => import('./views/Dashboard.vue'),
+  () => import('./views/Accounts.vue'),
+  () => import('./views/AccountsLibrary.vue'),
+  () => import('./views/Archive.vue'),
+  () => import('./views/Platforms.vue'),
+  () => import('./views/BrowserEnvs.vue'),
+  () => import('./views/Sk5.vue'),
+  () => import('./views/Config.vue'),
+  () => import('./views/History.vue'),
+  () => import('./views/Logs.vue'),
+  () => import('./views/Schedule.vue'),
+  () => import('./views/DailyReport.vue'),
+  () => import('./views/Assistant.vue'),
+];
+function prefetchViews() {
+  let i = 0;
+  const next = () => {
+    if (i >= PREFETCH_VIEWS.length) return;
+    try {
+      const p = PREFETCH_VIEWS[i++]();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) { /* 预取失败不影响手动导航 */ }
+    setTimeout(next, 100);
+  };
+  next();
+}
+onMounted(() => {
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(() => prefetchViews(), { timeout: 3000 });
+  } else {
+    setTimeout(prefetchViews, 2000);
+  }
+});
 
 // 命令面板：侧栏那个「快速跳转」按钮和 Ctrl+K 都走这里
 const palette = ref(null);
@@ -230,10 +311,58 @@ function onGlobalKey(e) {
 // 界面就会一直显示上一次构建的旧号（实际发生过：装的是 1.3.2，侧边栏写着 1.3.1）。
 // 所以优先用主进程运行时真实版本 app.getVersion()，它永远等于安装包版本。
 const version = ref(pkgVersion);
+
+/* ── 侧栏宽度可拖拽（2026-12-06 老板：左侧留空太宽，要能自定义） ── */
+const SIDEBAR_KEY = 'xnowpost.sidebarW';
+/**
+ * 最小宽度 180（2026-12-06 修）：原来给 170，而品牌行「XNOWPost + 间距 8 + 版本号标签」
+ * 加侧栏左右 padding 20 实测要 170 出头，170 差一点点 —— 版本号被挤出右边界；
+ * 改成截名字又变成「XNO…」，顾此失彼。左上角那个方块图标也一并去掉了（标题栏已有应用图标），
+ * 省下 32px 后 180 足够名字和版本号都完整显示。
+ */
+const SIDEBAR_MIN = 180;
+const SIDEBAR_MAX = 420;
+const SIDEBAR_DEF = 216;
+const sidebarW = ref(SIDEBAR_DEF);
+const resizing = ref(false);
+try {
+  const saved = Number(localStorage.getItem(SIDEBAR_KEY));
+  if (saved >= SIDEBAR_MIN && saved <= SIDEBAR_MAX) sidebarW.value = saved;
+} catch { /* localStorage 不可用就用默认值 */ }
+
+function startResize(e) {
+  resizing.value = true;
+  const startX = e.clientX;
+  const startW = sidebarW.value;
+  const onMove = (ev) => {
+    const next = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, startW + (ev.clientX - startX)));
+    sidebarW.value = next;
+  };
+  const onUp = () => {
+    resizing.value = false;
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    try { localStorage.setItem(SIDEBAR_KEY, String(sidebarW.value)); } catch { /* 存不了就算了 */ }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+function resetSidebarW() {
+  sidebarW.value = SIDEBAR_DEF;
+  try { localStorage.setItem(SIDEBAR_KEY, String(SIDEBAR_DEF)); } catch { /* 同上 */ }
+}
 onMounted(async () => {
   try {
     const c = await window.xnowpost?.getConfig?.();
-    if (c && c.appVersion) version.value = c.appVersion;
+    /**
+     * 2026-12-13 实测（虚拟机装 1.13.75 仍显示 v1.13.74）：
+     * asar 内 package.json = 1.13.75、exe 的 FileVersion/ProductVersion 都 = 1.13.75，
+     * 但主进程 app.getVersion() 依然报 1.13.74 —— Windows 上它读的不是这两处，
+     * 会滞后一个版本。pkgVersion 是这次打包一起内联进来的，跟安装包同源，更可信。
+     * 所以只在开发态（exe 没版本资源）用主进程版本兜底。
+     */
+    if (isDev.value && c && c.appVersion) version.value = c.appVersion;
   } catch (_) { /* 拿不到就用构建期版本兜底 */ }
 });
 onMounted(() => window.addEventListener('keydown', onGlobalKey, true));
@@ -245,7 +374,15 @@ const isElectron = ref(!!window.xnowpost);
  * 在普通浏览器里打开时会先被遮罩拦住；给一个明确的预览开关，
  * 让「想先看界面」「做界面自动化验收」都能进去，但所有需要 IPC 的按钮保持不可用。
  */
-const previewMode = ref(false);
+const previewMode = ref((() => {
+  // 界面验收工具（xnowopen 引擎）每次 goto 都重建页面，sessionStorage 会丢 ——
+  // 结果走到第二页就撞回遮罩，后面每步都「页面里没有 XXX」。
+  // 用 localStorage：同 origin 跨页面持久；Electron 里 isElectron 为真，这个分支根本不进。
+  try { return localStorage.getItem('xnp:preview') === '1' } catch { return false }
+})());
+watch(previewMode, (v) => {
+  try { localStorage.setItem('xnp:preview', v ? '1' : '0') } catch {}
+});
 const isDev = ref(window.xnowpost?.isDev ?? false);
 function retryCheck() {
   isElectron.value = !!window.xnowpost;
@@ -342,158 +479,179 @@ onMounted(async () => {
 .app-container {
   display: flex;
   height: 100vh;
-  /* 底纹在 theme.css 的 .x-aurora（紫/蓝/青/品红四块光斑 + 慢速漂移） */
   color: var(--text);
   overflow: hidden;
+  background: var(--bg0);
 }
 
-/* ── 侧栏 ── */
+/* ── 侧栏 → macOS 源列表（Sidebar）
+   HIG：侧栏属于导航层，比内容层亮一档；选中项是系统强调色实底 + 白字。
+   浅色下侧栏白、内容区 #F2F2F7；深色下侧栏 #242427、内容区 #1C1C1E —— 这个明暗关系就是苹果。 */
 .sidebar {
-  width: 212px;
-  min-width: 212px;
-  /* 侧栏也吃一层渐变（上紫下青），和极光底纹连成一片 */
-  background:
-    linear-gradient(180deg, rgba(168, 85, 247, 0.16), rgba(59, 130, 246, 0.07) 45%, rgba(20, 184, 166, 0.12)),
-    var(--bg1);
-  border-right: 1px solid rgba(139, 92, 246, 0.28);
+  width: 216px;
+  /* 和 JS 里的 SIDEBAR_MIN 保持一致：低于这个宽度品牌行放不下（名字 + 版本号） */
+  min-width: 180px;
+  max-width: 420px;
+  flex: 0 0 auto;
+  background: var(--bg1);
+  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   padding: 16px 12px;
 }
+/* 侧栏右侧的拖拽条：平时透明，悬停才显形，不占视觉重量 */
+.sidebar-resizer {
+  flex: 0 0 4px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.15s;
+  z-index: 5;
+}
+.sidebar-resizer:hover,
+.sidebar-resizer.dragging {
+  background: var(--brand-fill);
+  opacity: 0.45;
+}
 .logo {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 4px 8px 18px;
-}
-.logo-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  background: var(--brand-grad);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--brand) 35%, transparent);
-  flex: 0 0 28px;
+  gap: 8px;
+  padding: 2px 6px 16px;
+  /* 侧栏宽度下限已提到 180（放得下整行），这里只是兜底：任何极端字体下都不换行不溢出 */
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 .logo-name {
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: 0.2px;
-  /* 品牌名用渐变字（XX-UI 的做法）；渐变不能给正文用，只用在 logo 上 */
-  background: var(--brand-grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
+  font-size: var(--fs-title3);
+  line-height: var(--lh-title3);
+  letter-spacing: var(--tr-title3);
+  font-weight: 600;
+  color: var(--text);
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  /* 名字不收缩：品牌名被截成「XNO…」比溢出更难看。宽度下限已保证放得下 */
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .logo .ver {
-  font-size: 10px;
-  font-weight: 600;
+  font-size: var(--fs-footnote);
+  font-weight: 500;
   color: var(--text-3);
   border: 1px solid var(--stroke-2);
-  padding: 1px 5px;
-  border-radius: 5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  /* 版本号是本轮要确认的东西，任何宽度下都必须完整可见 */
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .dev-badge {
-  font-size: 9.5px;
-  font-weight: 800;
-  background: var(--warn);
-  color: #14181f;
-  padding: 1px 5px;
-  border-radius: 4px;
-  letter-spacing: 0.4px;
-}
-/* 三组导航：组之间留 14px、组内 2px，靠留白分组不靠分割线 */
-nav { display: flex; flex-direction: column; gap: 14px; }
-.nav-group { display: flex; flex-direction: column; gap: 2px; }
-.nav-group-title {
-  font-size: 10.5px;
+  font-size: var(--fs-footnote);
   font-weight: 700;
-  letter-spacing: 0.9px;
+  background: var(--warn);
+  color: var(--background);
+  padding: 0 4px;
+  border-radius: 4px;
+  letter-spacing: 0;
+}
+/* 三组导航：靠组标题 + 留白分组（macOS 源列表的分组方式，不用分割线） */
+nav { display: flex; flex-direction: column; gap: 12px; }
+.nav-group { display: flex; flex-direction: column; gap: 1px; }
+.nav-group-title {
+  font-size: var(--fs-subhead);
+  line-height: var(--lh-subhead);
+  letter-spacing: 0;
+  font-weight: 590;
   color: var(--text-3);
-  padding: 0 10px 3px;
+  padding: 6px 8px 3px;
 }
 .nav-item {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
+  gap: 9px;
+  height: 36px;
+  padding: 0 10px;
   border-radius: var(--r-sm);
   color: var(--text-2);
   text-decoration: none;
-  font-size: 13px;
+  font-size: var(--fs-body);
+  letter-spacing: var(--tr-body);
   position: relative;
-  transition: background 0.16s, color 0.16s;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
+/* 图标中性色 —— 侧栏是导航层，不抢内容区注意力 */
 .nav-item svg {
-  width: 17px;
-  height: 17px;
-  stroke: currentColor;
+  width: 16px;
+  height: 16px;
+  stroke: var(--text-3);
   fill: none;
   stroke-width: 1.7;
-  flex: 0 0 17px;
-  opacity: 0.9;
+  flex: 0 0 16px;
+  transition: stroke var(--dur-1) var(--ease);
 }
-.nav-item:hover { color: var(--text); background: rgba(44, 61, 80, 0.28); }
-/* 选中项：品牌渐变软底 + 左侧渐变竖条（XX-UI 的观感，但压暗到不抢正文） */
+.nav-item:hover { background: var(--surface-2); color: var(--text); }
+.nav-item:hover svg { stroke: var(--text-2); }
+/* 选中项：左侧蓝色竖条 + 浅背景（Linear 风格），不是整块实底 */
 .nav-item.active {
-  background: var(--brand-grad-soft);
-  color: #fff;
-  box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.28);
+  background: var(--brand-soft);
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: none;
 }
+.nav-item.active svg { stroke: var(--brand); }
 .nav-item.active::before {
   content: '';
+  display: block;
   position: absolute;
-  left: -12px;
-  top: 8px;
-  bottom: 8px;
+  left: -8px;
+  top: 50%;
+  transform: translateY(-50%);
   width: 3px;
+  height: 18px;
   border-radius: 0 3px 3px 0;
-  background: var(--brand-grad);
+  background: var(--brand-fill);
 }
-/* 「快速跳转」钉在侧栏底部（替代原来 11 项里找东西的做法） */
+/* 「快速跳转」→ macOS 侧栏底部搜索框的样子（凹槽底、圆角、次要文字） */
 .jump-btn {
   margin-top: auto;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid var(--stroke-2);
+  gap: 6px;
+  height: var(--ctl-h);
+  padding: 0 8px;
+  background: var(--bg3);
+  border: 1px solid var(--stroke);
   border-radius: var(--r-sm);
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: var(--fs-callout);
   font-family: inherit;
   cursor: pointer;
-  transition: background 0.16s, color 0.16s;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
-.jump-btn:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); }
-.jump-btn svg { width: 15px; height: 15px; flex: 0 0 15px; }
+.jump-btn:hover { background: var(--ctl-bg-hover); color: var(--text); }
+.jump-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; flex: 0 0 13px; }
 .jump-btn kbd {
   margin-left: auto;
   font-family: inherit;
-  font-size: 10.5px;
+  font-size: var(--fs-footnote);
   border: 1px solid var(--stroke-2);
   border-radius: 4px;
-  padding: 0 4px;
+  padding: 0 3px;
   color: var(--text-3);
 }
 .sidebar-footer {
-  margin-top: 10px;
-  padding: 10px 8px;
+  margin-top: 8px;
+  padding: 9px 8px 4px;
   border-top: 1px solid var(--stroke);
-  font-size: 12px;
+  font-size: var(--fs-callout);
   color: var(--text-2);
   display: flex;
   align-items: center;
   gap: 7px;
 }
-.foot-text { font-size: 12px; color: var(--text-2); }
+.foot-text { font-size: var(--fs-callout); color: var(--text-2); }
 .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; }
-.status-dot.online { background: var(--ok); box-shadow: 0 0 0 3px rgba(45, 212, 167, 0.14); }
-.status-dot.offline { background: var(--danger); box-shadow: 0 0 0 3px rgba(240, 81, 78, 0.14); }
+.status-dot.online { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent); }
+.status-dot.offline { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 16%, transparent); }
 .about-btn {
   margin-left: auto;
   background: none;
@@ -517,16 +675,18 @@ nav { display: flex; flex-direction: column; gap: 14px; }
 .content {
   flex: 1;
   overflow-y: auto;
-  padding: 22px;
+  /* 老板显示器窄（VM 里只有 1024 宽），表格右边被切掉 → 给一条横向滑条
+     配各个表格自己的 min-width，撑不下就能拖（2026-12-06） */
+  overflow-x: auto;
+  padding: 24px;
   min-width: 0;
 }
 
-/* ── 弹窗 ── */
+/* ── 弹窗（HIG：浮层用 regular 材质 + 窗口级圆角 13） ── */
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(4, 8, 12, 0.66);
-  backdrop-filter: blur(2px);
+  background: rgba(0, 0, 0, 0.62);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -534,82 +694,87 @@ nav { display: flex; flex-direction: column; gap: 14px; }
 }
 .modal-dialog {
   background: var(--bg2);
-  border: 1px solid var(--stroke-2);
-  border-radius: var(--r-md);
-  padding: 22px;
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-lg);
+  padding: 20px;
   width: 380px;
   max-width: 90vw;
   box-shadow: var(--shadow-2);
 }
-.modal-dialog h3 { margin: 0 0 14px; font-size: 15px; font-weight: 640; color: var(--text); }
+.modal-dialog h3 { margin: 0 0 14px; font-size: var(--fs-title3); font-weight: 600; color: var(--text); }
 .about-info { margin-bottom: 14px; }
-.about-version { font-size: 13px; color: var(--text-2); }
+.about-version { font-size: var(--fs-body); color: var(--text-2); }
 .dev-badge-sm {
-  font-size: 10px; font-weight: 700; background: var(--warn); color: #14181f;
-  padding: 1px 5px; border-radius: 4px; vertical-align: middle; margin-left: 4px;
+  font-size: var(--fs-footnote); font-weight: 700; background: var(--warn); color: var(--background);
+  padding: 0 4px; border-radius: 4px; vertical-align: middle; margin-left: 4px;
 }
 .update-panel { margin-top: 12px; padding: 12px; background: var(--bg1); border-radius: var(--r-sm); border: 1px solid var(--stroke); }
-.update-msg { font-size: 13px; color: var(--info); margin: 0 0 8px; font-weight: 600; }
-.update-latest p { margin: 0; font-size: 13px; color: var(--ok); }
+.update-msg { font-size: var(--fs-body); color: var(--info); margin: 0 0 8px; font-weight: 590; }
+.update-latest p { margin: 0; font-size: var(--fs-body); color: var(--ok); }
 .update-actions { display: flex; gap: 8px; align-items: center; }
-.downloading-text { font-size: 12px; color: var(--warn); }
+.downloading-text { font-size: var(--fs-callout); color: var(--warn); }
 .update-progress-bar { height: 4px; background: var(--bg3); border-radius: 2px; margin-bottom: 8px; overflow: hidden; }
-.update-progress-fill { height: 100%; background: var(--brand-grad); border-radius: 2px; transition: width 0.3s; }
+.update-progress-fill { height: 100%; background: var(--brand-grad); border-radius: 2px; transition: width var(--dur-3) var(--ease); }
 .btn-close {
   width: 100%;
-  padding: 8px;
+  height: var(--ctl-h);
   border: 1px solid var(--stroke-2);
   border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  font-size: 13px;
+  background: var(--ctl-bg);
+  color: var(--text);
+  font-size: var(--fs-body);
+  font-family: inherit;
   cursor: pointer;
-  transition: 0.2s;
+  transition: background var(--dur-1) var(--ease);
 }
-.btn-close:hover { background: var(--bg3); color: var(--text); }
+.btn-close:hover { background: var(--ctl-bg-hover); }
+.btn-close:active { background: var(--ctl-bg-active); }
 
 /* ── 新手引导 ── */
 .guide-card {
   background: var(--bg2);
-  border: 1px solid var(--stroke-2);
+  border: 1px solid var(--stroke);
   border-radius: var(--r-lg);
-  padding: 26px;
+  padding: 24px;
   width: 470px;
   max-width: 90vw;
   max-height: 80vh;
   overflow-y: auto;
   box-shadow: var(--shadow-2);
 }
-.guide-card h3 { font-size: 17px; margin: 0 0 18px; color: var(--text); text-align: center; font-weight: 650; }
-.guide-steps { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+.guide-card h3 { font-size: var(--fs-title2); line-height: var(--lh-title2); margin: 0 0 18px; color: var(--text); text-align: center; font-weight: 600; }
+.guide-steps { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
 .guide-step {
   display: flex;
-  gap: 13px;
-  padding: 13px;
+  gap: 12px;
+  padding: 12px;
   border-radius: var(--r-sm);
   background: var(--bg1);
   border: 1px solid var(--stroke);
-  transition: border-color 0.25s, background 0.25s;
+  transition: border-color var(--dur-3) var(--ease), background var(--dur-3) var(--ease);
 }
-.guide-step.done { border-color: rgba(45, 212, 167, 0.35); background: rgba(45, 212, 167, 0.06); }
+.guide-step.done {
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: var(--ok-soft);
+}
 .gs-num {
-  width: 26px; height: 26px; border-radius: 50%;
+  width: 24px; height: 24px; border-radius: 50%;
   background: var(--bg3); color: var(--text-2);
-  font-size: 12.5px; font-weight: 700;
+  font-size: var(--fs-callout); font-weight: 600;
   display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
-.guide-step.done .gs-num { background: var(--ok); color: #06181a; }
+.guide-step.done .gs-num { background: var(--ok); color: var(--background); }
 .gs-body { flex: 1; }
-.gs-body strong { display: block; font-size: 13.5px; color: var(--text); margin-bottom: 3px; font-weight: 600; }
-.gs-body p { font-size: 12px; color: var(--text-3); margin: 0; line-height: 1.5; }
-.guide-link { font-size: 12px; color: var(--brand); font-weight: 600; text-decoration: none; display: inline-block; margin-top: 6px; }
+.gs-body strong { display: block; font-size: var(--fs-body); color: var(--text); margin-bottom: 3px; font-weight: 590; }
+.gs-body p { font-size: var(--fs-callout); color: var(--text-3); margin: 0; line-height: 1.5; }
+.guide-link { font-size: var(--fs-callout); color: var(--brand); font-weight: 590; text-decoration: none; display: inline-block; margin-top: 6px; }
 .guide-link:hover { text-decoration: underline; }
 .guide-footer { display: flex; gap: 10px; justify-content: center; align-items: center; }
 .btn-guide-skip {
-  background: none; border: none; color: var(--text-3);
-  font-size: 13px; cursor: pointer; padding: 8px 14px; border-radius: var(--r-sm);
+  background: none; border: none; color: var(--text-2);
+  font-size: var(--fs-body); font-family: inherit; cursor: pointer; padding: 6px 14px; border-radius: var(--r-sm);
 }
-.btn-guide-skip:hover { color: var(--text-2); background: var(--bg3); }
+.btn-guide-skip:hover { color: var(--text); background: var(--ctl-bg-hover); }
 
 /* ── 非桌面环境遮罩 ── */
 .electron-required {
@@ -617,13 +782,35 @@ nav { display: flex; flex-direction: column; gap: 14px; }
   height: 100vh; background: var(--bg0); color: var(--text);
 }
 /* 「仅预览界面」小按钮：次要样式，别抢「重试检测」的注意力 */
-.er-preview { margin-top: 10px; font-size: 12px; opacity: .8; }
+.er-preview { margin-top: 10px; font-size: var(--fs-callout); opacity: .8; }
 .er-card {
-  text-align: center; padding: 44px; max-width: 420px;
-  background: var(--bg2); border-radius: var(--r-lg); border: 1px solid var(--stroke-2);
+  text-align: center; padding: 40px; max-width: 420px;
+  background: var(--bg2); border-radius: var(--r-lg); border: 1px solid var(--stroke);
 }
 .er-icon { color: var(--text-3); margin-bottom: 14px; display: flex; justify-content: center; }
-.er-card h1 { font-size: 20px; margin: 0 0 10px; font-weight: 650; }
-.er-card p { font-size: 13.5px; color: var(--text-2); margin: 0 0 8px; line-height: 1.6; }
-.er-hint { font-size: 12px; color: var(--text-3); margin-bottom: 18px; }
+.er-card h1 { font-size: var(--fs-title1); line-height: var(--lh-title1); margin: 0 0 10px; font-weight: 600; }
+.er-card p { font-size: var(--fs-body); color: var(--text-2); margin: 0 0 8px; line-height: 1.6; }
+.er-hint { font-size: var(--fs-callout); color: var(--text-3); margin-bottom: 18px; }
+
+/* ───────── 窄窗口适配（2026-12-09）─────────
+   老板经常把窗口缩到最小，而侧栏固定 216px 等于吃掉内容区 1/4，
+   叠加首页两张表被裁（见 Dashboard.vue 的 .runs-scroll），900 宽的窗口基本没法用。
+   注意：.sidebar 的宽度是 :style 内联的（可拖拽、存 localStorage），
+   媒体查询要覆盖内联样式只能用 !important —— 窗口拉宽后自动恢复用户拖的宽度。 */
+@media (max-width: 1000px) {
+  /* ⚠️ min-width 必须一起压：基线的 .sidebar{min-width:180px} 会把 !important 的
+     176 又钳回 180，缩窄等于没写（2026-12-09 复审指出）。 */
+  .sidebar { width: 176px !important; min-width: 140px; padding: 12px 8px; }
+  .content { padding: 14px 12px; }
+  .nav-item { padding-left: 8px; padding-right: 8px; }
+}
+@media (max-width: 820px) {
+  .sidebar { width: 150px !important; min-width: 128px; }
+  .content { padding: 10px 8px; }
+  /* 版本号、快捷键提示在小屏让位给内容；名字 180px 起才放得下，这里缩字号补 */
+  .logo .ver,
+  .jump-btn kbd { display: none; }
+  .logo-name { font-size: 15px; }
+  .nav-group-title { font-size: 10px; }
+}
 </style>

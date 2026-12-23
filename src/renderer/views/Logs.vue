@@ -1,46 +1,60 @@
 <template>
   <div class="logs-page">
-    <div class="header">
-      <h2>📜 运行日志</h2>
-      <div class="header-right">
-        <input type="date" v-model="historyDate" class="date-input" @change="loadHistory" />
-        <button class="btn btn-secondary" @click="switchToLive">🔄 实时</button>
-        <button class="btn btn-secondary" @click="openFolder" title="在资源管理器里打开 %APPDATA%\xnowpost\logs">📂 打开文件夹</button>
-        <button class="btn btn-secondary" @click="clearScreen" title="只清当前屏幕，日志文件不动（保留 30 天）">🧹 清屏</button>
-      </div>
+    <div class="x-head">
+      <h1>运行日志</h1>
+      <span class="x-spacer"></span>
+      <input type="date" v-model="historyDate" class="x-input date-input" @change="loadHistory" />
+      <button class="x-btn" @click="switchToLive">实时</button>
+      <button class="x-btn" @click="openFolder" title="在资源管理器里打开 %APPDATA%\xnowpost\logs">打开文件夹</button>
+      <button class="x-mini" @click="clearScreen" title="只清当前屏幕，日志文件不动（保留 30 天）">清屏</button>
     </div>
 
     <div class="stat-bar">
-      <span v-if="isHistory" class="history-badge">📂 历史日志：{{ historyDate }}</span>
-      <span v-else class="history-badge live">🟢 实时 · 今天（每 5 秒自动刷新）</span>
+      <span v-if="isHistory" class="x-tag brand">历史日志：{{ historyDate }}</span>
+      <span v-else class="x-tag ok">实时 · 今天（每 5 秒自动刷新）</span>
       <span class="stat-text">{{ humanSummary }}</span>
       <span v-if="hiddenByClear > 0" class="cleared-chip" @click="clearedUntil = ''">
-        🧹 已清屏 {{ hiddenByClear }} 行 · 点这里恢复
+        已清屏 {{ hiddenByClear }} 行 · 点这里恢复
       </span>
     </div>
 
+    <!--
+      筛选栏（2026-12-10 重排）：原来 8 个 chip 排两行，而且「原始日志」和「每轮一行」
+      平级并排 —— 普通人第一眼就会去点那个看起来"更详细"的，然后掉进 40 行技术自检里。
+      现在：日常只用得上的（按任务看 / 全部 / 只看失败）在前面，
+      其余筛选收进「更多筛选」，「原始日志」挪到最后并写明"排障用"。
+    -->
     <div class="filter-bar">
       <span
         class="filter-chip mode"
         :class="{ active: viewMode === 'runs' }"
         @click="setViewMode('runs')"
         title="每一轮任务压成一行，点开才看细节"
-      >🧩 每轮一行</span>
+      >按任务看</span>
+      <span class="filter-sep"></span>
       <span
-        class="filter-chip mode"
-        :class="{ active: viewMode === 'flat' }"
-        @click="setViewMode('flat')"
-        title="一行一行看原始日志，排障时才用"
-      >📜 原始日志</span>
-      <span class="filter-sep">｜</span>
-      <span
-        v-for="t in filterTypes"
-        :key="t.key"
         class="filter-chip"
-        :class="{ active: activeFilter === t.key }"
-        @click="activeFilter = t.key"
-      >{{ t.label }}</span>
-      <template v-if="viewMode === 'flat'">
+        :class="{ active: activeFilter === 'all' }"
+        @click="activeFilter = 'all'"
+      >全部</span>
+      <span
+        class="filter-chip"
+        :class="{ active: activeFilter === 'error' }"
+        @click="activeFilter = 'error'"
+      >只看失败</span>
+      <span
+        class="filter-chip more-toggle"
+        :class="{ active: showMoreFilters }"
+        @click="showMoreFilters = !showMoreFilters"
+      >更多筛选</span>
+      <template v-if="showMoreFilters">
+        <span
+          v-for="t in moreFilters"
+          :key="t.key"
+          class="filter-chip"
+          :class="{ active: activeFilter === t.key }"
+          @click="activeFilter = t.key"
+        >{{ t.label }}</span>
         <span class="filter-sep">｜</span>
         <span
           v-for="s in sourceTypes"
@@ -49,33 +63,46 @@
           :class="{ active: activeSource === s.key }"
           @click="activeSource = s.key"
         >{{ s.label }}</span>
-        <span v-if="hiddenCount > 0" class="more-btn" @click="visibleCount += 2000">
-          ⬆️ 还有 {{ hiddenCount }} 行更早的，点这里再显示 2000 行
-        </span>
       </template>
+      <span class="filter-sep"></span>
+      <span
+        class="filter-chip mode flat-toggle"
+        :class="{ active: viewMode === 'flat' }"
+        @click="setViewMode('flat')"
+        title="一行一行看原始日志，排障时才用"
+      >原始日志</span>
+      <span
+        v-if="viewMode === 'flat' && startupHidden > 0"
+        class="more-btn"
+        @click="hideStartup = !hideStartup"
+      >{{ hideStartup ? `已隐藏启动自检 ${startupHidden} 行 · 点这里看` : '重新隐藏启动自检' }}</span>
+      <span v-if="viewMode === 'flat' && hiddenCount > 0" class="more-btn" @click="visibleCount += 2000">
+        还有 {{ hiddenCount }} 行更早的，点这里再显示 2000 行
+      </span>
     </div>
 
     <!-- ===== 按任务分组：一轮一行，点开看细节 ===== -->
-    <div v-if="viewMode === 'runs'" class="log-container" ref="listEl" @scroll.passive="onListScroll">
+    <div v-if="viewMode === 'runs'" class="log-container x-card" ref="listEl" @scroll.passive="onListScroll">
       <div v-for="run in visibleRuns" :key="run.id" class="run">
         <div class="run-hd" :class="run.result" @click="toggleRun(run.id)">
-          <span class="run-caret">{{ expanded[run.id] ? '▾' : '▸' }}</span>
+          <span class="run-caret">{{ isOpen(run) ? '▾' : '▸' }}</span>
           <span class="run-time">{{ shortTime(run.startTime) }}</span>
           <span class="run-title">{{ friendlyTitle(run.title) }}</span>
           <span class="run-result" :class="run.result">{{ resultText(run) }}</span>
           <template v-if="!run.pre">
-            <span v-if="run.durationMs > 0" class="run-meta">用了 {{ humanDuration(run.durationMs) }}</span>
-            <span v-if="showAccounts(run)" class="run-meta">👤 账号 {{ run.accounts.join(',') }}</span>
-            <span v-if="run.envs.length" class="run-meta">🖥 {{ run.envs.join(',') }}</span>
-            <span v-if="run.published" class="run-meta ok">📤 发了 {{ run.published }} 条</span>
-            <span v-if="run.cost" class="run-meta">💰 {{ costText(run.cost) }}</span>
-            <span v-if="run.errors.length" class="run-meta bad">❌ {{ run.errors.length }} 条错误</span>
-            <span v-if="run.warnings.length" class="run-meta warn">⚠️ {{ run.warnings.length }} 条提醒</span>
+            <span v-if="run.open" class="run-meta running">已跑 {{ humanDuration(run.durationMs) }}</span>
+            <span v-else-if="run.durationMs > 0" class="run-meta">用了 {{ humanDuration(run.durationMs) }}</span>
+            <span v-if="showAccounts(run)" class="run-meta">账号 {{ run.accounts.join(',') }}</span>
+            <span v-if="run.envs.length" class="run-meta">环境 {{ run.envs.join(',') }}</span>
+            <span v-if="run.published" class="run-meta ok">发了 {{ run.published }} 条</span>
+            <span v-if="run.cost" class="run-meta">花费 {{ costText(run.cost) }}</span>
+            <span v-if="run.errors.length" class="run-meta bad">{{ run.errors.length }} 条错误</span>
+            <span v-if="run.warnings.length" class="run-meta warn">{{ run.warnings.length }} 条提醒</span>
           </template>
-          <span class="run-count">{{ expanded[run.id] ? run.count + ' 行原始日志' : '' }}</span>
+          <span class="run-count">{{ isOpen(run) ? run.count + ' 行原始日志' : '' }}</span>
         </div>
         <div v-if="run.failReason" class="run-fail">出错原因：{{ run.failReason }}</div>
-        <div v-if="expanded[run.id]" class="run-body">
+        <div v-if="isOpen(run)" class="run-body">
           <div v-for="(log, i) in run.lines" :key="i" class="log-line" :class="log.type">
             <span class="log-time">{{ log.time ? log.time.slice(11) : '' }}</span>
             <span class="log-src" :class="log.source">{{ log.source === 'scheduler' ? '调度' : '应用' }}</span>
@@ -84,21 +111,31 @@
           </div>
         </div>
       </div>
-      <div v-if="visibleRuns.length === 0" class="empty">
-        {{ logs.length === 0 ? '这一天还没有日志（应用没运行过，或者日志已过期清理）' : '没有符合筛选条件的任务 —— 点上面「全部」看回来' }}
+      <div v-if="visibleRuns.length === 0" class="x-empty">
+        <svg viewBox="0 0 24 24">
+          <path d="M6 3h9l3 3v15H6z" />
+          <path d="M9 9h6M9 13h6M9 17h4" />
+        </svg>
+        <span class="x-empty-title">{{ logs.length === 0 ? '这一天还没有日志' : '没有符合筛选条件的任务' }}</span>
+        <span class="x-empty-hint">{{ logs.length === 0 ? '应用没运行过，或者日志已过期清理' : '点上面「全部」看回来' }}</span>
       </div>
     </div>
 
     <!-- ===== 全部行（原始视图） ===== -->
-    <div v-else class="log-container" ref="listEl" @scroll.passive="onListScroll">
+    <div v-else class="log-container x-card" ref="listEl" @scroll.passive="onListScroll">
       <div v-for="(log, i) in filteredLogs" :key="i" class="log-line" :class="log.type">
         <span class="log-time">{{ log.time ? log.time.slice(11) : '' }}</span>
         <span class="log-src" :class="log.source">{{ log.source === 'scheduler' ? '调度' : '应用' }}</span>
         <span class="log-level">{{ levelIcon(log.type) }}</span>
         <span class="log-msg">{{ log.message }}</span>
       </div>
-      <div v-if="filteredLogs.length === 0" class="empty">
-        {{ logs.length === 0 ? '这一天还没有日志（应用没运行过，或者日志已过期清理）' : '没有符合筛选条件的日志 —— 点上面「全部」看回来' }}
+      <div v-if="filteredLogs.length === 0" class="x-empty">
+        <svg viewBox="0 0 24 24">
+          <path d="M6 3h9l3 3v15H6z" />
+          <path d="M9 9h6M9 13h6M9 17h4" />
+        </svg>
+        <span class="x-empty-title">{{ logs.length === 0 ? '这一天还没有日志' : '没有符合筛选条件的日志' }}</span>
+        <span class="x-empty-hint">{{ logs.length === 0 ? '应用没运行过，或者日志已过期清理' : '点上面「全部」看回来' }}</span>
       </div>
     </div>
   </div>
@@ -138,6 +175,9 @@ const sourceTypes = [
 // 默认「按任务分组」：一天 11 轮任务 = 11 行，点开才是细节
 const viewMode = ref('runs');
 const expanded = reactive({});
+// 筛选栏只露两个常用项，其余收进「更多筛选」（8 个 chip 排两行，普通人根本不会去点）
+const showMoreFilters = ref(false);
+const moreFilters = computed(() => filterTypes.filter((t) => t.key !== 'all' && t.key !== 'error'));
 
 /** 全部轮次（在完整日志上分组，不受"最近 2000 行"限制，避免把某一轮切成半截） */
 const allRuns = computed(() => groupLogRuns(baseLogs.value));
@@ -159,7 +199,7 @@ async function setViewMode(mode) {
 }
 
 function resultText(run) {
-  return { success: '✅ 成功', error: '❌ 失败', unknown: '⏸ 结果没确认', muted: '' }[run.result] || '';
+  return { success: '✅ 成功', error: '❌ 失败', unknown: '⏸ 结果没确认', running: '▶️ 进行中', muted: '' }[run.result] || '';
 }
 
 /**
@@ -191,8 +231,14 @@ function shortTime(t) {
 /** 顶部那句「今天到底怎么样」：跑了几轮、几成几败，不看行数 */
 const humanSummary = computed(() => {
   const s = summarizeRuns(allRuns.value);
-  if (!s.total) return '这一天没有跑过定时任务';
+  // 「这一天没有跑过定时任务」这句会骗人：常见情况是今天还没到点（闹钟排着队没触发），
+  // 老板看到会以为软件坏了。有启动记录就说明软件是活的，得说清楚。
+  if (!s.total) {
+    if (s.misc > 0) return '今天还没有任务开跑（下面是软件启动时的自检记录）';
+    return '这一天没有任务';
+  }
   const parts = [`跑了 ${s.total} 轮任务`];
+  if (s.running) parts.push(`▶️ ${s.running} 轮正在跑`);
   if (s.success) parts.push(`✅ ${s.success} 轮成功`);
   if (s.error) parts.push(`❌ ${s.error} 轮失败`);
   if (s.unknown) parts.push(`⏸ ${s.unknown} 轮没等到结果`);
@@ -201,7 +247,7 @@ const humanSummary = computed(() => {
 });
 
 const filteredLogs = computed(() => {
-  let list = baseLogs.value
+  let list = effLogs.value
   if (activeFilter.value !== 'all') list = list.filter(l => l.type === activeFilter.value)
   if (activeSource.value !== 'all') list = list.filter(l => (l.source || 'app') === activeSource.value)
   // 默认只渲染最近 2000 行（一天能写 6000+ 行，全塞进 DOM 会明显卡）；
@@ -210,9 +256,9 @@ const filteredLogs = computed(() => {
 })
 
 const hiddenCount = computed(() => {
-  let total = baseLogs.value.length
-  if (activeFilter.value !== 'all') total = baseLogs.value.filter(l => l.type === activeFilter.value).length
-  if (activeSource.value !== 'all') total = baseLogs.value.filter(l => (l.source || 'app') === activeSource.value).length
+  let total = effLogs.value.length
+  if (activeFilter.value !== 'all') total = effLogs.value.filter(l => l.type === activeFilter.value).length
+  if (activeSource.value !== 'all') total = effLogs.value.filter(l => (l.source || 'app') === activeSource.value).length
   return Math.max(0, total - visibleCount.value)
 })
 
@@ -256,6 +302,46 @@ const baseLogs = computed(() => {
 
 /** 被清屏藏起来的行数（用于「恢复」提示） */
 const hiddenByClear = computed(() => logs.value.length - baseLogs.value.length);
+
+/*
+ * 「启动自检」降噪（2026-12-10 老板：这个页面对普通用户太难懂）。
+ *
+ * 实测一天 40+ 行里，真正有信息量的是那几行任务记录，其余全是软件启动时的自检：
+ * 浏览器内核拉起、ffmpeg 版本号、edge-tts 版本、代理端口、凭据备份……
+ * 这些是排障时要的，不是"今天干了什么"要的。
+ *
+ * 规则刻意保守：
+ *   - 只在**今天真的跑过任务**时才隐藏启动段（否则整天只有启动记录，隐藏完页面一片空白）；
+ *   - 只在原始日志视图生效（分组视图本来就把它们收成一行了）；
+ *   - 随时能点开看回来，日志文件一个字不动。
+ */
+const hideStartup = ref(true)
+const START_RE = /🚀\s*.+?\s*任务开始/
+
+/** 今天有没有真正跑过的任务轮次 */
+const hasTaskRuns = computed(() => allRuns.value.some((r) => !r.pre))
+
+/**
+ * 一组是否展开。启动组特殊：今天**一次任务都没跑**时默认展开 ——
+ * 不然页面只剩一行「应用启动 · 开机配置」，看着像坏了（2026-12-10 老板截图就是这个观感）。
+ */
+function isOpen(run) {
+  return !!expanded[run.id] || (run.pre && !hasTaskRuns.value)
+}
+
+/** 启动段的真实行数（第一个任务开始之前的行） */
+const startupHidden = computed(() => {
+  if (!hideStartup.value) return 0
+  const list = baseLogs.value
+  const i = list.findIndex((l) => START_RE.test(String(l.message || '')))
+  return i > 0 ? i : 0
+})
+
+/** 真正参与筛选/显示的日志（原始视图会剥掉启动自检段） */
+const effLogs = computed(() => {
+  const n = startupHidden.value
+  return n > 0 ? baseLogs.value.slice(n) : baseLogs.value
+})
 
 async function openFolder() {
   try {
@@ -346,102 +432,163 @@ onUnmounted(() => { if (liveTimer) clearInterval(liveTimer) })
 </script>
 
 <style scoped>
-.header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-h2 { font-size: 24px; }
-.btn-secondary { padding: 8px 16px; background: #334155; color: #e2e8f0; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; }
-.btn-secondary:hover { background: #475569; }
-.header-right { display: flex; gap: 8px; align-items: center; }
-.date-input {
-  padding: 6px 10px; border: 1px solid #334155; border-radius: 6px;
-  background: #1e293b; color: #e2e8f0; font-size: 13px; outline: none;
+/* 2026-12-13 重构：日志正文统一等宽（--font-mono）+ 20px 行高；
+   正文只用 --text / --text-2 / --text-3，级别色只用 --ok / --warn / --danger。
+   容器改 .x-card，滚动交给容器自己（不撑破页面）。硬编码颜色 0 hex / 0 rgba。 */
+.logs-page { height: 100%; display: flex; flex-direction: column; min-height: 0; gap: 10px; }
+
+/* ── 顶部日期控件 ────────────────────────────────────────── */
+.date-input { width: 156px; flex: 0 0 auto; height: var(--ctl-h); }
+
+/* ── 状态条 ──────────────────────────────────────────────── */
+.stat-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.stat-text {
+  font-size: var(--fs-callout);
+  color: var(--text-2);
+  min-width: 0;
+  overflow: hidden; text-overflow: ellipsis;
 }
-.date-input:focus { border-color: #f59e0b; }
-.history-badge {
-  font-size: 12px; color: #60a5fa; background: #1e3a5f33; border: 1px solid #2563eb33;
-  padding: 4px 10px; border-radius: 6px; display: inline-block;
-}
-.history-badge.live { color: #22c55e; background: #052e1633; border-color: #22c55e33; }
-.stat-bar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
 .cleared-chip {
-  margin-left: 10px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  display: inline-flex; align-items: center;
+  height: 22px; padding: 0 9px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-subhead);
   color: var(--brand);
   background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cleared-chip:hover { color: var(--brand-hover); }
+
+/* ── 筛选条 ──────────────────────────────────────────────── */
+.filter-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.filter-sep { display: none; }
+.filter-chip {
+  display: inline-flex; align-items: center;
+  height: var(--ctl-h-sm);
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-subhead);
+  line-height: 1;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+              border-color var(--dur-1) var(--ease);
+}
+.filter-chip:hover { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+.filter-chip.active { background: var(--surface-3); color: var(--text); border-color: var(--border-strong); }
+.filter-chip.mode.active {
+  color: var(--brand);
+  background: var(--brand-soft);
+  border-color: var(--brand-line);
+}
+.filter-chip.source.active {
+  color: var(--brand);
+  background: var(--brand-soft);
+  border-color: var(--brand-line);
+}
+/* 「更多筛选」「原始日志」是低频入口：常态虚线，选中才实线 */
+.filter-chip.more-toggle,
+.filter-chip.flat-toggle { border-style: dashed; color: var(--text-3); }
+.filter-chip.more-toggle.active,
+.filter-chip.flat-toggle.active { border-style: solid; }
+.more-btn {
+  display: inline-flex; align-items: center;
+  height: var(--ctl-h-sm); padding: 0 10px;
+  font-size: var(--fs-subhead);
+  color: var(--brand);
+  border: 1px dashed var(--brand-line);
+  border-radius: var(--r-sm);
   cursor: pointer;
 }
-.cleared-chip:hover { filter: brightness(1.1); }
-/* 这一行现在是「今天到底怎么样」的结论，不是行数统计，所以要比辅助文字醒目 */
-.stat-text { font-size: 13px; color: #cbd5e1; }
+.more-btn:hover { background: var(--brand-soft); }
 
-.filter-bar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
-.filter-sep { color: #334155; margin: 0 2px; }
-.filter-chip {
-  padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 600;
-  background: #1e293b; color: #64748b; border: 1px solid #334155;
-  cursor: pointer; transition: all 0.15s; user-select: none;
-}
-.filter-chip:hover { color: #94a3b8; border-color: #475569; }
-.filter-chip.active { background: #334155; color: #f59e0b; border-color: #f59e0b44; }
-.filter-chip.source.active { color: #60a5fa; border-color: #60a5fa44; }
-.filter-chip.mode.active { color: #a78bfa; border-color: #a78bfa44; }
-
-/* ---- 按任务分组 ---- */
-.run { border-bottom: 1px solid #1e293b; }
+/* ── 按任务分组：一轮一行 ───────────────────────────────── */
+.run { border-bottom: 1px solid var(--border); }
+.run:last-child { border-bottom: 0; }
 .run-hd {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  /* 标题行用正文字体（等宽体是给原始日志用的，读起来一股技术味） */
-  padding: 9px 8px; cursor: pointer; font-size: 13.5px;
+  /* 标题行用正文字体（等宽体是给日志正文用的，读起来一股技术味） */
+  padding: 9px 12px;
+  font-size: var(--fs-callout);
+  font-family: var(--font-ui);
+  cursor: pointer;
 }
-.run-hd:hover { background: #1e293b55; }
-.run-caret { color: #64748b; width: 12px; flex: none; }
-.run-time { color: #94a3b8; font-variant-numeric: tabular-nums; }
-.run-title { color: #e2e8f0; font-weight: 600; }
-.run-result { font-weight: 700; }
-.run-result.success { color: #22c55e; }
-.run-result.error { color: #ef4444; }
-.run-result.unknown { color: #f59e0b; }
-.run-result.muted { color: #64748b; }
-.run-meta { color: #64748b; }
-.run-meta.ok { color: #22c55e; }
-.run-meta.bad { color: #ef4444; }
-.run-meta.warn { color: #f59e0b; }
-.run-count { margin-left: auto; color: #475569; }
+.run-hd:hover { background: var(--surface-2); }
+.run-caret { color: var(--text-3); width: 12px; flex: none; }
+.run-time { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.run-title { color: var(--text); font-weight: 600; }
+.run-result { font-weight: 600; font-size: var(--fs-subhead); }
+.run-result.success { color: var(--ok); }
+.run-result.error { color: var(--danger); }
+.run-result.unknown { color: var(--warn); }
+.run-result.muted { color: var(--text-3); }
+.run-meta { color: var(--text-3); font-size: var(--fs-subhead); }
+.run-meta.running { color: var(--ok); font-weight: 600; }
+.run-meta.ok { color: var(--ok); }
+.run-meta.bad { color: var(--danger); }
+.run-meta.warn { color: var(--warn); }
+.run-count { margin-left: auto; color: var(--text-3); font-size: var(--fs-subhead); }
 .run-fail {
-  color: #f87171; font-size: 12px; font-family: monospace;
-  padding: 0 6px 8px 34px; word-break: break-all;
+  color: var(--danger);
+  font-size: var(--fs-subhead);
+  line-height: 20px;
+  font-family: var(--font-mono);
+  padding: 0 12px 8px 34px;
+  word-break: break-all;
 }
-.run-body { border-left: 2px solid #1e293b; margin: 0 0 8px 12px; padding-left: 6px; }
-.more-btn {
-  margin-left: auto; font-size: 12px; color: #60a5fa; cursor: pointer;
-  border: 1px dashed #2563eb55; border-radius: 6px; padding: 3px 10px;
-}
-.more-btn:hover { background: #1e3a5f33; }
+.run-body { border-left: 2px solid var(--border); margin: 0 0 8px 20px; padding-left: 8px; }
 
+/* ── 日志容器：卡片自己滚，不撑破页面 ───────────────────── */
 .log-container {
-  border-radius: 8px; padding: 12px; max-height: calc(100vh - 230px); overflow-y: auto;
+  flex: 1; min-height: 0;
+  overflow: hidden auto;
+  padding: 8px 12px 10px;
   /* 关掉浏览器原生 scroll-anchoring：我们自己在 loadLive 里按高度增量补偿，
      两套同时生效会互相打架（表现成「有时候跳一格」）。 */
   overflow-anchor: none;
-  /* 日志区保持深底（等宽字要看得清），但描边走品牌渐变，和别的卡片是一套 */
-  background:
-    linear-gradient(rgba(10, 16, 27, 0.86), rgba(10, 16, 27, 0.86)) padding-box,
-    linear-gradient(135deg, rgba(168, 85, 247, 0.5), rgba(59, 130, 246, 0.35) 50%, rgba(20, 184, 166, 0.45)) border-box;
-  border: 1px solid transparent;
 }
-.log-line { display: flex; gap: 8px; padding: 3px 0; font-size: 13px; font-family: monospace; border-bottom: 1px solid #1e293b22; }
-.log-time { color: #64748b; min-width: 74px; font-variant-numeric: tabular-nums; }
+
+/* ── 日志正文：等宽 + 20px 行高 ─────────────────────────── */
+.log-line {
+  display: flex; gap: 10px; align-items: baseline;
+  padding: 3px 0;
+  min-height: 20px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-callout);
+  line-height: 20px;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+}
+.log-line:last-child { border-bottom: 0; }
+.log-time {
+  color: var(--text-3);
+  min-width: 74px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
 .log-src {
-  min-width: 34px; text-align: center; font-size: 10px; line-height: 16px;
-  border-radius: 3px; padding: 0 4px; height: 16px; margin-top: 1px;
-  background: #1e293b; color: #64748b; flex: none;
+  min-width: 34px; text-align: center;
+  font-size: var(--fs-footnote); line-height: 16px;
+  border-radius: 3px; padding: 0 4px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  flex: none;
 }
-.log-src.scheduler { background: #1e3a5f; color: #93c5fd; }
-.log-level { min-width: 20px; flex: none; }
-.log-msg { color: #94a3b8; word-break: break-all; }
-.log-line.success .log-msg { color: #22c55e; }
-.log-line.error .log-msg { color: #ef4444; }
-.log-line.warning .log-msg { color: #f59e0b; }
-.empty { padding: 40px; text-align: center; color: #64748b; }
+.log-src.scheduler { background: var(--brand-soft); color: var(--brand); }
+.log-level { min-width: 18px; flex: none; }
+.log-msg { color: var(--text-2); word-break: break-all; }
+.log-line.success .log-msg { color: var(--ok); }
+.log-line.error .log-msg { color: var(--danger); }
+.log-line.warning .log-msg { color: var(--warn); }
+.log-line.info .log-msg { color: var(--text); }
+
+/* x-empty 在滚动容器里给足留白，不贴着边缘 */
+.log-container .x-empty { padding: 48px 12px; }
 </style>

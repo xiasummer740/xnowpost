@@ -5,8 +5,6 @@
     "max_tokens": 4096
   },
   "image": {
-    "width": 1080,
-    "height": 1920,
     "model": "Kwai-Kolors/Kolors",
     "retries": 3,
     "retryDelay": 2000
@@ -50,6 +48,7 @@
     "disableNotification": false
   },
   "dailyLimit": {
+    "_note": "预留：每日上限还没接进调度，改这里当前不生效",
     "videos": 2,
     "posts": 1
   },

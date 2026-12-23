@@ -19,6 +19,7 @@ import {
   scanUnpublished,
   summarizeSkips,
   isDateDirName,
+  envBlockedToday,
 } from '../../src/output-scan.js';
 
 /** 造一个假 output 目录树 */
@@ -65,6 +66,47 @@ test('classifySession：已发布的跳过（含未确认也不许重传）', ()
   assert.equal(classifySession({ ...base, published: {} }).reason, 'published');
   // 坏标记也按已发布处理（保守）
   assert.equal(classifySession({ ...base, published: { __broken: true } }).reason, 'published');
+});
+
+test('classifySession：文案连续 3 次填不准的会话不许再当待发布（2026-12-17 复审 P2）', () => {
+  const base = { files: ['video.mp4', '文案.txt'] };
+  const today = '2026-12-17';
+  assert.equal(classifySession({ ...base, captionFail: { day: today, count: 1 }, today }).action, 'publish', '只失败 1 次还能再试');
+  const hit = classifySession({ ...base, captionFail: { day: today, count: 3 }, today });
+  assert.equal(hit.action, 'skip');
+  assert.equal(hit.reason, 'caption-fail');
+  assert.match(hit.detail, /已停发待人工/);
+  assert.equal(classifySession({ ...base, captionFail: { day: '2026-12-16', count: 3 }, today }).action, 'publish', '昨天的计数不拦今天');
+  // 已发布的优先级更高：发过了就别再提什么停发
+  assert.equal(classifySession({ ...base, published: {}, captionFail: { day: today, count: 3 }, today }).reason, 'published');
+});
+
+test('classifySession：FAILED（自动发布失败）+ 计数满 3 → 判停发，不许退化成「可重试」（复审 P1）', () => {
+  const base = { files: ['video.mp4', '文案.txt'], captionFail: { day: '2026-12-17', count: 3 }, today: '2026-12-17' };
+  // 引擎自动发布失败会写 FAILED{stage:'自动发布'}
+  const r = classifySession({ ...base, failed: { stage: '自动发布' } });
+  assert.equal(r.action, 'skip');
+  assert.equal(r.reason, 'caption-fail');
+  // 但「点过 Post 没确认」优先级最高：已经发出去了，绝不许再提停发/重发
+  assert.equal(classifySession({ ...base, failed: { stage: '自动发布', published: true } }).reason, 'failed-published');
+  // 计数没满时，FAILED 还是按老逻辑重试
+  assert.equal(classifySession({ ...base, captionFail: { day: '2026-12-17', count: 2 }, failed: { stage: '自动发布' } }).reason, 'retry-publish');
+});
+
+test('scanUnpublished：计数满 3 的会话进 skipped、0 进 pending（界面不许显示待发布）', () => {
+  const root = makeTree({
+    '2026-12-17/pm_2000': {
+      '文案.txt': '第一行标题\n正文',
+      'a.mp4': 'x',
+      '.caption-fail.json': JSON.stringify({ day: '2026-12-17', count: 3, reason: '文案填入不准确（254/268 字）' }),
+    },
+  });
+  const r = scanUnpublished({ outputDir: root, today: '2026-12-17' });
+  assert.equal(r.items.length, 0);
+  assert.equal(r.pending.length, 0);
+  assert.equal(r.skipped.length, 1);
+  assert.equal(r.skipped[0].reason, 'caption-fail');
+  assert.match(summarizeSkips(r.skipped), /已停发待人工/);
 });
 
 test('classifySession：合成失败的 mp4 不可信，发布失败的可重试', () => {
@@ -204,4 +246,140 @@ test('.published(note=post-clicked-unconfirmed) 优先于 FAILED → skip unconf
   });
   assert.equal(r.action, 'skip');
   assert.equal(r.reason, 'unconfirmed');
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-21 #26：同一个号只要有一条「点过 Post 未确认」，整号当天暂停
+// 复审 review-26 P0：原判据只看该会话自己的 `.published.env`，而未发布的会话没有标记，
+// 规则对目标场景恒为假 —— 下面第 1 条用例就是照那个漏洞写的。
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('#26：同号有「点过 Post 未确认」→ 该号下一条也不许发（复审 P0）', () => {
+  const today = '2026-12-21';
+  const root = makeTree({
+    [`${today}/am_1000`]: {
+      'video.mp4': 'v',
+      '文案.txt': 'A',
+      '.published': JSON.stringify({ publishedAt: `${today}T02:00:00.000Z`, note: 'post-clicked-unconfirmed', env: 'TK54', confirmed: false }),
+    },
+    [`${today}/am_1100`]: { 'video.mp4': 'v', '文案.txt': 'B' },
+  });
+  // 不传 env：老行为，B 照旧进候选（不能因为加了规则就把没人传 env 的调用方全改了）
+  assert.deepEqual(scanUnpublished({ outputDir: root, today }).items.map((i) => i.title), ['B']);
+  // 传 env=TK54：整号暂停，B 也不许发
+  const r = scanUnpublished({ outputDir: root, today, env: 'TK54' });
+  assert.equal(r.items.length, 0);
+  assert.ok(r.skipped.some((s) => s.reason === 'env-unconfirmed'));
+  assert.match(summarizeSkips(r.skipped), /该号已暂停/);
+  // 别的号不受影响
+  assert.deepEqual(scanUnpublished({ outputDir: root, today, env: 'TK55' }).items.map((i) => i.title), ['B']);
+  // env 大小写/空白不敏感
+  assert.equal(scanUnpublished({ outputDir: root, today, env: ' tk54 ' }).items.length, 0);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('#26：昨天以前的「未确认」不拦今天（跨天自愈）', () => {
+  const root = makeTree({
+    '2026-12-20/am_1000': {
+      'video.mp4': 'v',
+      '文案.txt': 'A',
+      '.published': JSON.stringify({ publishedAt: '2026-12-20T02:00:00.000Z', note: 'post-clicked-unconfirmed', env: 'TK54', confirmed: false }),
+    },
+    '2026-12-21/am_1100': { 'video.mp4': 'v', '文案.txt': 'B' },
+  });
+  const r = scanUnpublished({ outputDir: root, today: '2026-12-21', env: 'TK54' });
+  assert.deepEqual(r.items.map((i) => i.title), ['B']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('#26：Instagram 的 share-clicked-unconfirmed 同样触发整号暂停（复审 P1）', () => {
+  const today = '2026-12-21';
+  const root = makeTree({
+    [`${today}/am_1000`]: {
+      'video.mp4': 'v',
+      '文案.txt': 'A',
+      '.published-instagram.json': JSON.stringify({ publishedAt: `${today}T02:00:00.000Z`, note: 'share-clicked-unconfirmed', env: 'INS04', confirmed: false }),
+    },
+    [`${today}/am_1100`]: { 'video.mp4': 'v', '文案.txt': 'B' },
+  });
+  const r = scanUnpublished({ outputDir: root, today, env: 'INS04', platform: 'instagram' });
+  assert.equal(r.items.length, 0);
+  assert.ok(r.skipped.some((s) => s.reason === 'env-unconfirmed'));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('#26：没有 env 的老标记不触发整号暂停（不误伤历史数据）', () => {
+  const today = '2026-12-21';
+  const root = makeTree({
+    [`${today}/am_1000`]: {
+      'video.mp4': 'v',
+      '文案.txt': 'A',
+      '.published': JSON.stringify({ publishedAt: `${today}T02:00:00.000Z`, note: 'post-clicked-unconfirmed', confirmed: false }),
+    },
+    [`${today}/am_1100`]: { 'video.mp4': 'v', '文案.txt': 'B' },
+  });
+  const r = scanUnpublished({ outputDir: root, today, env: 'TK54' });
+  assert.deepEqual(r.items.map((i) => i.title), ['B']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('#26：整号暂停不吞原有跳过原因（复审 P2 —— 缺文案仍是缺文案）', () => {
+  const today = '2026-12-21';
+  const root = makeTree({
+    // 触发整号暂停的那条
+    [`${today}/am_1000`]: {
+      'video.mp4': 'v',
+      '文案.txt': 'A',
+      '.published': JSON.stringify({ publishedAt: `${today}T02:00:00.000Z`, note: 'post-clicked-unconfirmed', env: 'TK53', confirmed: false }),
+    },
+    // 缺文案：本来就不发，原因必须还是 no-txt
+    [`${today}/am_1100`]: { 'video.mp4': 'v' },
+    // 已发布：原因必须还是 published
+    [`${today}/am_1200`]: {
+      'video.mp4': 'v',
+      '文案.txt': 'C',
+      '.published': JSON.stringify({ publishedAt: `${today}T03:00:00.000Z`, note: 'confirmed-public', env: 'TK53' }),
+    },
+    // 本来能发：才记成 env-unconfirmed
+    [`${today}/am_1300`]: { 'video.mp4': 'v', '文案.txt': 'D' },
+  });
+  const r = scanUnpublished({ outputDir: root, today, env: 'TK53' });
+  assert.deepEqual(r.items.map((i) => i.title), []);
+  const reasonOf = (s) => (r.skipped.find((x) => x.session === s) || {}).reason;
+  assert.equal(reasonOf('am_1100'), 'no-txt', '缺文案不该被改写成 env-unconfirmed');
+  assert.equal(reasonOf('am_1200'), 'published', '已发布不该被改写成 env-unconfirmed');
+  assert.equal(reasonOf('am_1300'), 'env-unconfirmed', '本来能发的才记成整号暂停');
+  // 待发布列表里也不能留被暂停的会话
+  assert.equal(r.pending.some((p) => p.session === 'am_1300'), false);
+  // 日志要能看出是哪个号被暂停（只写「该号」时几十条混在一起没法核对）
+  assert.match((r.skipped.find((x) => x.session === 'am_1300') || {}).detail || '', /TK53/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('#26 复审 P0：CLI 自动发布（不走 scanUnpublished 挑候选）要能单独问到「这个号今天被暂停没」', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-envblocked-'));
+  const day = '2026-12-21';
+  const sess = path.join(root, day, 'am_0100');
+  fs.mkdirSync(sess, { recursive: true });
+  fs.writeFileSync(path.join(sess, '文案.txt'), '随便一个标题\n');
+  fs.writeFileSync(path.join(sess, '.published'), JSON.stringify({
+    publishedAt: `${day}T03:00:00.000Z`,
+    platform: 'tiktok',
+    env: 'TK54',
+    note: 'post-clicked-unconfirmed',
+    confirmed: false,
+  }));
+
+  // 命中：这个号今天有一次点过 Post 没确认 → 自动发布必须先停手
+  assert.equal(envBlockedToday({ outputDir: root, env: 'TK54', platform: 'tiktok', today: day }), true);
+  // 大小写/空白不敏感
+  assert.equal(envBlockedToday({ outputDir: root, env: ' tk54 ', platform: 'tiktok', today: day }), true);
+  // 别的号不受牵连
+  assert.equal(envBlockedToday({ outputDir: root, env: 'TK55', platform: 'tiktok', today: day }), false);
+  // 没给号 → 不拦（宁可放行也别把发布卡死在一个空参数上）
+  assert.equal(envBlockedToday({ outputDir: root, env: '', platform: 'tiktok', today: day }), false);
+  // 目录不存在 → 不拦，且不抛
+  assert.equal(envBlockedToday({ outputDir: path.join(root, '不存在'), env: 'TK54', platform: 'tiktok', today: day }), false);
+
+  fs.rmSync(root, { recursive: true, force: true });
 });

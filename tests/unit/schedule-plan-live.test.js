@@ -180,6 +180,86 @@ test('buildInterruptLine：前缀是调度器同款 [YYYY-MM-DD HH:mm:ss]', () =
   assert.match(line, /（11:58 开始）/, '要带整轮起点');
 });
 
+/**
+ * 2026-12-09 真机：17:13 的「养号 YouTube」17:24 退出码 1 失败，17:25 调度器写了
+ *   `⛔ 定时任务失败 <b>养号 YouTube</b>`
+ * 但 `⛔` 不在 STATUS_HEAD 里 → 这行不算收尾 → 界面从 17:25 起一直挂
+ * 「执行中 · 09:48 开始」（09:48 还是往回跨过好几轮抓到的错误起点）。
+ * 下面三条用今天日志的**原样形状**把这个漏钉住。
+ */
+test('isRoundEndLine：`⛔ 定时任务失败` 是整轮收尾（非批量）', () => {
+  assert.equal(
+    isRoundEndLine('[2026-12-09 17:25:14] ⛔ 定时任务失败 <b>养号 YouTube</b>', '养号 YouTube'),
+    true,
+  );
+  assert.equal(
+    isRoundEndLine('[2026-12-09 17:25:14] ⏱️ 定时任务<b>未确认</b>（按失败处理） <b>养号 YouTube</b>', '养号 YouTube'),
+    true,
+    '超时终态那行 label 在花括号外面，也要认',
+  );
+});
+
+test('isRoundEndLine：`⛔ 定时任务失败` 批量轮也算收尾', () => {
+  // 批量轮原先在 isBatchStartLabel 就 return false，导致批量失败永远挂在执行中
+  assert.equal(
+    isRoundEndLine('[2026-12-09 04:30:11] ⛔ 定时任务失败 <b>批量·TK（01,03,04,06）</b>', '批量 · 账号 03（3/4）'),
+    true,
+  );
+});
+
+test('isRoundEndLine：引擎里的 ⛔ 不是轮次收尾', () => {
+  assert.equal(isRoundEndLine('[2026-12-09 12:00:00] ⛔ 这些号平台侧已封禁/需验证，本轮养号剔除：01(已封禁)', '养号'), false);
+  assert.equal(isRoundEndLine('[2026-12-09 12:00:00] ⛔ 触发风控（captcha）：不重试，已交给人工/熔断', '养号'), false);
+  assert.equal(isRoundEndLine('[2026-12-09 12:00:00] ⛔ 已经有一个调度器在跑（pid 123）—— 本进程退出', '养号'), false);
+  // 2026-12-09 复审（deepseek-v4-pro）抓到的误吞源：抢锁失败写的是
+  //   `⛔ 定时任务（PID 1234，始于 …） 占着锁超过 20 分钟 —— 本轮跳过，不重复跑`
+  // 也以「⛔ 定时任务」开头。它出现在**别的任务正在跑**的 🚀 之后，
+  // 若被当成收尾就等于把正在跑的轮次判成"没在跑"，所以必须排除。
+  assert.equal(
+    isRoundEndLine(
+      '[2026-12-09 17:20:00] ⛔ 定时任务（PID 4120，始于 2026-12-09T09:20:00.000Z） 占着锁超过 20 分钟 —— 本轮跳过，不重复跑',
+      '养号 YouTube',
+    ),
+    false,
+    '锁等待放弃不是整轮收尾（原文 src/scheduler.js:1032 + src/run-lock.js:219）',
+  );
+  // 「别的任务在跑」那条也一样，不能因为以 ⛔ 定时任务 开头就认
+  assert.equal(
+    isRoundEndLine('[2026-12-09 17:21:00] ⛔ 定时任务（PID 4120，始于 …） 占着锁超过 20 分钟 —— 本轮跳过，不重复跑', '养号'),
+    false,
+  );
+});
+
+test('detectRunningRound：别处抢锁失败的 ⛔ 行不许把正在跑的轮次判成已结束', () => {
+  // 真实形态：07:00 的养号正在跑，07:05 另一个闹钟抢锁失败，写了「⛔ 定时任务（PID…）占着锁…」
+  const lines = [
+    T('07:00:00', '🚀 养号 YouTube 任务开始（超时预算 2700s）'),
+    T('07:05:00', '⛔ 定时任务（PID 9001，始于 2026-12-09T23:00:00.000Z） 占着锁超过 20 分钟 —— 本轮跳过，不重复跑'),
+  ];
+  const r = detectRunningRound(lines);
+  assert.ok(r, '07:00 那轮还在跑，界面必须显示执行中');
+  assert.equal(r.at, '07:00');
+  assert.equal(r.label, '养号 YouTube');
+});
+
+test('detectRunningRound：今天真实日志尾部（17:13 养号 YouTube 已 ⛔ 收尾）→ 不再显示执行中', () => {
+  const lines = [
+    T('09:48:00', '🚀 验证·养号单号 09:48 任务开始（超时预算 2700s）'),
+    T('10:04:00', '🚀 验证·养号② 10:04 任务开始（超时预算 2700s）'),
+    T('12:38:21', '🚀 养号 TK 1/4（01-04） 任务开始（超时预算 19380s）'),
+    T('16:21:17', '🚀 养号 Instagram 任务开始（超时预算 6180s）'),
+    T('17:13:13', '🚀 养号 YouTube 任务开始（超时预算 2700s）'),
+    T('17:23:50', '❌ YT01 养号失败：TimeoutError: Page.goto: Timeout 30000ms exceeded.'),
+    T('17:24:21', '❌ 养号 YouTube 第1次失败: 退出码 1'),
+    T('17:25:14', '⛔ 定时任务失败 <b>养号 YouTube</b>'),
+    T('19:56:41', '🔒 今天已跑过的闹钟 12 个，已登记（同日重复触发会被跳过）'),
+  ];
+  assert.equal(detectRunningRound(lines), null, '已彻底失败收尾，界面不许再挂「执行中」');
+
+  // 去掉那行 TERMINAL 行 → 必须仍然判为执行中（证明是那一行收的尾）
+  assert.ok(detectRunningRound(lines.filter((l) => !/⛔ 定时任务失败/.test(l))), '没有 ⛔ 行时仍应显示执行中');
+});
+
 test('buildInterruptLine：写出的行被 isRoundEndLine 认成整轮收尾（批量轮也一样）', () => {
   const line = buildInterruptLine({
     label: '批量 · 账号 07（7/11）',

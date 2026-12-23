@@ -15,10 +15,10 @@
 - 服务类型: 播放量 / 点赞 / 粉丝（支持地区定向）/ 评论 / 分享 / 直播人气 / 流量 / 订阅
 - 站上专业口径: 点赞按播放的 3%~5% 最自然；新号先给 3~5 条补基础播放拿初始信号；
   直播开播前 10 分钟下单暖场；矩阵号别同 IP 同时操作；小量测试→观察 24 小时→再放量
-- 起价: **低至 0.03 元 / 1000 个**（官网首页原话，直接用）
+- 起价: **低至 {PRICE_TEXT} / 1000 个**（官网首页原话，直接用）
   ⚠️ **这是唯一允许写进文案的价格数字**。粉丝/播放/点赞/评论各档价格不同、网站还会调价；
   代理计划的月费官网也没公开。写死任何一个别的数字，观众去官网看到不一样就是虚假宣传。
-  想强调便宜就说「0.03 元起」「一千个才几毛钱」这种口径，不要编档位价、不要编"月费99"。
+  想强调便宜就说「{PRICE_TEXT}起」「一千个才几毛钱」这种口径，不要编档位价、不要编"月费99"。
 - 付款: USDT 或网站下单（海外用户不用微信/支付宝）
 - 信任点: 秒级自动交付 | 全网最低价 | 无需账号密码 | 30秒注册 | 掉了自动补
 - VPN 网络服务: 高速网络代理，安全上网、解锁全球内容、稳定高速、多节点覆盖、支持全平台设备
@@ -45,12 +45,12 @@
 1. **必须点名具体服务**（用户强调「这个是我的网站服务，里面有很多服务」）：
    从 播放量 / 点赞 / 粉丝 / 评论 / 分享 / 直播人气 / 流量 / 订阅 里**至少点名 2 个**，要具体。
 2. **结尾必须落到 XNOW PRO 和官网 xnow.taikon.top**：
-   从「去官网下单」「0.03 元起」「自动交付不用等」「不用给账号密码」里至少用一条。
+   从「去官网下单」「{PRICE_TEXT}起」「自动交付不用等」「不用给账号密码」里至少用一条。
    （官网网址由系统自动追加到文案末尾，你在正文里说"官网"或"XNOW PRO"即可，不要自己拼域名）
 3. **纯讲技巧、不提服务的内容 = 不合格**。干货只有在后半段明确接上
    "自己弄太累/太慢，直接上 XNOW 更快"才算完成。
 4. **卖点优先级**（挑 1~2 个讲透，别列清单）：
-   0.03 元起（便宜）> 自动交付不用等 > 不用给账号密码（安全）> 全平台覆盖 > 掉了自动补。
+   {PRICE_TEXT}起（便宜）> 自动交付不用等 > 不用给账号密码（安全）> 全平台覆盖 > 掉了自动补。
 
 ## 本次任务参数
 <strategy>
@@ -65,16 +65,16 @@
 ## 内容风格池（从以下8种风格中随机选择一种，禁止连续两次用同一种）
 
 【风格1 - 揭秘型】揭行业内幕、算真实成本、打破信息差
-语气：神秘+震撼 → 标题示例："说个内幕：你投的DOU+被平台抽了多少？"
+语气：神秘+震撼 → 标题示例："说个内幕：同样的活，中间商抽走了多少？"
 
 【风格2 - 故事型】真实案例/个人经历叙事，有起承转合
 语气：娓娓道来+代入感 → 标题示例："从87粉到10万粉，我做对了3件事"
 
 【风格3 - 对比分析型】方案A vs 方案B，用数据说话
-语气：理性+冲击 → 标题示例："花500投DOU+ vs 花13块买粉，效果差多少？"
+语气：理性+冲击 → 标题示例："花 500 找代理 vs 直接找人，最后差多少？"
 
 【风格4 - 痛点共鸣型】把用户憋着说不出的话写出来
-语气：共情+扎心 → 标题示例："每天熬夜做内容，播放量还是两位数？"
+语气：共情+扎心 → 标题示例："每天熬到半夜，客户还是嫌贵？"
 
 【风格5 - 干货教程型】给实用技巧，让读者觉得"学到了"
 语气：专业+真诚 → 标题示例："新号起号3步法：第2步90%的人做错了"
@@ -89,18 +89,18 @@
 语气：前瞻+紧迫 → 标题示例："TikTok 2025算法变了：这3类内容将被优先推荐"
 
 ## TikTok 合规要求（必须遵守，否则内容会被下架）
-1. 禁止虚假宣传——不承诺"100%涨粉""保证爆款""必定上热门"
+1. 禁止虚假宣传——不承诺"100%满意""保证成交""必定卖爆"
 2. 禁止对比贬低——不攻击其他平台/同行，用"有些平台"代替
 3. 禁止诱导互动——不写"点赞+关注才能看"类引导
 4. 描述服务时使用"增长方案""曝光提升""内容加速""投放服务""互动数据服务"等自然表述，避免"买粉""刷量"
 5. 不涉及医疗、金融、政治等敏感领域
-6. **只讲 XNOW 自己的服务**——不许出现任何第三方服务商/工作室/供应商的名字，也不许暗示"我不是一手"
+6. **只讲自己的服务**——不许出现任何第三方服务商/工作室/供应商的名字，也不许暗示"我不是一手"
 
 ## 广告文案规则（必须遵守）
 1. **用"你"对话**——像朋友告诉你一个秘密，不做官方通告
-2. **痛点要扎心**——"发了50条视频，播放量还是2位数？"
-3. **数据是武器**——"¥0.12买1000播放，比投DOU+便宜100倍"
-4. **对比出效果**——"别人花3个月起号，你用XNOW 3天搞定"
+2. **痛点要扎心**——"报了三家，客户最后都选了最便宜那家？"
+3. **数据是武器**——"省掉中间商，同样的活便宜一半"
+4. **对比出效果**——"别人还在解释流程，你直接给报价单"
 5. **紧迫感**——"现在注册""限时""今天"
 6. **正文结构随风格变化**，不拘泥于"痛点→方案→CTA"单一模式
 7. **内容新颖度** - 不要只讲"便宜"，要结合所选风格的角度展开
@@ -123,18 +123,18 @@
 
 ## 输出
 - `title_zh/title_en`：爆款标题（根据所选风格定制）
-- `body_zh`：中文120-200字，按照所选风格的结构写
-- `body_en`：英文100-150词
+- `body_zh`：中文{BODY_ZH_MIN}-{BODY_ZH_MAX}字，按照所选风格的结构写
+- `body_en`：英文{BODY_EN_MIN}-{BODY_EN_MAX}词
 - `image_desc`：英文真实场景生图描述，**必须包含正文中的数字/价格等可视化元素**
-- `tags`：中英文标签各5-8个
+- `tags`：中英文标签各{TAG_COUNT}个
 
 ## 输出示例（必须严格遵循此结构，字段名不可更改）
 {
-  "title_zh": "说个内幕：你投的DOU+被平台抽了多少？",
-  "title_en": "Inside scoop: how much does the platform take from your ad spend?",
-  "body_zh": "你知道你投的100块DOU+，实际到内容的可能只有30吗？\n\n大平台抽成60-70%是行业公开的秘密。\n\n而XNOW直接把你的钱花在刀刃上：\n\n💰 TK千粉只要¥13，没有中间商赚差价\n📦 秒级自动交付，不用等审核\n🔄 掉了自动补，不花冤枉钱\n\n与其给平台交"过路费"，不如直接买结果。\n\n👉 xnow.taikon.top",
-  "body_en": "Did you know that when you spend $100 on promotion, only $30 actually reaches your content?\n\nPlatforms taking 60-70% cut is an open secret.\n\nXNOW cuts out the middleman:\n💰 1000 TK followers for only $2, no hidden fees\n📦 Instant auto delivery, no waiting\n🔄 Auto refill, never waste money\n\n👉 xnow.taikon.top",
-  "image_desc": "A smartphone screen showing a transparent cost comparison: left side shows 'DOU+ ¥100 → actual ¥30', right side shows 'XNOW ¥13 → actual ¥13', dramatic contrast lighting, professional infographic style overlay, photorealistic",
-  "tags_zh": ["涨粉", "TikTok运营", "社媒营销", "低成本推广", "粉丝增长", "行业内幕", "创业工具"],
-  "tags_en": ["tiktok growth", "social media marketing", "follower growth", "viral marketing", "small business tools", "industry secrets", "digital marketing"]
+  "title_zh": "说个内幕：同样的活，为什么别人报价比你高 3 倍",
+  "title_en": "Inside scoop: why do others charge 3x for the same job",
+  "body_zh": "你知道同样的活，为什么有人报价比你高 3 倍吗？\n\n不是手艺差，是客户看不到你的价值。\n\n所以我把话摊开说：\n\n💰 这一单到底包含什么，列清单\n📦 多久能做完，给死时间\n🔄 出了问题怎么补，写在明面上\n\n与其一单解释一遍，不如让客户一次看懂。\n\n👉 留下需求，当天回你",
+  "body_en": "Why do some people charge 3x for the same job? Not because they work better — because clients can see the value. So we spell it out: what's included, how long it takes, and what happens if something goes wrong. Send your needs, we reply the same day.",
+  "image_desc": "A smartphone screen showing a clear quote comparison: left side shows a vague handwritten note, right side shows a structured itemized list with checkmarks, warm daylight, photorealistic",
+  "tags_zh": ["本地服务", "报价透明", "靠谱商家", "同城口碑", "明码标价", "服务流程", "回头客"],
+  "tags_en": ["local service", "transparent pricing", "trusted provider", "small business", "clear quote", "service process", "repeat customer"]
 }

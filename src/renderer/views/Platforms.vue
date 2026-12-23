@@ -3,7 +3,7 @@
     <div class="x-head">
       <h1>平台</h1>
       <span class="x-sub">
-        一个平台一张卡：能采什么、能不能自动发、还差什么，都写在这。
+        {{ platformCards.length }} 个平台
       </span>
       <span class="x-spacer"></span>
       <button class="x-btn ghost" :disabled="loading" @click="reload">
@@ -12,37 +12,34 @@
       </button>
     </div>
 
-    <!-- 平台卡矩阵：所有已注册平台都画出来（没账号的也画，否则用户不知道有这个平台） -->
+    <!-- 平台清单：所有已注册平台都画出来（没账号的也画，否则用户不知道有这个平台） -->
     <div class="pl-grid">
       <button
         v-for="p in platformCards"
         :key="p.key"
+        type="button"
         class="pl-card"
         :class="{ active: active === p.key, empty: !p.accounts }"
         @click="active = p.key"
       >
-        <span class="pl-emoji" :style="{ background: softBg(p.color) }">{{ p.emoji }}</span>
-        <span class="pl-main">
-          <span class="pl-name">
-            {{ p.name }}
-            <span v-if="p.accounts" class="pl-count">{{ p.accounts }} 个号</span>
-            <span v-else class="pl-count none">还没有号</span>
-          </span>
-          <span class="pl-caps">
-            <span
-              v-for="c in capKeys" :key="c"
-              class="cap" :class="p.caps[c] ? 'on' : 'off'"
-              :title="p.caps[c] ? CAP_LABELS[c].on : CAP_LABELS[c].off"
-            >{{ p.caps[c] ? '✓' : '✕' }} {{ shortCap[c] }}</span>
-          </span>
+        <span class="pl-top">
+          <span class="x-tag pill" :class="active === p.key ? 'brand' : 'mute'">{{ p.name }}</span>
+          <span v-if="p.accounts" class="pl-count">{{ p.accounts }} 个号</span>
+          <span v-else class="pl-count none">还没有号</span>
+        </span>
+        <span class="pl-caps">
+          <span
+            v-for="c in capKeys" :key="c"
+            class="cap" :class="p.caps[c] ? 'on' : 'off'"
+            :title="p.caps[c] ? CAP_LABELS[c].on : CAP_LABELS[c].off"
+          >{{ p.caps[c] ? '✓' : '✕' }} {{ shortCap[c] }}</span>
         </span>
       </button>
     </div>
 
     <!-- ===== 选中平台的工作台 ===== -->
     <div v-if="cur" class="x-card work">
-      <div class="x-card-head">
-        <span class="x-ic" :style="{ color: cur.color }">{{ cur.emoji }}</span>
+      <header class="x-card-head">
         <h2>{{ cur.name }}</h2>
         <span class="x-hint">{{ capsSummary(cur.key) }}</span>
         <span class="x-spacer"></span>
@@ -58,8 +55,8 @@
           <svg viewBox="0 0 24 24"><path d="M12 3v10" /><path d="m8 9 4 4 4-4" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
           {{ running ? '采集中…' : `采集这 ${curAccountNames.length} 个号` }}
         </button>
-        <button v-if="running" class="x-btn ghost danger" @click="stopCollect">取消</button>
-      </div>
+        <button v-if="running" class="x-btn danger" @click="stopCollect">取消</button>
+      </header>
 
       <div class="x-card-body">
         <p v-if="msg" class="pl-msg" :class="msgKind">{{ msg }}</p>
@@ -73,66 +70,89 @@
           </div>
         </div>
 
-        <!-- 发布演练：新接通的平台（尤其 Ins，选择器还没在真号上校准过）先走一遍演练，
-             它真的会把浏览器开起来、上传、填文案，走到「点发布」之前停下 —— 什么都不发。 -->
+        <!-- 发布演练：走到「点发布」之前停下，什么都不发 -->
         <div v-if="cur.caps.publish && curAccounts.length" class="pub-bar">
           <button class="x-mini hi" :disabled="dryRunning || running" @click="runDryPublish"
                   :title="'用 ' + (dryTargetLabel || '这个平台的号') + ' 走一遍完整发布流程，但不点最后那下'">
-            {{ dryRunning ? '演练中…' : '🧪 演练发布（不真发）' }}
+            {{ dryRunning ? '演练中…' : '演练发布（不真发）' }}
           </button>
           <span class="pub-hint">
-            会开环境、上传、填文案，走到「点发布」之前停下。第一次用新平台先点这个 ——
-            流程通了再真发；卡住会在「日志」页写明卡在哪一步、当时页面上有哪些按钮。
+            会开环境、上传、填文案，走到「点发布」前停下；卡住会在「日志」页写明卡在哪一步。
           </span>
         </div>
         <p v-if="dryMsg" class="pl-msg" :class="dryKind">{{ dryMsg }}</p>
 
-        <!-- 账号表：这个平台的号 + 今天的采集结果 -->
-        <!-- 2026-12-01 审查 P0-3：加号必须**常驻**。老实现只在「这个平台 0 个号」时才给按钮，
-             想加第 2 个号时界面上找不到入口 —— 「随时加号」这条路直接断了。 -->
+        <!-- 加号常驻：有号的时候也要能继续加 -->
         <div v-if="curAccounts.length" class="add-bar">
-          <button class="x-btn primary pe-add-btn" :disabled="adding || !nextEnvName" @click="addAccount()">
+          <button class="x-btn" :disabled="adding || !nextEnvName" @click="addAccount()">
             {{ adding ? '正在新建环境…' : `+ 加号：新建 ${nextEnvName} 并绑到 ${cur.name}` }}
           </button>
           <span class="add-hint">
-            从 SK5 台账挑一条空闲出口建环境（没有空闲 SK5 会直接拦下，不会让两个号共用出口）。
-            建好后去「账号」页点「登录」。
+            挑一条空闲 SK5 出口建环境（没有空闲会拦下），建好后去「账号」页点「登录」。
           </span>
         </div>
-        <div v-if="curAccounts.length" class="acc-list">
-          <div class="acc-row head">
-            <span>账号</span><span>环境</span><span>用户名</span><span>登录态</span>
-            <span class="num">粉丝</span><span class="num">今日</span><span></span>
-          </div>
-          <div v-for="a in displayRows" :key="a.env" class="acc-row">
-            <span class="mono">{{ a.accountName || '—' }}</span>
-            <span class="mono">{{ a.env }}</span>
-            <span class="mono">{{ a.username ? '@' + a.username.replace(/^@/, '') : '—' }}</span>
-            <span>
-              <i class="x-dot" :class="a.loggedIn ? 'ok' : 'warn'"></i>
-              {{ a.running ? '运行中' : a.loggedIn ? '已登录' : (a.exists ? '需登录' : '环境不存在') }}
-            </span>
-            <span class="num">{{ a.today.followers ?? '—' }}</span>
-            <span class="num" :title="a.todayHint">
-              <template v-if="a.today.count">{{ a.today.count }} 项</template>
-              <span v-else class="muted">没采到</span>
-            </span>
-            <span class="ops">
-              <button
-                class="x-mini"
-                :disabled="running || !a.exists"
-                :title="a.exists ? `只采 ${a.accountName || a.env} 这一个号` : '这个号没有对应的指纹环境，先去「环境」建一个'"
-                @click="collectOne(a)"
-              >{{ picking === a.env ? '采集中…' : '采集' }}</button>
-            </span>
-          </div>
+
+        <!-- 账号表：这个平台的号 + 今天的采集结果 -->
+        <div v-if="curAccounts.length" class="acc-table">
+          <table>
+            <thead>
+              <tr>
+                <th>账号</th>
+                <th>环境</th>
+                <th>用户名</th>
+                <th>登录态</th>
+                <th class="num">粉丝</th>
+                <th class="num">今日</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="a in displayRows" :key="a.env">
+                <td class="mono">{{ envNameOf(a) || '—' }}</td>
+                <td class="mono">{{ a.env }}</td>
+                <td class="mono">{{ a.username ? '@' + a.username.replace(/^@/, '') : '—' }}</td>
+                <td
+                  :title="a.accountState === 'suspended'
+                    ? '平台已停用这个号 —— 定时任务会自动跳过'
+                    : a.accountState === 'challenge' ? '平台要求人工验证，进「环境」启动后过人机验证' : ''"
+                >
+                  <span class="stat">
+                    <i class="x-dot" :class="a.accountState === 'suspended' ? 'err' : a.accountState === 'challenge' ? 'warn' : (a.loggedIn ? 'ok' : 'warn')"></i>
+                    {{ a.accountState === 'suspended' ? '已停用'
+                      : a.accountState === 'challenge' ? '要验证'
+                      : (a.running ? '运行中' : a.loggedIn ? '已登录' : (a.exists ? '需登录' : '环境不存在')) }}
+                  </span>
+                </td>
+                <td class="num">{{ a.today.followers ?? '—' }}</td>
+                <td class="num" :title="a.todayHint">
+                  <template v-if="a.today.count">{{ a.today.count }} 项</template>
+                  <span v-else class="muted">没采到</span>
+                </td>
+                <td class="ops">
+                  <button
+                    class="x-mini"
+                    :disabled="running || !a.exists"
+                    :title="a.exists ? `只采 ${envNameOf(a) || a.env} 这一个号` : '这个号没有对应的指纹环境，先去「环境」建一个'"
+                    @click="collectOne(a)"
+                  >{{ picking === a.env ? '采集中…' : '采集' }}</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
-        <!-- 没账号：**先给一键添加**，手工步骤收进折叠里 -->
+        <!-- 没账号：先给一键添加，手工步骤收进折叠里 -->
         <div v-else class="pl-empty">
-          <p class="pe-title">这个平台还没有账号</p>
+          <div class="x-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="8" r="3.5" />
+              <path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" />
+            </svg>
+            <span class="x-empty-title">这个平台还没有账号</span>
+            <span class="x-empty-hint">点下面按钮建环境并绑到平台</span>
+          </div>
 
-          <!-- 一键添加（2026-11-15）：自动建环境 + 分配独立端口 + 绑平台 -->
+          <!-- 一键添加：自动建环境 + 分配独立端口 + 绑平台 -->
           <div class="pe-add">
             <button
               class="x-btn primary pe-add-btn"
@@ -142,11 +162,9 @@
               {{ adding ? '正在新建环境…' : `一键添加 ${nextEnvName} 并新建环境` }}
             </button>
             <p class="pe-hint pe-add-hint">
-              会自动完成三件事：① 在浏览器内核建环境 <code>{{ nextEnvName }}</code>
-              （从 SK5 台账挑一条空闲出口，不会和现有 {{ accounts.length }} 个环境撞）
-              ② 时区/locale 设成和别的一致 ③ 把它绑到「{{ cur.name }}」平台。<br />
-              没有空闲 SK5 会被直接拦下 —— 绝不让两个号共用同一个出口。<br />
-              建好之后：<b>去「账号」页找到 {{ nextEnvName }}，点「登录」，在弹出的浏览器里登录 {{ cur.name }}</b>。
+              建环境 <code>{{ nextEnvName }}</code>（挑一条空闲 SK5 出口）+ 设时区/locale + 绑到「{{ cur.name }}」，三步一次做完。<br />
+              没有空闲出口会被直接拦下，绝不让两个号共用。<br />
+              建好后：去「账号」页找到 {{ nextEnvName }} 点「登录」，在弹出的浏览器里登录 {{ cur.name }}。
             </p>
           </div>
 
@@ -181,18 +199,12 @@
         </div>
       </div>
     </div>
-
-    <p class="pl-foot">
-      加一个新平台 = 在 <code>src/renderer/platforms.js</code> 加一条定义 + 写一个
-      <code>src/collector/scrapers/&lt;key&gt;.js</code> 并注册进 <code>SCRAPERS</code>。
-      要自动发布再加 <code>src/publisher/&lt;key&gt;.js</code>，页面不用改。
-    </p>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
-import { PLATFORMS, CAP_LABELS, platformOf, allPlatforms, capsSummary, ENV_PREFIX } from '../platforms.js'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { PLATFORMS, CAP_LABELS, platformOf, allPlatforms, capsSummary, ENV_PREFIX, envNameOf } from '../platforms.js'
 
 const loading = ref(true)
 const accounts = ref([])      // accounts:list 的 list（现在带 platform / accountName）
@@ -207,13 +219,6 @@ const msgKind = ref('info')
 const capKeys = ['collect', 'publish', 'warmup', 'generate']
 const shortCap = { collect: '采', publish: '发', warmup: '养', generate: '生' }
 
-function softBg(hex) {
-  // 平台色只作为"这是哪个平台"的提示，做成低透明底色，不抢状态色
-  const h = String(hex || '#64748b').replace('#', '')
-  const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16)
-  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255
-  return `rgba(${r}, ${g}, ${b}, 0.16)`
-}
 
 /** 每张平台卡：定义 + 这个平台有几个号 */
 const platformCards = computed(() => allPlatforms().map((p) => ({
@@ -458,146 +463,312 @@ async function runDryPublish() {
   }
 }
 
-onMounted(reload)
+/**
+ * 资料被改过 / 抓过就重读（2026-12-20 第二轮）：平台页上的号卡片也画头像和昵称，
+ * 原来只有 onMounted 读一次，改完资料切过来还是旧图。
+ */
+let offProfiles = null
+onMounted(() => {
+  reload()
+  offProfiles = window.xnowpost?.onProfilesUpdated?.(() => reload()) || null
+})
+onUnmounted(() => {
+  if (offProfiles) offProfiles()
+  offProfiles = null
+})
 </script>
 
 <style scoped>
-.page { padding: 0 0 24px; }
+.page {
+  display: flex;
+  flex-direction: column;
+}
 
-/* ── 平台卡矩阵 ── */
+/* ── 平台清单 ── */
 .pl-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
-  gap: 10px; margin: 14px 0 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin: 0 0 16px;
 }
 .pl-card {
-  display: flex; align-items: center; gap: 10px; text-align: left;
-  padding: 12px 13px; border-radius: var(--r-sm);
-  background: var(--bg2); border: 1px solid var(--stroke);
-  cursor: pointer; transition: border-color .15s, background .15s;
-  font: inherit; color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font: inherit;
+  color: var(--text);
+  transition: border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
 }
-.pl-card:hover { border-color: var(--stroke-2); background: var(--bg3); }
-.pl-card.active { border-color: var(--brand-line); background: var(--brand-soft); }
-.pl-card.empty { opacity: .72; }
-.pl-emoji {
-  flex: 0 0 36px; width: 36px; height: 36px; border-radius: 9px;
-  display: grid; place-items: center; font-size: 18px;
+.pl-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
 }
-.pl-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.pl-name { font-weight: 600; font-size: 13.5px; display: flex; align-items: baseline; gap: 8px; }
-.pl-count { font-size: 11.5px; color: var(--text-2); font-weight: 400; }
+.pl-card.active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
+.pl-card.empty { opacity: 0.82; }
+.pl-card.empty:hover { opacity: 1; }
+.pl-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pl-count {
+  font-size: var(--fs-subhead);
+  color: var(--text-2);
+  white-space: nowrap;
+}
 .pl-count.none { color: var(--text-3); }
-.pl-caps { display: flex; gap: 5px; flex-wrap: wrap; }
-.cap {
-  font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
-  border: 1px solid var(--stroke); color: var(--text-3);
+.pl-caps {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
 }
-.cap.on { color: var(--ok); border-color: rgba(45, 212, 167, .35); background: var(--ok-soft); }
+.cap {
+  font-size: var(--fs-footnote);
+  line-height: 1.4;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.cap.on {
+  color: var(--ok);
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
 .cap.off { color: var(--text-3); }
 
 /* ── 工作台 ── */
-.work { margin-top: 4px; }
-.site-link { font-size: 12px; color: var(--text-2); margin-right: 10px; text-decoration: none; }
-.site-link:hover { color: var(--brand); }
-.pl-msg {
-  margin: 0 0 12px; padding: 7px 11px; border-radius: 7px; font-size: 12.5px;
-  border: 1px solid var(--stroke); background: var(--bg1); color: var(--text-2);
+.work { overflow: visible; }
+.site-link {
+  font-size: var(--fs-subhead);
+  color: var(--text-2);
+  margin-right: 10px;
+  text-decoration: none;
 }
-.pl-msg.ok { color: var(--ok); border-color: rgba(45, 212, 167, .35); }
-.pl-msg.err { color: var(--danger); border-color: rgba(240, 81, 78, .35); }
-.pl-msg.warn { color: var(--warn); border-color: rgba(245, 165, 36, .35); }
+.site-link:hover { color: var(--brand); }
 
+.pl-msg {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-callout);
+  line-height: 1.6;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.pl-msg.info {
+  background: var(--info-soft);
+  border-color: var(--border);
+  color: var(--text-2);
+}
+.pl-msg.ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+.pl-msg.err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+.pl-msg.warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+
+/* 能力矩阵 */
 .cap-matrix {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 8px; margin-bottom: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
 }
 .cap-row {
-  display: flex; align-items: center; gap: 7px; font-size: 12px;
-  padding: 7px 10px; border-radius: 7px; border: 1px solid var(--stroke); background: var(--bg1);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-callout);
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
 }
-.cap-row.on { border-color: rgba(45, 212, 167, .3); }
-.cap-row.off { opacity: .78; }
-.cap-mark { font-weight: 700; width: 12px; }
+.cap-row.on { border-color: var(--ok-line); }
+.cap-row.off { opacity: 0.8; }
+.cap-mark {
+  font-weight: 700;
+  width: 12px;
+  flex: 0 0 12px;
+}
 .cap-row.on .cap-mark { color: var(--ok); }
 .cap-row.off .cap-mark { color: var(--text-3); }
 .cap-name { color: var(--text); }
-.cap-state { margin-left: auto; font-size: 11px; color: var(--text-3); }
-
-/* ── 发布演练条 ── */
-.pub-bar {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 9px 12px; margin-bottom: 14px; border-radius: 7px;
-  border: 1px solid var(--stroke); background: var(--bg1);
+.cap-state {
+  margin-left: auto;
+  font-size: var(--fs-footnote);
+  color: var(--text-3);
 }
-.pub-hint { font-size: 11.5px; color: var(--text-3); line-height: 1.6; flex: 1 1 320px; }
+
+/* 发布演练条 */
+.pub-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.pub-hint {
+  font-size: var(--fs-footnote);
+  color: var(--text-3);
+  line-height: 1.6;
+  flex: 1 1 320px;
+}
 
 /* ── 账号表 ── */
-.acc-list { border: 1px solid var(--stroke); border-radius: var(--r-sm); overflow: hidden; margin-bottom: 16px; }
-.acc-row {
-  display: grid;
-  grid-template-columns: 72px 84px minmax(120px, 1fr) 110px 72px 76px 74px;
-  align-items: center; gap: 8px; padding: 8px 11px; font-size: 12.5px;
-  border-bottom: 1px solid var(--stroke);
+.acc-table {
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  overflow-x: auto;
+  margin-bottom: 16px;
 }
-.acc-row:last-child { border-bottom: 0; }
-.acc-row.head {
-  color: var(--text-3); font-size: 11.5px; background: var(--bg1);
-  border-bottom: 1px solid var(--stroke-2);
+.acc-table table { min-width: 720px; }
+.acc-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.acc-row:not(.head):hover { background: var(--bg3); }
-.acc-row .num { text-align: right; font-variant-numeric: tabular-nums; }
-.acc-row .mono { font-family: var(--font-mono); }
-.acc-row .muted { color: var(--text-3); }
-.acc-row .ops { text-align: right; }
+.acc-table .mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-subhead);
+}
+.acc-table .muted { color: var(--text-3); }
+.acc-table .ops {
+  text-align: right;
+  width: 88px;
+}
+.acc-table tbody td { vertical-align: middle; }
+.stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
 
 /* ── 空态 ── */
-.pl-empty { border: 1px dashed var(--stroke-2); border-radius: var(--r-sm); padding: 16px 18px; margin-bottom: 16px; }
-.pe-title { margin: 0 0 10px; font-weight: 600; font-size: 13px; }
-.pe-steps { margin: 0 0 10px; padding-left: 20px; color: var(--text-2); font-size: 12.5px; line-height: 1.85; }
-.pe-steps code, .pl-foot code { font-family: var(--font-mono); font-size: 11.5px; padding: 1px 5px; border-radius: 4px; background: var(--bg3); color: var(--brand); }
-.pe-hint { margin: 0; color: var(--text-3); font-size: 12px; }
+.pl-empty {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
+  padding: 0 12px 14px;
+  margin-bottom: 16px;
+}
+.pe-steps {
+  margin: 0 0 10px;
+  padding-left: 20px;
+  color: var(--text-2);
+  font-size: var(--fs-callout);
+  line-height: 1.8;
+}
+.pe-steps code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-subhead);
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  color: var(--brand);
+}
+.pe-hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-subhead);
+  line-height: 1.7;
+}
 
 /* ── 平台说明 ── */
-.pl-notes { font-size: 12.5px; color: var(--text-2); line-height: 1.8; }
-.pl-notes h3 { margin: 12px 0 4px; font-size: 12.5px; color: var(--text); font-weight: 600; }
+.pl-notes {
+  font-size: var(--fs-callout);
+  color: var(--text-2);
+  line-height: 1.8;
+}
+.pl-notes h3 {
+  margin: 14px 0 4px;
+  font-size: var(--fs-callout);
+  color: var(--text);
+  font-weight: 600;
+}
 .pl-notes h3:first-child { margin-top: 0; }
 .pl-notes p { margin: 0; }
 .pl-notes ul { margin: 0; padding-left: 18px; }
 .pl-notes li { margin: 2px 0; }
 .pl-notes ul.todo li { color: var(--warn); }
-.pl-foot { margin: 16px 0 0; font-size: 12px; color: var(--text-3); line-height: 1.9; }
 
-/* ── 一键添加账号（2026-11-15）── */
-/* 2026-12-01：账号表上方的常驻加号条（P0-3）—— 有号也要能继续加 */
+/* ── 一键添加账号 ── */
 .add-bar {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
   margin: 0 0 10px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--brand) 6%, transparent);
-  border: 1px solid color-mix(in srgb, var(--brand) 20%, transparent);
+  border-radius: var(--r-md);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
 }
-.add-bar .pe-add-btn { width: auto; }
-.add-hint { color: var(--text-3); font-size: 12px; line-height: 1.6; flex: 1; min-width: 220px; }
+.add-hint {
+  color: var(--text-3);
+  font-size: var(--fs-subhead);
+  line-height: 1.6;
+  flex: 1;
+  min-width: 220px;
+}
 .pe-add {
   margin: 10px 0 12px;
   padding: 12px 14px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--brand) 7%, transparent);
-  border: 1px solid color-mix(in srgb, var(--brand) 22%, transparent);
+  border-radius: var(--r-md);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
 }
-.pe-add-btn { width: 100%; justify-content: center; }
-.pe-add-btn:disabled { opacity: .55; cursor: not-allowed; }
-.pe-add-hint { margin: 9px 0 0; line-height: 1.65; }
+.pe-add-btn {
+  width: 100%;
+  justify-content: center;
+}
+.pe-add-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.pe-add-hint { margin: 9px 0 0; }
 .pe-add-hint code {
-  padding: 1px 5px; border-radius: 4px;
-  background: var(--bg3); border: 1px solid var(--stroke);
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  border: 1px solid var(--border);
   font-variant-numeric: tabular-nums;
 }
 .pe-manual { margin-top: 10px; }
 .pe-manual > summary {
-  cursor: pointer; font-size: 12px; color: var(--text-3);
-  padding: 4px 0; user-select: none;
+  cursor: pointer;
+  font-size: var(--fs-subhead);
+  color: var(--text-3);
+  padding: 4px 0;
+  user-select: none;
 }
 .pe-manual > summary:hover { color: var(--brand); }
+
 </style>

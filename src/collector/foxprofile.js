@@ -17,6 +17,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { captureLaunchFailure, truncateValue } from './launch-diagnostics.js';
+import { ensureOcclusionPrefs } from './fox-prefs.js';
 // 内核数据目录 / API 根地址统一解析（2026-12-01 审查 P0-1：不再写死 E:/software）
 import { resolveFoxDataDir, resolveFoxApiBase } from '../paths.js';
 
@@ -46,8 +47,14 @@ async function call(base, path, { method = 'GET', body, timeout = 60000 } = {}) 
     });
     return resp.data;
   } catch (e) {
-    if (e.code === 'ECONNREFUSED' || e.code === 'ECONNABORTED') {
+    // 2026-12-05 修正：以前 ECONNREFUSED 和 ECONNABORTED（请求超时）共用一句
+    // 「浏览器内核没启动，去点启动服务」—— 内核明明在跑、只是这次请求超时，也这么报，
+    // 结果把人指去点一个已经在跑的服务（当天 02/03/05 号就被这么误诊了）。
+    if (e.code === 'ECONNREFUSED') {
       throw new Error('浏览器内核没启动（本机 8000 端口连不上），请到「环境」页点「启动服务」');
+    }
+    if (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT') {
+      throw new Error(`浏览器内核 ${Math.round((timeout || 60000) / 1000)} 秒没响应（内核在跑，是这次请求超时）：${path}`);
     }
     throw new Error(`浏览器内核接口失败 ${path}: ${e.message}`);
   }
@@ -136,6 +143,18 @@ export async function foxRunning(base) {
  */
 export async function foxLaunch(name, base, { focus = false } = {}) {
   if (!name) throw new Error('未指定浏览器环境名');
+  /**
+   * 每次启动前补一次遮挡 pref（幂等、几毫秒）。
+   * 2026-12-09 实测 22 个环境里 15 个没配这两行 —— 窗口被别的程序挡住时
+   * 页面就停住不动（老板原话：「没有在最上层的时候页面是没有动，没有打开的」）。
+   * 挂在 launch 前而不是靠一次性脚本，新建的环境也自动带上。
+   */
+  try {
+    const r = ensureOcclusionPrefs(foxDataDir(), name);
+    if (r.added) console.log(`  🪟 ${name}：已补遮挡 pref（窗口被挡住也继续跑）`);
+  } catch (_) {
+    /* user.js 写不进去不该挡住启动，浏览器照样能开 */
+  }
   const q = `wait=true${focus ? '&focus=true' : '&focus=false'}`;
   const res = await call(base, `/browser/${NAME_SEG(name)}/launch?${q}`, {
     method: 'POST',
@@ -415,6 +434,19 @@ export async function launchAndWait(name, base, { focus = false, readySeconds = 
       } catch (_) { /* 查不到就继续等 */ }
       if (!running.includes(name)) {
         relaunched++;
+        /**
+         * 2026-12-09：补启动前先清残留。
+         * `/browser` 里没有它 ≠ 进程死了 —— camoufox 主进程可能还在（没登记到 running，
+         * 或者登记已摘但进程还没退）。这时直接再 launch 一份，桌面上就是两个窗口。
+         */
+        try {
+          const pids = await countCamoufoxFor(name);
+          if (pids) {
+            const killed = await killCamoufoxFor(name);
+            console.log(`  🧹 ${name} 不在运行列表里但还有 ${pids} 个浏览器进程 → 清掉 ${killed} 个再补启动`);
+            await waitCamoufoxGone(name);
+          }
+        } catch (_) { /* 清理失败就照常补启动，别把这一轮拖死 */ }
         console.log(`  🔄 ${name} 不在运行列表里，补启动一次（第 ${relaunched} 次）`);
         try {
           await foxLaunch(name, base, { focus });
@@ -594,15 +626,84 @@ export async function openFoxProfile(name, base, opts = {}) {
     }
   } catch (_) { /* 清理失败就照原样试一次，不阻断启动 */ }
 
-  let d = await launchAndWait(envName, base);
+  /**
+   * 窗口处理（2026-12-10 老板：「窗口开到正常显示，但是浏览器还是没有出来」）。
+   *
+   * ⚠️ 老逻辑只有一句 `if (opts.minimize)` —— 一传就无条件缩到任务栏，
+   *    哪怕「后台模式」开关是**关**的。而采集入口 `src/collector/index.js:209`
+   *    又硬写了 `{ minimize: true }`，两处一叠加：开关显示"窗口正常显示"，
+   *    采集时照样 `🗕 已把 YT01 的窗口缩到任务栏`（23:38:00 的真机日志就是这么来的）。
+   *
+   * 现在跟 `src/collector/foxpw.js:501-560`（养号那份早已修好的实现）保持同一口径：
+   *   ① 后台模式关 → 窗口必须正常显示，而且要**主动 restore**
+   *      （开关刚关，窗口可能还停在上一次 park 的屏幕外坐标上，只喊一句"保持显示"是骗自己）
+   *   ② 后台模式开 + opts.minimize（只读任务）→ 缩到任务栏
+   *   ③ 后台模式开 + 其它 → 留给上层处理（发布/养号自己会 park）
+   *
+   * 2026-12-11 老板：「怎么老是跳来跳去，先是在左边，后面再跳到中间。
+   *   设置窗口正常显示就该直接在窗口正中打开，开了后台模式就该直接在屏幕外，不要跳」。
+   * 跳的根因是时序：`launchAndWait` 走 `?wait=true`，要等浏览器完全就绪（实测 20~100 秒），
+   * 但窗口启动后两三秒就画出来了 —— 等 launch 返回再去摆位，等于让用户先看它在左边
+   * 冒出来、几秒后再"跳"到目标位置。改成 **launch 一发出去就并行盯窗口**：
+   * 每 600ms 摸一次，窗口一建好立刻摆到位就停（`posHit`），全程只动一次。
+   */
+  let bgMode = true;
+  try {
+    const { readBackgroundMode } = await import('../background-mode.js');
+    const { resolveDataDir } = await import('../paths.js');
+    bgMode = readBackgroundMode(resolveDataDir());
+  } catch { bgMode = true; }   // 读不到配置就按"后台"处理（老用户的默认期望）
+
+  const action = decideWindowAction(bgMode, opts);
+
+  let posHit = false;
+  // 2026-12-11 真机逐帧实测（YT01 真实采集点击，每 60ms 采一次窗口矩形）：
+  //   3028ms rect=18,0,1042,1040  ← 内核按 fingerprint.json 的 screen.avail 把窗口撑到超屏
+  //   同一轮就被摆回 18,0,1006,728，之后整整 64 轮零变化。
+  // 追得上的关键是**进程启动成本**：node 每起一个 powershell 要 1.5~2.5 秒
+  // （Add-Type 编译 C# + CIM 查进程），而内核改尺寸只要几十毫秒。
+  // 所以改成交给脚本自己循环（-Watch）：node 只起一次，脚本里 60ms 一轮盯着。
+  let watcher = null;
+  if (action === 'restore') {
+    try {
+      const { startEnvWindowWatch } = await import('./fox-window.js');
+      // 90 秒：launchAndWait 最长等 150 秒，窗口晚出现时也得有人盯着
+      watcher = startEnvWindowWatch(envName, 90);
+      posHit = true;   // 跟随器已接管；真实结果由它自己打日志
+    } catch (_) { watcher = null; }
+  } else if (action === 'minimize') {
+    try {
+      const { minimizeEnvWindow } = await import('./fox-window.js');
+      posHit = minimizeEnvWindow(envName);
+    } catch (_) { posHit = false; }
+  }
+
+  let d;
+  try {
+    d = await launchAndWait(envName, base);
+  } finally {
+    // 别让跟随器拖住启动流程：窗口已经摆好了，直接结束它。
+    try { if (watcher) watcher.stop(); } catch (_) { /* 已退出 */ }
+  }
   if (d && d.success === false) {
     throw new Error(d.message || `环境 ${envName} 启动失败`);
   }
 
   console.log(`  ✅ 指纹环境 ${envName} 已启动`);
-  // 采集全程只读（goto + evaluate，不发鼠标事件），所以可以把窗口缩到任务栏不挡屏幕。
-  // 注意：要点击的任务（养号/发布）不能最小化 —— 最小化后鼠标事件点不动。
-  if (opts.minimize) {
+  if (action === 'restore') {
+    if (posHit) {
+      console.log(`  🪟 ${envName} 的窗口已摆到屏幕正中（后台模式已关闭）`);
+    } else {
+      // 兜底：定位循环没赶上（窗口比 150 秒还晚出现），这里再补一次
+      try {
+        const { ensureRestored } = await import('./fox-window.js');
+        if (await ensureRestored(envName)) console.log(`  🪟 ${envName} 的窗口已拉到最前面（后台模式已关闭）`);
+        else console.log(`  ⚠️ ${envName} 的窗口没能拉到最前（可能已被关闭或权限不足），任务继续`);
+      } catch (_) {
+        console.log(`  🪟 ${envName} 的窗口保持正常显示（后台模式已关闭）`);
+      }
+    }
+  } else if (action === 'minimize' && !posHit) {
     try {
       const { minimizeEnvWindow } = await import('./fox-window.js');
       if (minimizeEnvWindow(envName)) console.log(`  🗕 已把 ${envName} 的窗口缩到任务栏`);
@@ -610,6 +711,24 @@ export async function openFoxProfile(name, base, opts = {}) {
   }
   const page = new FoxPage(envName, base);
   return { name: envName, page, context: { newPage: async () => page }, browser: null };
+}
+
+/**
+ * 窗口处理决策（纯函数，单测用）。
+ *
+ * 2026-12-10 事故：老板开着「窗口正常显示」，点重采时日志却是
+ * `🗕 已把 YT01 的窗口缩到任务栏` —— 老实现只看 `opts.minimize`，
+ * 完全不看「后台模式」开关，而采集入口又硬写了 `minimize: true`。
+ * 把决策抽成纯函数，三条分支谁都改不歪。
+ *
+ * @param {boolean} bgMode 后台模式开关
+ * @param {{minimize?: boolean}} opts 任务类型：只读任务传 minimize
+ * @returns {'restore'|'minimize'|'none'}
+ */
+export function decideWindowAction(bgMode, opts = {}) {
+  if (!bgMode) return 'restore';          // 开关关 = 窗口必须留在屏幕上
+  if (opts && opts.minimize) return 'minimize';  // 开关开 + 只读任务 = 缩到任务栏
+  return 'none';                          // 开关开 + 要点击的任务 = 交给上层 park
 }
 
 /** 关闭一个环境 */
@@ -628,6 +747,30 @@ async function countCamoufoxFor(name) {
       { windowsHide: true, timeout: 20000 },
       (err, stdout) => resolve(err ? 0 : (Number(String(stdout).trim()) || 0)));
   });
+}
+
+/**
+ * 等这个环境的 camoufox 进程**真的消失**（不是"发出 kill 就算关了"）。
+ *
+ * 2026-12-06 老板实测：「为什么刚才看到两个一样的窗口，长时间并排」。
+ * 根因就在关闭这一段：foxStop 回成功 → settle 只查一次 → 发强杀 → 立刻返回，
+ * 而进程从桌面消失还要 0.5~3 秒。采集是串行 for 循环，下一个号马上启动，
+ * 于是上一个号的窗口还没散、下一个已经起来，屏幕上就是两个。
+ *
+ * 每次查询起一个 powershell 约 0.5 秒，所以轮询间隔 400ms 实际约 0.9 秒一次。
+ * 正常号 1~2 次就过；等满 10 秒还没退就告警放行（不能为了窗口把整轮卡死）。
+ */
+async function waitCamoufoxGone(name, maxMs = 10000, pollMs = 400) {
+  if (process.platform !== 'win32') return true;
+  const deadline = Date.now() + maxMs;
+  let n = 0;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    n = await countCamoufoxFor(name);
+    if (!n) return true;
+  }
+  console.warn(`  ⚠️ ${name} 仍有 ${n} 个浏览器进程没退出（等满 ${Math.round(maxMs / 1000)} 秒），先继续`);
+  return false;
 }
 
 /**
@@ -656,6 +799,11 @@ async function settleAfterClose(envName, base) {
     const killed = await killCamoufoxFor(envName);
     if (killed) console.log(`  🧹 ${envName} 关闭后仍有 ${killed} 个残留浏览器进程，已清理`);
   }
+  // 2026-12-06（老板实测：「两个一样的窗口长时间并排」）：
+  // 上面那段只是**发了 kill 信号**，进程从桌面真正消失还要 0.5~3 秒。
+  // 以前这里发完就走，下一个号立刻启动 → 上一个窗口还挂在屏幕上，两个并存。
+  // 必须等进程数真的归零再返回，否则窗口会一直堆。
+  await waitCamoufoxGone(envName);
   try {
     const lock = path.join(foxDataDir(), envName, 'parent.lock');
     if (fs.existsSync(lock)) {
@@ -669,6 +817,18 @@ async function settleAfterClose(envName, base) {
 export async function closeFoxProfile(name, base) {
   const envName = String(name || '').trim();
   if (!envName) return;
+  /**
+   * 2026-12-11 老板：「老是跳来跳去，先是在左边，后面再跳到中间」。
+   * 跳的另一个来源就在关闭这一步：后台模式开时窗口被 park 到 -32000（Windows 会夹回约 -908），
+   * 内核在**退出时把当前位置写进 camoufox_data/<env>/xulstore.json**，
+   * 下次启动直接从这个 -908 冒出来，再被摆正 → 用户眼里就是"先左边、后中间"。
+   * 关闭前把窗口摆回正中（反正马上就要消失，挪一下对用户无感），
+   * 让内核记下的是正常位置，下次启动就是一次到位。
+   */
+  try {
+    const { restoreEnvWindow } = await import('./fox-window.js');
+    restoreEnvWindow(envName, { quiet: true });
+  } catch (_) { /* 窗口已经没了也没关系 */ }
   try {
     const ok = await foxStop(envName, base);
     if (ok && ok.success !== false) console.log(`  ✅ 指纹环境 ${envName} 已关闭`);
@@ -685,7 +845,13 @@ export async function closeAllFoxProfiles(base) {
     const running = await foxRunning(base);
     if (!running.length) return;
     console.log(`  🧹 发现 ${running.length} 个残留窗口，正在关闭...`);
-    await Promise.allSettled(running.map((n) => foxStop(n, base)));
+    /**
+     * 2026-12-09：以前是 `Promise.allSettled(running.map(n => foxStop(n)))` —— 只发了 stop 就返回，
+     * 紧接着的下一轮启动会和"还在退场的旧实例"并存（老板看到的两个浏览器窗口）。
+     * 改用 closeFoxProfile（内含 settleAfterClose：等消失 → 强杀 → 等进程归零 → 清锁）。
+     * 仍并行，但每个都等到真死；最坏 8 秒 + 进程归零的等待。
+     */
+    await Promise.allSettled(running.map((n) => closeFoxProfile(n, base)));
     console.log(`  ✅ 已关闭 ${running.length} 个残留窗口`);
   } catch (_) {
     /* 清理失败不阻断采集 */

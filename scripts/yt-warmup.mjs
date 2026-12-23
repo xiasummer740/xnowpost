@@ -25,7 +25,9 @@ import fs from 'fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
-import { dataPath, resolveDataDir } from '../src/paths.js';
+// 即时采集：关窗前顺手把这个号的数据抓一次（不开窗、不清窗，2026-12-10）
+import { collectAndLog } from '../src/collector/quick.js';
+import { dataPath, resolveDataDir, warnIfDataDirUnset } from '../src/paths.js';
 import {
   WARMUP_DEFAULTS, planWatchSeconds, planBudgets, shouldAct, judgeWarmupRun, summarizeWarmup, planAccountMinutes,
 } from '../src/warmup.js';
@@ -83,6 +85,12 @@ const MINUTES_RANGE = (() => {
 const ONLY = (val('--only') || '').toUpperCase();
 const ACCOUNTS = (val('--accounts') || '').split(',').map((s) => s.trim()).filter(Boolean);
 const MAX_VIDEOS = num('--videos', WARMUP_DEFAULTS.videosMax);
+// 两个号之间歇多久（秒）；老板 2026-12-10 要求可调
+const ACCOUNT_GAP = (() => {
+  const lo = num('--gap-min', 0) || WARMUP_DEFAULTS.accountGapSec[0];
+  const hi = num('--gap-max', 0) || WARMUP_DEFAULTS.accountGapSec[1];
+  return [Math.max(0, Math.min(lo, hi)), Math.max(0, Math.max(lo, hi))];
+})();
 const OUT_DIR = dataPath('data', 'warmup');
 const LOG_JSONL = dataPath('data', 'warmup-log.jsonl');
 
@@ -472,7 +480,7 @@ async function warmOneSearch(env, minutes) {
             if (r.ok) { actions.push('like'); budgets.likes--; log(`👍 点赞（${r.why}）`); }
             else log(`⚠️ 点赞没成功：${r.why}`);
           }
-          if (st && st.subscribe && shouldAct(rng, budgets.follows, Math.max(videosRemain * 3, 1))) {
+          if (st && st.subscribe && shouldAct(rng, budgets.follows, Math.max(videosRemain, 1))) {
             budgets.follows--;
             const r = await clickAndVerify(page, 'subscribe', st.subscribe);
             if (r.ok) { actions.push('follow'); log(`➕ 订阅频道（${r.why}）`); }
@@ -500,7 +508,11 @@ async function warmOneSearch(env, minutes) {
     await closeFoxPage(env, BASE);
   }
 
-  const verdict = judgeWarmupRun(records, caps, { stuck: stuckEvents });
+  // 判定用**开跑前的预算**当上限（budgets 跑到后面会被扣减，不能拿扣完的值当上限）
+  const verdict = judgeWarmupRun(records, caps, {
+    stuck: stuckEvents,
+    planSec: Math.max(0, Number(minutes) || 0) * 60,
+  });
   log(`${verdict.ok ? '✅' : '⚠️'} ${summarizeWarmup(verdict, env)}（搜索：${SEARCH}）`);
   if (verdict.problems.length) log(`↳ ${verdict.problems.join('；')}`);
   return {
@@ -607,7 +619,7 @@ async function warmOne(env, minutes) {
           if (r.ok) { actions.push('like'); budgets.likes--; log(`👍 点赞（${r.why}）`); }
           else log(`⚠️ 点赞没成功：${r.why}`);
         }
-        if (st && st.subscribe && shouldAct(rng, budgets.follows, Math.max(videosRemain * 3, 1))) {
+        if (st && st.subscribe && shouldAct(rng, budgets.follows, Math.max(videosRemain, 1))) {
           budgets.follows--;   // 先扣额度：判据万一失效也不会反复订阅
           const r = await clickAndVerify(page, 'subscribe', st.subscribe);
           if (r.ok) { actions.push('follow'); log(`➕ 订阅频道（${r.why}）`); }
@@ -635,11 +647,17 @@ async function warmOne(env, minutes) {
       if (await advance(page)) stuckStreak = 0;
       else log('⚠️ 按 ↓ 后内容没变（可能卡在同一条），下一轮换箭头再推');
     }
+    // 即时采集（2026-12-10 老板要求）：关窗之前、窗口还活着的一瞬间顺手抓一次数据
+    await collectAndLog(page, log, { env, dry: DRY });
   } finally {
     await closeFoxPage(env, BASE);
   }
 
-  const verdict = judgeWarmupRun(records, caps, { stuck: stuckEvents });
+  // 判定用**开跑前的预算**当上限（budgets 跑到后面会被扣减，不能拿扣完的值当上限）
+  const verdict = judgeWarmupRun(records, caps, {
+    stuck: stuckEvents,
+    planSec: Math.max(0, Number(minutes) || 0) * 60,
+  });
   log(`${verdict.ok ? '✅' : '⚠️'} ${summarizeWarmup(verdict, env)}`);
   if (verdict.problems.length) log(`↳ ${verdict.problems.join('；')}`);
   return {
@@ -651,6 +669,8 @@ async function warmOne(env, minutes) {
 }
 
 async function main() {
+  // 数据目录没设会静默写到代码目录（界面看不到、顺手采数全跳过），先自检说清楚
+  warnIfDataDirUnset();
   // 定时那轮在跑 → 别从命令行抢环境（2026-11-16 19:54 事故）
   const guard = checkScheduledRound(resolveDataDir());
   if (!guard.ok) {
@@ -695,7 +715,7 @@ async function main() {
       results.push({ env, platform: 'youtube', error: e.message, ok: false, videos: 0, playedCount: 0, watchedSec: 0, counts: {}, problems: [e.message] });
     }
     if (i < envs.length - 1) {
-      const gap = Math.round(45 + rng() * 75);
+      const gap = Math.round(ACCOUNT_GAP[0] + rng() * (ACCOUNT_GAP[1] - ACCOUNT_GAP[0]));
       log(`😴 歇 ${gap} 秒再开下一个号（避免两个号紧挨着活动）`);
       await sleep(gap * 1000);
     }

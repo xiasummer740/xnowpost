@@ -1,5 +1,6 @@
 import { sendMessage, isTelegramConfigured, telegramStatus } from '../notifier.js';
 import { formatLocalDate, localDateOffset } from '../organizer.js';
+import { readProfileOverride } from '../market-override.js';
 
 const platformEmoji = {
   tiktok: '🎵',
@@ -62,7 +63,7 @@ export async function generateDailyReport(date, todayResults, db) {
 
   const lines = [
     `━━━━━━━━━━━━━━━━━━━━━━━━`,
-    `📊 <b>XNOW 数据日报 · ${escapeHtml(day)}</b>${firstUser ? ` · ${escapeHtml(firstUser)}` : ''} 🕐${escapeHtml(timeStr)}`,
+    `📊 <b>${readProfileOverride().brand} 数据日报 · ${escapeHtml(day)}</b>${firstUser ? ` · ${escapeHtml(firstUser)}` : ''} 🕐${escapeHtml(timeStr)}`,
     `━━━━━━━━━━━━━━━━━━━━━━━━`,
     ``,
   ];

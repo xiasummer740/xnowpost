@@ -42,7 +42,7 @@ function Find-Python {
   # 只用标准库 zipfile，任何 3.x 都行；优先 FoxProfile 的 venv
   foreach ($p in @(
     'E:\software\FoxProfile\.venv\Scripts\python.exe',
-    'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+    (Join-Path $env:USERPROFILE '.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe')
   )) { if (Test-Path $p) { return $p } }
   $cmd = Get-Command python -EA SilentlyContinue
   if ($cmd) { return $cmd.Source }

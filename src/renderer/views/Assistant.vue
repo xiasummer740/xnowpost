@@ -15,16 +15,12 @@
     <div class="x-card asst-card">
       <div ref="scroller" class="asst-log">
         <div v-if="!log.length" class="asst-empty">
+          <p class="asst-hint-title">可以这样问：</p>
           <div class="asst-hints">
-            <p class="asst-hint-title">可以这样问：</p>
-            <button v-for="h in hints" :key="h" class="asst-hint" @click="ask(h)">{{ h }}</button>
+            <button v-for="h in hints" :key="h" class="chip" @click="ask(h)">{{ h }}</button>
           </div>
           <p class="x-tip">
-            它读的是真实数据（发布账本 / FAILED 目录 / 调度日志 / 采集证据），不会编数字。
-            改配置、改闹钟、发内容这类动作会先显示「要改什么」，你点「执行」才生效；
-            改完 30 分钟内输入框上方会出现「撤销」。
-            跑生成 / 发布 / 采集只代表「已启动」，问它「发成功了吗」它会去查账本和会话目录给三态结论。
-            想让它先想再答：到「配置 → 文案模型」换成 deepseek-v4-pro（会慢一倍，但能看到思考过程）。
+            它读的是真实数据，不会编数字。改配置 / 改闹钟 / 发内容会先显示要改什么，点了「执行」才生效，30 分钟内可撤销。
           </p>
         </div>
 
@@ -122,13 +118,35 @@
           :placeholder="pending.length ? '先点上面的「执行」或「跳过」' : '问点什么，例如：今天发了几个？哪个号掉登录了？'"
           @keydown.enter.exact.prevent="send"
         ></textarea>
-        <button class="x-btn asst-send" :disabled="busy || !draft.trim() || !!pending.length" @click="send">
+        <button class="x-btn primary asst-send" :disabled="busy || !draft.trim() || !!pending.length" @click="send">
           发送
         </button>
       </div>
-      <p class="x-tip asst-foot">
-        Enter 发送 · Shift+Enter 换行 · 每次工具调用都记在 <code>data/assistant-ledger.jsonl</code>
+      <p class="asst-foot">
+        Enter 发送 · Shift+Enter 换行
       </p>
+    </div>
+
+    <!-- 助手的配置（2026-12-17）：提示词和示例提问原来写死在代码里 -->
+    <div class="x-card asst-cfg">
+      <details>
+        <summary>助手的配置（系统提示词 / 示例提问）</summary>
+        <div class="asst-cfg-body">
+          <label class="asst-cfg-block">
+            <span>示例提问（一行一条，点了就直接发出去）</span>
+            <textarea v-model="cfgHintsText" class="x-input" rows="6"></textarea>
+          </label>
+          <label class="asst-cfg-block">
+            <span>系统提示词</span>
+            <textarea v-model="cfgPrompt" class="x-input" rows="16"></textarea>
+            <span class="x-tip">{today} {appVersion} {modelLine} {memBlock}</span>
+          </label>
+          <div class="asst-cfg-ops">
+            <button class="x-mini" :disabled="cfgBusy" @click="saveAssistantCfg">{{ cfgBusy ? '保存中…' : '保存' }}</button>
+            <span class="x-tip">{{ cfgMsg }}</span>
+          </div>
+        </div>
+      </details>
     </div>
   </div>
 </template>
@@ -146,18 +164,56 @@ const thinkingText = ref('思考中…');
 const scroller = ref(null);
 const input = ref(null);
 
-const hints = [
-  '今天发了几个？有失败吗？',
-  '为什么最近这一轮失败了？',
-  '还有几条待发？',
-  '把待发里第 1 条发到 02 号',   // 点名具体条目：助手会先 get_pending 拿序号再 run_publish({pick})
-  '刚才那条发出去了吗？',
-  '哪个号掉登录了？',
-  '记住：配音一律用英文',
-  '把 09:05 那个闹钟关掉',
-  '加一个 23:50 的闹钟（账号 10）',
-  '看下我的定时任务',
-];
+// 示例提问 = 点了直接发出去的快捷按钮（2026-12-17 起可改：存 config/assistant-config.json）
+const hints = ref([]);
+const cfgHintsText = ref('');
+const cfgPrompt = ref('');
+const cfgBusy = ref(false);
+const cfgMsg = ref('');
+// 读配置成功过没有 —— 没读到就点保存会把示例提问写成一个空数组（复审 P1 同类问题）
+const cfgLoaded = ref(false);
+
+async function loadAssistantCfg() {
+  try {
+    const c = await window.xnowpost?.getAssistantConfig?.();
+    if (!c) return;
+    hints.value = Array.isArray(c.hints) ? c.hints : [];
+    cfgHintsText.value = hints.value.join('\n');
+    cfgPrompt.value = c.systemPrompt || '';
+    cfgLoaded.value = true;
+  } catch (_) {}
+}
+
+async function saveAssistantCfg() {
+  if (cfgBusy.value) return;
+  if (!cfgLoaded.value) {
+    cfgMsg.value = '配置还没读出来，刷新一下页面再保存（现在保存会把示例提问清空）';
+    return;
+  }
+  cfgBusy.value = true;
+  cfgMsg.value = '';
+  try {
+    const raw = {
+      hints: cfgHintsText.value.split('\n').map((s) => s.trim()).filter(Boolean),
+      systemPrompt: cfgPrompt.value,
+    };
+    const r = await window.xnowpost?.saveAssistantConfig?.(raw);
+    if (r && r.ok === false) {
+      cfgMsg.value = r.message || '保存失败';
+    } else {
+      cfgMsg.value = '已保存';
+      if (r && r.saved) {
+        hints.value = Array.isArray(r.saved.hints) ? r.saved.hints : [];
+        cfgHintsText.value = hints.value.join('\n');
+        cfgPrompt.value = r.saved.systemPrompt || '';
+      }
+    }
+  } catch (e) {
+    cfgMsg.value = '保存失败：' + ((e && e.message) || e);
+  } finally {
+    cfgBusy.value = false;
+  }
+}
 
 const thinkingMessages = ['看数据…', '读日志…', '算一下…'];
 let thinkingTimer = null;
@@ -328,6 +384,7 @@ onMounted(async () => {
   offUpdate = window.xnowpost.onAssistantUpdate?.((s) => {
     if (s) applyResult(s);
   }) || null;
+  loadAssistantCfg(); // 示例提问 + 系统提示词（用户改过的优先）
   input.value?.focus();
 });
 
@@ -339,116 +396,300 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.asst-page { display: flex; flex-direction: column; gap: 12px; height: 100%; }
-.asst-card { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0; overflow: hidden; }
-
-.asst-log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
-
-.asst-empty { display: flex; flex-direction: column; gap: 10px; }
-.asst-hint-title { color: var(--text-dim); font-size: 12.5px; margin-bottom: 8px; }
-.asst-hints { display: flex; flex-wrap: wrap; gap: 8px; }
-.asst-hint {
-  background: var(--brand-soft); color: var(--text);
-  border: 1px solid color-mix(in srgb, var(--brand) 22%, transparent); border-radius: 999px;
-  padding: 6px 12px; font-size: 12.5px; cursor: pointer; transition: background .15s, border-color .15s;
+/* AI 助手：暗色聊天界面，颜色全部走 theme.css 变量 */
+.asst-page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
 }
-.asst-hint:hover { background: color-mix(in srgb, var(--brand) 16%, transparent); border-color: color-mix(in srgb, var(--brand) 45%, transparent); }
+.asst-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ── 消息区：自己滚，输入区固定在卡片底部 ── */
+.asst-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ── 空态：建议问题做成 chip，点了就直接问 ── */
+.asst-empty { display: flex; flex-direction: column; gap: 12px; }
+.asst-hint-title { margin: 0; color: var(--text-3); font-size: var(--fs-subhead); }
+.asst-hints { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-h-sm);
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  color: var(--brand);
+  font-size: var(--fs-subhead);
+  line-height: 1;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+              color var(--dur-1) var(--ease);
+}
+.chip:hover { background: var(--brand-grad-soft); border-color: var(--brand); color: var(--brand-hover); }
 
 .asst-row { display: flex; }
 .is-user { justify-content: flex-end; }
 
-.bubble { max-width: 78%; padding: 9px 13px; border-radius: 12px; font-size: 13px; line-height: 1.65; word-break: break-word; }
-.bubble.user { background: var(--brand-grad); color: #fff; border-bottom-right-radius: 4px; }
-.bubble.assistant { background: rgba(44, 61, 80, 0.42); color: var(--text); border-bottom-left-radius: 4px; }
-.bubble.assistant :deep(code) { background: rgba(0, 0, 0, 0.28); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
-.bubble.assistant :deep(strong) { color: #fff; }
-.bubble.error { background: rgba(255, 77, 109, 0.14); border: 1px solid rgba(255, 77, 109, 0.4); color: #ded1ff; }
+/* ── 气泡：AI 走 surface-2，用户走 brand-soft，圆角 10，无渐变 ── */
+.bubble {
+  max-width: 78%;
+  padding: 9px 13px;
+  border-radius: var(--r-md);
+  font-size: var(--fs-body);
+  line-height: 1.65;
+  letter-spacing: var(--tr-body);
+  word-break: break-word;
+}
+.bubble.user {
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  color: var(--brand);
+}
+.bubble.assistant {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.bubble.assistant :deep(code) {
+  background: var(--surface-3);
+  color: var(--text);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: var(--fs-subhead);
+  font-family: var(--font-mono);
+}
+.bubble.assistant :deep(strong) { color: var(--text); font-weight: 600; }
+.bubble.error {
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger);
+}
 
+/* ── 工具调用回执（结论行是重点，工具名当注解）── */
 .tool-chip {
-  align-self: flex-start; display: inline-flex; align-items: center; gap: 7px;
-  max-width: 86%; padding: 5px 10px; border-radius: 8px;
-  background: rgba(44, 61, 80, 0.3); border: 1px solid var(--line);
-  color: var(--text-dim); font-size: 12px;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 86%;
+  padding: 4px 9px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--fs-subhead);
 }
-.tool-chip svg { width: 13px; height: 13px; flex: 0 0 auto; }
-.tool-chip.bad { border-color: rgba(255, 77, 109, 0.45); color: #ded1ff; }
-.tool-chip.skip { opacity: 0.75; }
-.tool-chip.good { border-color: rgba(52, 211, 153, 0.4); }
-.tool-chip.warn { border-color: rgba(255, 176, 32, 0.45); color: #ffd9a0; }
-.tool-name { flex: 0 0 auto; opacity: 0.85; font-variant-numeric: tabular-nums; }
-/* 结论行才是用户想看的东西（发了没发、几条），工具名只是注解 */
+.tool-chip svg { width: 12px; height: 12px; flex: 0 0 auto; stroke: currentColor; fill: none; stroke-width: 1.7; }
+.tool-chip.bad {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.tool-chip.skip { opacity: 0.72; }
+.tool-chip.good { border-color: var(--ok-line); }
+.tool-chip.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.tool-name { flex: 0 0 auto; opacity: 0.85; font-family: var(--font-mono); }
 .tool-detail {
-  color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.tool-chip.bad .tool-detail { color: #ded1ff; }
-.tool-ms { color: var(--text-dim); opacity: 0.7; flex: 0 0 auto; }
+.tool-chip.bad .tool-detail { color: var(--danger); }
+.tool-ms { flex: 0 0 auto; opacity: 0.7; font-variant-numeric: tabular-nums; }
 
-/* 推理模型的思考过程：默认收起 */
+/* ── 推理模型的思考过程（默认收起）── */
 .reason-box { align-self: flex-start; max-width: 86%; }
 .reason-toggle {
-  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
-  padding: 4px 9px; border-radius: 8px; font-size: 12px;
-  background: rgba(124, 92, 255, 0.1); border: 1px solid rgba(124, 92, 255, 0.32);
-  color: #c4b5fd; font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-subhead);
+  font-family: var(--font-ui);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
 }
-.reason-toggle svg { width: 13px; height: 13px; }
+.reason-toggle:hover { color: var(--text-2); border-color: var(--border-strong); }
+.reason-toggle svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 1.7; }
 .reason-text {
-  margin: 6px 0 0; padding: 9px 11px; border-radius: 8px; white-space: pre-wrap; word-break: break-word;
-  background: rgba(124, 92, 255, 0.06); border: 1px solid rgba(124, 92, 255, 0.2);
-  color: var(--text-dim); font-size: 12px; line-height: 1.65; font-family: inherit;
-  max-height: 320px; overflow: auto;
+  margin: 6px 0 0;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-subhead);
+  line-height: 1.6;
+  font-family: var(--font-ui);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 300px;
+  overflow: auto;
 }
 
+/* ── 执行前确认（会改动东西才出现）── */
 .confirm-box {
-  border: 1px solid rgba(255, 176, 32, 0.42); background: rgba(255, 176, 32, 0.08);
-  border-radius: 10px; padding: 11px 13px; display: flex; flex-direction: column; gap: 10px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .confirm-title {
-  font-size: 12.5px; color: #ffcf7a;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  font-size: var(--fs-callout);
+  color: var(--text);
 }
-.asst-all { padding: 4px 12px; font-size: 12px; }
-.confirm-item { display: flex; flex-direction: column; gap: 8px; }
+.asst-all { height: var(--ctl-h-sm); padding: 0 10px; font-size: var(--fs-subhead); }
+.confirm-item { display: flex; flex-direction: column; gap: 6px; }
 .confirm-text {
-  margin: 0; white-space: pre-wrap; word-break: break-word;
-  font-family: inherit; font-size: 12.5px; line-height: 1.65; color: var(--text);
-  background: rgba(0, 0, 0, 0.22); border-radius: 8px; padding: 9px 11px;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: var(--fs-subhead);
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 8px 10px;
 }
-.confirm-actions { display: flex; gap: 8px; }
+.confirm-actions { display: flex; gap: 6px; }
 
-.asst-thinking { display: flex; align-items: center; gap: 5px; color: var(--text-dim); font-size: 12.5px; padding: 4px 2px; }
-.asst-thinking .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--brand); animation: asst-blink 1.1s infinite; }
-.asst-thinking .dot:nth-child(2) { animation-delay: .18s; }
-.asst-thinking .dot:nth-child(3) { animation-delay: .36s; }
+/* ── 思考中 ── */
+.asst-thinking {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px;
+  color: var(--text-3);
+  font-size: var(--fs-callout);
+}
+.asst-thinking .dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand);
+  animation: asst-blink 1.1s infinite;
+}
+.asst-thinking .dot:nth-child(2) { animation-delay: 0.18s; }
+.asst-thinking .dot:nth-child(3) { animation-delay: 0.36s; }
 .thinking-text { margin-left: 4px; }
-@keyframes asst-blink { 0%, 70%, 100% { opacity: .25; } 35% { opacity: 1; } }
+@keyframes asst-blink { 0%, 70%, 100% { opacity: 0.25; } 35% { opacity: 1; } }
 
-/* 输入区：原来 36px（沿用了单行 .x-input 的 height），鼠标很难点中。
-   现在换 .x-textarea + 88px 最小高度、字号 13.5px，点击/输入都舒服。 */
+/* ── 撤销栏（只在改配置 / 改闹钟后出现）── */
 .undo-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  padding: 8px 16px; border-top: 1px solid var(--line);
-  background: rgba(255, 176, 32, 0.06);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--warn-soft);
 }
-.undo-hint { font-size: 11.5px; color: #ffcf7a; }
+.undo-hint { font-size: var(--fs-subhead); color: var(--warn); font-weight: 600; }
 .undo-chip {
-  display: inline-flex; align-items: center; gap: 5px;
-  background: rgba(255, 176, 32, 0.14); color: #ffd79a;
-  border: 1px solid rgba(255, 176, 32, 0.4); border-radius: 999px;
-  padding: 4px 11px; font-size: 12px; cursor: pointer; transition: background .15s, border-color .15s;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-h-sm);
+  padding: 0 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-pill);
+  font-size: var(--fs-subhead);
+  font-family: var(--font-ui);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
 }
-.undo-chip svg { width: 12px; height: 12px; }
-.undo-chip:hover:not(:disabled) { background: rgba(255, 176, 32, 0.24); border-color: rgba(255, 176, 32, 0.7); }
-.undo-chip:disabled { opacity: .55; cursor: not-allowed; }
-.asst-input-row { display: flex; gap: 12px; padding: 14px 16px 8px; border-top: 1px solid var(--line); align-items: flex-end; }
+.undo-chip svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+.undo-chip:hover:not(:disabled) { border-color: var(--warn); background: var(--surface-2); }
+.undo-chip:disabled { opacity: 0.5; cursor: default; }
+
+/* ── 输入区：固定底部，不随消息滚动 ── */
+.asst-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 16px 6px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex: 0 0 auto;
+}
 .asst-input {
-  flex: 1; resize: none; font-family: inherit;
-  min-height: 88px; max-height: 220px;
-  padding: 10px 12px; font-size: 13.5px; line-height: 1.65;
-  border-radius: 10px; cursor: text;
+  flex: 1 1 auto;
+  resize: none;
+  font-family: var(--font-ui);
+  min-height: 76px;
+  max-height: 220px;
+  padding: 9px 11px;
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  cursor: text;
 }
-.asst-input:disabled { cursor: not-allowed; opacity: 0.7; }
-.asst-send { flex: 0 0 96px; height: 44px; font-size: 13.5px; }
-.asst-foot { padding: 0 16px 12px; margin: 0; font-size: 11.5px; color: var(--text-dim); }
-.asst-foot code { background: rgba(0, 0, 0, 0.25); padding: 1px 5px; border-radius: 4px; }
+.asst-input:disabled { cursor: not-allowed; opacity: 0.65; }
+.asst-send { flex: 0 0 84px; height: var(--ctl-h-lg); font-size: var(--fs-body); }
+.asst-foot {
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: var(--fs-subhead);
+  color: var(--text-3);
+  flex: 0 0 auto;
+}
+
+@media (max-width: 820px) {
+  .bubble { max-width: 88%; }
+  .asst-input-row { flex-wrap: wrap; }
+  .asst-send { flex: 1 1 100%; }
+}
+
+/* ── 助手的配置（系统提示词 / 示例提问，2026-12-17）── */
+.asst-cfg { padding: 0; }
+.asst-cfg > details > summary {
+  padding: 11px 16px;
+  cursor: pointer; user-select: none;
+  font-size: var(--fs-callout); color: var(--text-2);
+}
+.asst-cfg[open] > details > summary,
+.asst-cfg details[open] > summary { border-bottom: 1px solid var(--border); }
+.asst-cfg-body { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 14px; }
+.asst-cfg-block { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-subhead); color: var(--text-3); }
+.asst-cfg-block textarea { width: 100%; resize: vertical; line-height: 1.55; }
+.asst-cfg-ops { display: flex; align-items: center; gap: 8px; }
 </style>

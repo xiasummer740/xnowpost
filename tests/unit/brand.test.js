@@ -17,6 +17,7 @@ import {
   sanitizeBrandDeep,
   findUpstreamBrand,
   stripBrandForImage,
+  brandLineFor,
 } from '../../src/engine/brand.js';
 import { STRATEGIES_FOR_TEST } from '../../src/engine/strategy.js';
 
@@ -158,9 +159,26 @@ describe('提示词模板里不许出现上游品牌', () => {
   test('投放策略在抽签池里（否则永远不会被轮到）', () => {
     const s = STRATEGIES_FOR_TEST.ad_delivery;
     assert.ok(s, '缺少 ad_delivery 策略');
-    assert.equal(s.label, '投放服务');
+    assert.equal(s.label, '付费投放');
     assert.ok(s.weight > 0, '权重必须大于 0，否则永远抽不到');
     assert.deepEqual(findUpstreamBrand(s.desc), [], '策略描述里出现了上游品牌');
     assert.ok(BRAND === 'XNOW');
+  });
+});
+
+describe('brandLineFor：文案末尾那行品牌网址', () => {
+  test('「不留联系方式」开着 → 填了网址也一个字不拼', () => {
+    assert.equal(brandLineFor({ noContact: true, brandUrl: 'xnow.taikon.top' }), '');
+  });
+
+  test('没开 + 填了网址 → 末尾一行', () => {
+    assert.equal(brandLineFor({ noContact: false, brandUrl: 'xnow.taikon.top' }), '\nxnow.taikon.top');
+  });
+
+  test('没填 / 全空格 / 空对象 → 都不拼', () => {
+    assert.equal(brandLineFor({ noContact: false }), '');
+    assert.equal(brandLineFor({ noContact: false, brandUrl: '   ' }), '');
+    assert.equal(brandLineFor({}), '');
+    assert.equal(brandLineFor(), '');
   });
 });

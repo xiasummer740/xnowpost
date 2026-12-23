@@ -5,19 +5,60 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { pickStrategy, getStrategy } from './strategy.js';
 import { trackDeepSeek } from './cost.js';
+import { fatalApiReason } from './api-errors.js';
 import { findDuplicate, saveContent } from './dedup.js';
 import { sanitizeBrand, sanitizeBrandDeep, findUpstreamBrand } from './brand.js';
-import { MARKETS, getMarket, marketLeak, describeLeak, marketRuleText, marketFromTopic } from './market.js';
+import { MARKETS, getMarket, marketLeak, describeLeak, marketRuleText, marketFromTopic, swapBrandHost, replaceBusinessSections } from './market.js';
+// 用户配的「我的业务」（2026-12-13）：空 = 用内置文案，出稿行为与以前一字不差
+import { readMarketOverride, readProfileOverride } from '../market-override.js';
 import { getDeepSeekConfig, getSceneCount, getContentPolicy, getEngineConfig } from './config.js';
+// 生成指令的「常用参数」层（2026-12-10）：字幕字数 / 镜头秒数 / 正文长短 / 标签数 / 报的起价
+// 由界面的人话旋钮填，这里把正文里的 {SUB_ZH_MIN} 之类占位符换掉。
+// 自定义指令里没有占位符时替换自动落空，返回原文本 —— 不会把用户改坏。
+import { readPromptParams, applyPromptParams } from '../prompt-params.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const client = new OpenAI({
-  apiKey: process.env.DEEPSEEK_API_KEY,
-  baseURL: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
-});
+// 懒加载（D10）：以前这里是模块顶层 new OpenAI()，没配 Key 时**连 --help 都崩**，
+// 报错是满屏 OpenAIError 堆栈，用户看不懂。改成调用时才建 client：
+// 只是看用法、只看参数、跑不需要文案的模式，都不会因为缺 Key 而挂。
+// 真要用 AI 而没有 Key 时，抛一句人话（index.js 的启动校验也会在花钱前先拦住）。
+let _client = null;
+function getClient() {
+  if (_client) return _client;
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey) {
+    const err = new Error(
+      '还没填 DeepSeek Key，文案生成用不了。\n' +
+      '   怎么填：打开软件 → 点左侧「配置」→ 找到「DeepSeek API Key」→ 粘贴 sk- 开头那串 → 保存。\n' +
+      '   去哪拿：platform.deepseek.com 注册后进「API keys」页面创建，充 10 块钱能出几百条文案。'
+    );
+    err.code = 'MISSING_DEEPSEEK_KEY';
+    throw err;
+  }
+  _client = new OpenAI({
+    apiKey,
+    baseURL: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
+  });
+  return _client;
+}
 
 function loadPrompt(type) {
+  // ① 用户在「养号设置 → 生成指令」里改过的（2026-12-10 老板口径「视频生成的指令由代码转为可视化可编辑」）
+  //    跟下面的 loadRequirements 同一套三级来源：用户改过的优先，出厂原文只读、永远不动。
+  const dataDir = String(process.env.XNOWPOST_DATA_DIR || '').trim();
+  if (dataDir) {
+    try {
+      const p = path.join(dataDir, 'config', 'prompts', `content_${type}.txt`);
+      if (fs.existsSync(p)) {
+        const t = fs.readFileSync(p, 'utf-8');
+        if (t.trim()) return t;
+      }
+    } catch {
+      /* 读不到就往出厂走，出厂原文永远不会缺 */
+    }
+  }
+  // ② 出厂原文
   return fs.readFileSync(
     path.join(__dirname, '..', '..', 'config', 'prompts', `content_${type}.txt`),
     'utf-8'
@@ -25,24 +66,41 @@ function loadPrompt(type) {
 }
 
 /**
+ * 业务线护栏（2026-12-15 装修串台事故后加）：
+ * 自定义需求必须落在自家卖的服务上，否则一律忽略、回退出厂默认。
+ * 事故经过：DATA_DIR\config\requirements.txt 里被写了「本地装修接单」的需求，
+ * 引擎优先读它，46 个号一夜之间全写装修文案。
+ *
+ * 2026-12-15 二次修订（老板口径「出厂默认要纯净、方便各行各业自定义」）：
+ * 原来只认刷量业务词（播放/点赞/粉丝/VPN…），卖装修、卖水果的客户写的要求
+ * 一律被丢弃、回退出厂模板 —— 软件只能自己用，卖不了第二家。
+ * 改成**有实质内容就认**：业务归属由用户自己在界面上写清，代码不替他决定卖什么。
+ */
+const MIN_CUSTOM_LEN = 10;
+function isCustomRequirement(t) {
+  return typeof t === 'string' && t.replace(/\s+/g, '').length >= MIN_CUSTOM_LEN;
+}
+
+/**
  * 「我的要求」—— 用户在界面上看到、能改的那段人话。
  *
  * 三级来源（2026-12-01 老板口径「我的要求要用户看得见、改坏了能恢复」）：
  *   ① <DATA_DIR>/config/requirements.txt —— 用户改过的（%APPDATA%\xnowpost\config\，
- *      覆盖安装不会丢；主进程通过 XNOWPOST_DATA_DIR 环境变量把它传进引擎）
+ *      覆盖安装不会丢；主进程通过 XNOWPOST_DATA_DIR 环境变量把它传进引擎）。
+ *      过 BRAND_LINE 才认，别的业务词一律不理（事故后加的护栏）。
  *   ② config/requirements（default.json 里的字段）—— 兼容手工配置
  *   ③ config/prompts/requirements_default.txt —— 出厂原文，只读，永远不动
  * 界面上点「恢复默认」= 删掉 ①，「我的要求」立刻回到 ③ 的原文。
  */
 export function loadRequirements() {
-  // ① 用户改过的
-  const dataDir = process.env.XNOWPOST_DATA_DIR;
+  // ① 用户改过的（过业务线护栏）
+  const dataDir = String(process.env.XNOWPOST_DATA_DIR || '').trim();
   if (dataDir) {
     try {
       const p = path.join(dataDir, 'config', 'requirements.txt');
       if (fs.existsSync(p)) {
         const t = fs.readFileSync(p, 'utf-8').trim();
-        if (t) return t;
+        if (isCustomRequirement(t)) return t;
       }
     } catch {
       /* 读不到就往下走，出厂原文永远不会缺 */
@@ -79,6 +137,20 @@ let forcedStrategyKey = '';  // --strategy 定向出稿（不指定就按权重�
 // 本条内容锁定的市场（overseas / domestic）。封面卡底部话术要按市场走，
 // index.js 拿不到 generateWithDedup 内部的局部变量，所以这里留一份。
 let activeMarket = '';
+/**
+ * 本轮抽到的策略 key（给封面左上角标签用：配置页七条角度里的「封面标签」按这个 key 覆盖）。
+ * 2026-12-13 复审 P2：以前封面把**内容标签**（tags[0]）当策略 key 传，配置页那个框永远是死配置。
+ */
+let activeStrategy = '';
+/**
+ * 本轮生效的品牌档案（品牌名 / 网址 / 兜底标题 / 七条角度覆盖，见 src/market-override.js）。
+ * 跟 activeMarket 一样是"这一轮"的上下文：生成开始时读一次，中途改配置不影响正在跑的这一条。
+ */
+let activeProfile = null;
+/** 拿当前的品牌档案。生成流程外（setUserTopic 这类早期入口）现读一次，反正 user.json 只有几百字节 */
+function currentProfile() {
+  return activeProfile || readProfileOverride();
+}
 let strictPolicy = false;   // 触发违规重试时置位，让提示词更狠
 let schemaFeedback = '';    // 结构不全（漏 title_en 等）时置位，追加到下一轮提示词末尾
 
@@ -145,8 +217,13 @@ function scrubContent(content) {
   return removed;
 }
 
+/** 本轮抽到的策略 key（封面左上角标签按它取配置页里改过的「封面标签」） */
+export function getActiveStrategy() {
+  return activeStrategy;
+}
+
 export function setUserTopic(topic) {
-  globalUserTopic = topic ? sanitizeBrand(sanitizeForPrompt(topic)).substring(0, 200) : '';
+  globalUserTopic = topic ? sanitizeBrand(sanitizeForPrompt(topic), currentProfile().brand).substring(0, 200) : '';
 }
 
 /**
@@ -181,7 +258,7 @@ export function setScreenshotContext(text) {
       (p.noPromise && PROMISE_RE.test(line));
     return !bad;
   });
-  globalScreenshotContext = sanitizeBrand(sanitizeForPrompt(lines.join('\n'))).substring(0, 1200);
+  globalScreenshotContext = sanitizeBrand(sanitizeForPrompt(lines.join('\n')), currentProfile().brand).substring(0, 1200);
 }
 
 function buildPrompt(template, strategy) {
@@ -190,10 +267,33 @@ function buildPrompt(template, strategy) {
   // ⚠️ 必须用**全局**正则替换：{SCENE_COUNT} 在提示词里出现多次
   //    （字段说明、节奏指南等处）。String.replace 传字符串只替换第一个，
   //    剩下的会原样发给模型，等于把占位符当正文读。
+  /**
+   * 内置模板里写死了「品牌: **XNOW（唯一品牌）**」「网站: xnow.taikon.top」「XNOW PRO」，
+   * 客户换了牌子/网址要跟着换 —— 不然客户填了「果园直发」，提示词还在教模型说 XNOW
+   * （2026-12-13 复审 P1：模板里没有 {BRAND} 占位符，替换表也不含 XNOW）。
+   * 品牌还是 XNOW、网址没填时这两步都是空操作，老机器行为一字不变。
+   */
+  const pf = currentProfile();
+  /**
+   * 客户填了「我卖什么」→ 模板里内置的两套业务清单（涨粉 / VPN / 投放）和
+   * 「## 推广硬约束」整段换成客户自己的（2026-12-13：以前只换品牌名，模板
+   * 第 12-57 行还在教模型讲 TikTok 涨粉，跟下面 marketRuleText 的「只许讲这一组
+   * 业务」两条指令打架，出稿全靠模型自觉）。
+   * 没填时 replaceBusinessSections 原样返回 —— 老机器一字不变。
+   */
+  const bizOv = readMarketOverride();
+  if (bizOv && bizOv.business) {
+    template = replaceBusinessSections(template, getMarket(strategy.market, bizOv) || MARKETS.overseas, bizOv, pf);
+  }
+  template = sanitizeBrand(swapBrandHost(template, pf.brandUrl), pf.brand);
   let prompt = template
     .replace(/\{STRATEGY_LABEL\}/g, sanitizeForPrompt(strategy.label))
     .replace(/\{STRATEGY_DESC\}/g, sanitizeForPrompt(strategy.desc))
     .replace(/\{SCENE_COUNT\}/g, String(getSceneCount()));
+
+  // 用户可调的「常用参数」（界面上的旋钮）：字幕字数、镜头秒数、正文长短、标签数、报的起价。
+  // 放在这里替换，跟上面几个运行时占位符同一层 —— 谁都不依赖谁，各换各的。
+  prompt = applyPromptParams(prompt, readPromptParams());
 
   // 「我的要求」= 界面上那段人话，放在整份提示词最前当总纲（2026-12-01 老板口径：
   // 「用户只描述想法、AI 负责翻译、要求必须显示出来」）。
@@ -212,10 +312,11 @@ ${prompt}`;
   // 市场隔离（2026-11-04 用户口径「海外和国内的业务要放在不同的视频里」）：
   // 模板里只保留两段"业务参考"文字，真正生效哪一段由这里决定 ——
   // 注入 {MARKET_LABEL} 和整块 {MARKET_RULE}（只给这个市场的业务 + 另一个市场的禁用词）。
-  const mk = getMarket(strategy.market) || MARKETS.overseas;
+  const marketOverride = readMarketOverride();
+  const mk = getMarket(strategy.market, marketOverride) || MARKETS.overseas;
   prompt = prompt
     .replace(/\{MARKET_LABEL\}/g, mk.label)
-    .replace(/\{MARKET_RULE\}/g, marketRuleText(mk.key));
+    .replace(/\{MARKET_RULE\}/g, marketRuleText(mk.key, marketOverride, currentProfile().strategies));
 
   if (globalUserTopic) {
     prompt = prompt.replace(/\{USER_TOPIC\}/g, `\n## 用户指定的主题（优先围绕此主题创作）\n${globalUserTopic}\n`);
@@ -239,12 +340,19 @@ ${globalScreenshotContext}
 3. 分镜描述要能对应到截图上的具体位置/信息，让观众觉得"这是有据可查的"。
 4. 如果截图里有关键数字（涨粉数、播放量、价格、涨幅），把它用进标题或首屏钩子。
 `;
-    // 截图里常带价格，上面的第 4 条会诱导模型写价格，这里立刻覆盖掉
+    // 截图里常带价格，上面的第 4 条会诱导模型写价格，这里立刻覆盖掉。
+    // 例句以前写死"自动点赞/播放/分享""无需账号密码""掉了自动补"（涨粉专用），
+    // 卖装修的客户传工地照片会被要求引用这些词。改成：客户填了业务描述就跟着业务走，
+    // 没填就用通用表述（产品名/服务项目/规格参数/工序/前后对比）。
+    const bizHint = String((marketOverride && marketOverride.business) || '').trim();
+    const exampleLine = bizHint
+      ? `"${bizHint.slice(0, 40)}"里提到的具体项目、服务、参数或对比`
+      : '产品名、服务项目、规格参数、施工工序、前后对比、真实评价';
     prompt = prompt.replace('4. 如果截图里有关键数字（涨粉数、播放量、价格、涨幅），把它用进标题或首屏钩子。',
-      `4. 必须至少引用 2 个截图里真实出现的**功能事实**，直接说出来，例如
-   "精选服务 100% 可用""自动点赞/播放/分享，只需填用户名""无需账号密码""掉了自动补"
+      `4. 必须至少引用 2 个截图里真实出现的**具体信息**，直接说出来，例如
+   ${exampleLine}
    —— 这些才是既能过审又有说服力的内容。
-5. 价格、优惠码、联系方式一律不许写；数字类信息只允许用涨粉/播放这类**成效**数字。`);
+5. 价格、优惠码、联系方式一律不许写；数字只许用截图里真实出现的。`);
   }
 
   // ===== 时长控制 =====
@@ -313,7 +421,8 @@ export function validateVideoContentForTest(data) { return validateVideoContent(
 
 function validateVideoContent(data) {
   const errors = [];
-  if (!data) return { valid: false, errors: ['返回为空'] };
+  const adjusted = [];
+  if (!data) return { valid: false, errors: ['返回为空'], adjusted };
   if (!data.title_zh || !data.title_zh.trim()) errors.push('缺少 title_zh');
   if (!data.title_en || !data.title_en.trim()) errors.push('缺少 title_en');
   if (!Array.isArray(data.scenes)) errors.push('scenes 不是数组');
@@ -329,12 +438,22 @@ function validateVideoContent(data) {
       if (!s.scene_text_zh || !s.scene_text_zh.trim()) errors.push(`分镜 ${i+1} 缺少 scene_text_zh`);
       if (!s.scene_text_en || !s.scene_text_en.trim()) errors.push(`分镜 ${i+1} 缺少 scene_text_en`);
       if (!s.image_desc || !s.image_desc.trim()) errors.push(`分镜 ${i+1} 缺少 image_desc`);
-      if (s.duration !== undefined && (s.duration < minDur || s.duration > maxDur)) {
-        errors.push(`分镜 ${i+1} duration ${s.duration} 超出 [${minDur},${maxDur}]`);
+      // 2026-12-02/12-03 事故：3.7~3.8 秒只超上限 0.1~0.2 秒，旧逻辑直接判整条视频作废，
+      // 两天各白扔一个号。现在轻微越界当场掐到区间内（记进 adjusted，调用方打日志），
+      // 只有离谱值（<min/2 或 >max*2，例如模型给出 25 秒）才当错误，免得被硬压成 3.6。
+      if (typeof s.duration === 'number' && Number.isFinite(s.duration)
+        && (s.duration < minDur || s.duration > maxDur)) {
+        if (s.duration >= minDur / 2 && s.duration <= maxDur * 2) {
+          const fixed = Math.min(maxDur, Math.max(minDur, Math.round(s.duration * 10) / 10));
+          adjusted.push(`分镜 ${i+1} ${s.duration}s→${fixed}s`);
+          s.duration = fixed;
+        } else {
+          errors.push(`分镜 ${i+1} duration ${s.duration} 离谱，允许 [${minDur},${maxDur}]`);
+        }
       }
     });
   }
-  return { valid: errors.length === 0, errors };
+  return { valid: errors.length === 0, errors, adjusted };
 }
 
 /**
@@ -385,7 +504,7 @@ async function callDeepSeek(sysPrompt, userPrompt, retries = 2) {
   const cfg = getDeepSeekConfig();
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const response = await client.chat.completions.create({
+      const response = await getClient().chat.completions.create({
         model: cfg.model,
         temperature: attempt === 0 ? cfg.temperature : cfg.retryTemperature, // 首次创意，重试时收紧
         max_tokens: cfg.maxTokens,
@@ -432,6 +551,17 @@ async function callDeepSeek(sysPrompt, userPrompt, retries = 2) {
 
       throw new Error(`DeepSeek 返回非法 JSON（已重试${retries}次）: ${raw.substring(0, 200)}`);
     } catch (err) {
+      // 2026-12-21 真机抓到的：DeepSeek 账户余额耗尽（HTTP 402 Insufficient Balance）时
+      // 这里照样退避重试两次 —— 每号白等 3 秒、白发 2 次请求；批量 56 号从第 11 个号起全是它，
+      // 日志只剩「退出码 1：结束但不完整：失败环节 视频」，看起来像网络/素材问题，看不出是欠费。
+      // 402/401/403 重试不会变好，与 image.js:633、vision.js:96 同一口径：直接抛人话，不再重试。
+      const fatal = fatalApiReason(err);
+      if (fatal) {
+        const e = new Error(fatal.why);
+        e.fatalApi = true;
+        e.apiStatus = fatal.status;
+        throw e;
+      }
       if (attempt < retries) {
         const delay = 1000 * Math.pow(2, attempt); // 退避 1s → 2s
         console.warn(`  ⚠️ API 调用失败（第${attempt+1}次）: ${err.message}，${delay}ms 后重试...`);
@@ -445,6 +575,8 @@ async function callDeepSeek(sysPrompt, userPrompt, retries = 2) {
 
 async function generateWithDedup(type) {
   const MAX = 5;
+  // 品牌档案（品牌名 / 网址 / 兜底标题 / 七条角度）本轮读一次：中途改配置不影响正在跑的这条
+  activeProfile = readProfileOverride();
   // 上一轮如果抛错退出，schemaFeedback/strictPolicy 会留在模块变量里（同一进程先跑视频
   // 再跑图文时就会把"上次缺字段"的提醒串到这次）。每次进新的一轮先清干净。
   schemaFeedback = '';
@@ -452,17 +584,24 @@ async function generateWithDedup(type) {
   // 市场锁定（2026-11-04 用户口径「海外和国内的业务放在不同的视频里」）：
   // 优先级 = --strategy 指定 > 用户主题里明确提到的市场 > 第一条抽到谁就锁谁。
   // **一轮生成里市场不许变**：否则"重写修串台"可能换成另一个市场，越修越乱。
-  const forced = forcedStrategyKey ? getStrategy(forcedStrategyKey) : null;
-  let lockedMarket = (forced && forced.market) || marketFromTopic(globalUserTopic) || '';
+  const forced = forcedStrategyKey ? getStrategy(forcedStrategyKey, activeProfile.strategies) : null;
+  /**
+   * 优先级：--strategy 指定 > **用户配的「这套业务属于」** > 主题里提到的市场 > 第一条抽到谁就锁谁。
+   * 中间这条是复审抓到的硬伤：客户按手册选「国内市场」，可国内池只有 1 条策略（5/95），
+   * 不锁的话 95% 的稿子还在抽海外策略，客户整段业务进不去（2026-12-13 复审 P5）。
+   */
+  const marketOv = readMarketOverride();
+  let lockedMarket = (forced && forced.market) || (marketOv && marketOv.market) || marketFromTopic(globalUserTopic) || '';
   // 本轮已经撞过标题的策略：重试时不再抽它（同一策略 + 同市场，模型输出高度收敛，
   // 2026-11-21 实测抽回同一族就一路吐近义句，5 次跑完照样重复）。
   const usedStrategies = new Set();
   for (let attempt = 0; attempt < MAX; attempt++) {
     // 定向策略优先；否则在锁定市场内按权重抽签（没锁 = 全池，抽到即锁）
-    const strategy = forced || pickStrategy(lockedMarket, usedStrategies);
+    const strategy = forced || pickStrategy(lockedMarket, usedStrategies, activeProfile.strategies);
     if (!lockedMarket) lockedMarket = strategy.market || '';
     activeMarket = lockedMarket || 'overseas';   // 给封面卡话术用（拿不到就按海外口径）
-    const mk = getMarket(strategy.market) || MARKETS.overseas;
+    activeStrategy = strategy.key || '';         // 给封面左上角标签用（配置页按 key 覆盖）
+    const mk = getMarket(strategy.market, readMarketOverride()) || MARKETS.overseas;
     if (attempt === 0) {
       console.log(`  🎯 本条只做「${mk.label}」市场 · 方向: ${strategy.label}`);
     }
@@ -477,9 +616,9 @@ async function generateWithDedup(type) {
     // 品牌归一（2026-11-04 用户口径「不要出现上游品牌，用我的品牌 XNOW」）：
     // 模型偶尔会把素材/截图里的招牌名照抄进标题，而标题会原样写进 文案.txt/描述.txt
     // 交给发布器 —— 发出去撤不回来。这里在**任何校验之前**先硬替换，改了什么要打出来。
-    const rebranded = sanitizeBrandDeep(content);
+    const rebranded = sanitizeBrandDeep(content, activeProfile.brand);
     if (rebranded.length) {
-      console.log(`  🏷️ 品牌归一（上游品牌 → XNOW）：${rebranded.slice(0, 6).join(', ')}${rebranded.length > 6 ? ` 等 ${rebranded.length} 处` : ''}`);
+      console.log(`  🏷️ 品牌归一（上游品牌 → ${activeProfile.brand}）：${rebranded.slice(0, 6).join(', ')}${rebranded.length > 6 ? ` 等 ${rebranded.length} 处` : ''}`);
     }
 
     const title = content.title_zh;
@@ -490,6 +629,10 @@ async function generateWithDedup(type) {
     // 现在把校验搬进循环：缺字段就带着"缺什么"重问；最后一次还缺 → 用中文兜底填英文位，
     // 宁可英文位是中文（日志里明说），也不要整轮报废。
     const structural = type === 'video' ? validateVideoContent(content) : validatePostContent(content);
+    // 分镜时长被自动修正（2026-12-04 事故）：只记日志，不打断流程
+    if (structural.adjusted && structural.adjusted.length) {
+      console.log(`  🩹 分镜时长自动修正（不再整条报废）：${structural.adjusted.join('；')}`);
+    }
     if (!structural.valid) {
       const missing = structural.errors.filter((e) => /缺少|不是数组|为空/.test(e));
       const retryable = missing.length > 0 && attempt < MAX - 1;
@@ -595,10 +738,10 @@ async function generateWithDedup(type) {
     const removed = scrubContent(content);
     if (removed.length) {
       console.log(`  🧹 已过滤敏感片段: ${removed.join(', ')}`);
-      if (!content.title_zh) content.title_zh = '稳、快、不掉链子的涨粉方案';
+      if (!content.title_zh) content.title_zh = currentProfile().fallbackTitle;
     }
     // 清洗可能把被替换的句子重新拼回来，最后再归一一次品牌（幂等，跑两遍不花钱）
-    sanitizeBrandDeep(content);
+    sanitizeBrandDeep(content, activeProfile.brand);
     strictPolicy = false;
 
     // 导入去重模块保存标题 + 完整内容

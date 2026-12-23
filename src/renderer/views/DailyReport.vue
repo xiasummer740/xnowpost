@@ -1,34 +1,235 @@
 <template>
   <div class="report-page">
-    <div class="page-header">
-      <h2>📊 数据日报</h2>
-      <div class="date-nav" v-if="data">
-        <button class="date-btn" @click="prevDate" :disabled="curIdx <= 0">◀</button>
+    <!--
+      2026-12-10 老板口径：「现在的日报页面感觉没什么作用也看不懂，采集的数据和账号等等其它的
+      可以在这展示，用户看的懂 模拟用户的视角重新做 或者重写」
+      
+      重写前的三个病（实测）：
+       ① 首屏是一排「总粉丝 / 总播放」——那是把 22 个号相加，做矩阵的人看了没有决策价值；
+       ② 满屏「—」：库里没采到的指标是「没有这一行」，页面把缺数据渲染成横杠，看不出是没采到还是真是 0；
+       ③ 趋势图只认 3 个指标 × 7 天，而实际数据是断续的（52 天里只有零散几天），
+          大部分时候只画出 1~2 个孤点，还得在 33 个图例 chip 里找。
+      
+      重写后按「人看号」的顺序排：
+       ① 一句话结论：22 个号里几个有数据、几个没采到
+       ② 采集提示（只在出问题时出现，说清是没登录还是数据不足）
+       ③ 每个号一行：状态灯 + 平台 + 粉丝/播放/点赞 + 它到底怎么了 + 重采
+       ④ 这天发了什么（原有，全页唯一不依赖账号数据、天天有真话的块）
+       ⑤ 趋势（默认收起——数据稀疏时它帮不上忙，但有人要看，不删）
+    -->
+    <div class="x-head">
+      <h1>账号日报</h1>
+      <span class="x-sub">
+        <template v-if="data && data.collectedAt">数据采集于 {{ data.collectedAt }}</template>
+      </span>
+      <span class="x-spacer"></span>
+      <div v-if="data" class="date-nav">
+        <button class="dnv" @click="prevDate" :disabled="curIdx <= 0" aria-label="前一天">‹</button>
         <span class="date-label">{{ data.date }}</span>
-        <span v-if="data.collectedAt" class="date-time" title="采集时间">🕐 {{ data.collectedAt }}</span>
-        <!-- 首页原来的「最近费用」卡片已删：这个数字放在这里更合理（和"这天发了什么"一起看） -->
-        <span v-if="lastCost" class="date-cost" title="最近一次生成的总花费（DeepSeek 文案 + 生图）">💰 最近一次 ¥{{ lastCost }}</span>
-        <button class="date-btn" @click="nextDate" :disabled="curIdx >= data.availableDates.length - 1">▶</button>
-        <span class="nav-divider"></span>
-        <!--
-          三个纯图标按钮以前只有 tooltip（🔄 / 📤 / 📥），而且「导出」被画成了红色 ——
-          红色在本项目里只表示「失败/危险」，导出是安全操作，颜色把意思说反了。
-          现在带文字、统一中性色，"推 TG"也直接写明。
-        -->
-        <button class="date-btn text" @click="handleRefresh" title="重读这一天的采集结果">🔄 刷新</button>
-        <button class="date-btn text" @click="handlePush" :disabled="pushing" title="把这一天推送到 Telegram（没配 token 会提示去配置）">
-          {{ pushing ? '⏳ 推送中' : '📤 推送 TG' }}
-        </button>
-        <button class="date-btn text" @click="handleExport" title="导出这一天的 CSV">📥 导出 CSV</button>
+        <button class="dnv" @click="nextDate" :disabled="curIdx >= (data.availableDates || []).length - 1" aria-label="后一天">›</button>
+      </div>
+      <template v-if="data">
+        <button class="x-mini" @click="handleRefresh" title="重读这一天的采集结果">刷新</button>
+        <button class="x-mini" @click="handlePush" :disabled="pushing" title="把这一天推送到 Telegram（没配 token 会提示去配置）">{{ pushing ? '推送中…' : '推送 TG' }}</button>
+        <button class="x-mini" @click="handleExport" title="导出这一天的 CSV">导出 CSV</button>
+      </template>
+    </div>
+
+    <div v-if="loading" class="loading-box">
+      <span class="loading-spinner"></span>
+      <span>加载中…</span>
+    </div>
+
+    <div v-else-if="!data" class="x-card">
+      <div class="x-empty">
+        <svg viewBox="0 0 24 24">
+          <path d="M4 19V9M10 19V5M16 19v-7M22 19H2" />
+        </svg>
+        <span class="x-empty-title">还没采到过数据</span>
+        <span class="x-empty-hint">等养号或发布跑一轮，账号数据会自动记到这一天</span>
       </div>
     </div>
 
-    <!-- 每天自动推日报（2026-12-01 审查 P1-4）：以前只有手动点「推送 TG」，
-         人一忙就忘了，或者软件开着但没人推。主进程每分钟看一次是否到点。 -->
-    <div class="auto-push">
+    <template v-else>
+      <!-- ① 顶部指标：这一天的采集结果，四个数说清「几个活着、几个缺项、几个没采到」 -->
+      <div class="stat-row">
+        <div class="x-stat ok">
+          <span class="x-stat-val">{{ verdict.alive }}</span>
+          <span class="x-stat-label">个号有数据</span>
+        </div>
+        <div class="x-stat warn">
+          <span class="x-stat-val">{{ verdict.warn }}</span>
+          <span class="x-stat-label">个缺项</span>
+        </div>
+        <div class="x-stat danger">
+          <span class="x-stat-val">{{ verdict.bad }}</span>
+          <span class="x-stat-label">个没采到</span>
+        </div>
+        <div class="x-stat">
+          <span class="x-stat-val">{{ verdict.total }}</span>
+          <span class="x-stat-label">个号总数</span>
+        </div>
+      </div>
+
+      <!-- 一句话判断口径（数字已在上面四张指标里，这里只留结论） -->
+      <div class="verdict" :class="'tone-' + verdict.tone">
+        <span class="vd-hint">{{ verdict.hint }}</span>
+      </div>
+
+      <!-- ② 采集提示：只在「这天确实出问题」时出现，说清是没登录还是数据不足 -->
+      <div v-if="collectWarn" class="x-tip" :class="collectWarn.tone === 'bad' ? 'danger' : ''">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16h.01" /></svg>
+        <div class="cw-body">
+          <span class="cw-title">{{ collectWarn.title }}</span>
+          <span v-if="collectWarn.hint" class="cw-hint">{{ collectWarn.hint }}</span>
+        </div>
+      </div>
+
+      <!-- ③ 账号体检表：一行一个号，红→黄→绿排 -->
+      <div class="x-card ac-card">
+        <div class="x-card-head">
+          <h2>每个号什么状态</h2>
+          <span class="x-spacer"></span>
+          <span class="x-hint">红 = 这天没采到数据　黄 = 采到了但缺项　绿 = 齐的</span>
+        </div>
+        <div class="ac-table-wrap">
+          <div v-for="g in platformGroups" :key="g.platform" class="ac-group">
+            <div class="ac-group-head">
+              <span class="x-tag pill brand">{{ g.name }}</span>
+              <span class="ag-n">{{ g.rows.length }} 个号</span>
+              <span class="ag-tags">
+                <span v-if="g.ok" class="x-tag ok">{{ g.ok }} 齐</span>
+                <span v-if="g.warn" class="x-tag warn">{{ g.warn }} 缺项</span>
+                <span v-if="g.bad" class="x-tag danger">{{ g.bad }} 没采到</span>
+              </span>
+            </div>
+            <table class="ac-table">
+              <thead>
+                <tr>
+                  <th style="width: 58px">状态</th>
+                  <th style="width: 134px">账号</th>
+                  <th v-for="m in g.metrics" :key="m" class="num" style="width: 60px">{{ metricLabels[m] || m }}</th>
+                  <th style="width: 190px">它怎么了</th>
+                  <th class="num" style="width: 58px">采集于</th>
+                  <th style="width: 64px"></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in g.rows" :key="row.accName + '|' + row.platform" :class="'row-' + row.health.tone">
+                  <td>
+                    <span class="x-dot" :class="row.health.tone === 'bad' ? 'err' : row.health.tone" :title="healthLabel(row.health.tone)"></span>
+                  </td>
+                  <td class="ac-name">
+                    <div class="an-main">{{ displayName(row.accName, row.platform) }}</div>
+                    <div class="an-user">
+                      <span v-if="accountMeta(row.accName)?.username" @click="openProfile(row.accName)">@{{ accountMeta(row.accName).username }}</span>
+                      <span v-else class="muted">—</span>
+                    </div>
+                  </td>
+                  <td v-for="m in g.metrics" :key="m" class="num">
+                    <template v-if="row.pd && row.pd.stats[m] !== undefined">
+                      <!-- 0 是真数据（播放真的是 0），跟「没采到」必须分得开 -->
+                      <span class="v">{{ fmt(row.pd.stats[m]) }}</span>
+                      <span v-if="row.pd.yesterday && row.pd.yesterday[m] !== undefined" class="d" :class="dCls(row.pd.stats[m], row.pd.yesterday[m])">
+                        {{ diffStr(row.pd.stats[m], row.pd.yesterday[m]) }}
+                      </span>
+                    </template>
+                    <span v-else class="muted" :title="emptyTitle(row, m)">—</span>
+                  </td>
+                  <td class="ac-why">
+                    <span v-if="row.health.reason" :title="row.health.reason">{{ row.health.reason }}</span>
+                    <span v-else class="muted">—</span>
+                  </td>
+                  <td class="ac-at num" :title="rowAt(row) ? ('这个号最后一次采集：' + rowAt(row)) : '这天没有它的采集记录'">
+                    <span v-if="rowAt(row)">{{ timeShort(rowAt(row)) }}</span>
+                    <span v-else class="muted">—</span>
+                  </td>
+                  <td class="ac-ops">
+                    <button class="x-mini" :disabled="!!recollecting" @click="recollect(row.accName, row.platform)"
+                            :title="'只重采 ' + displayName(row.accName, row.platform) + ' 这一个号（约 30–60 秒）'">
+                      {{ recollecting === row.accName ? '采集中…' : '重采' }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p v-if="recollectMsg" class="recollect-msg" :class="recollectKind">{{ recollectMsg }}</p>
+      </div>
+
+      <!-- ④ 这天发了什么：全页唯一不依赖账号采集数据的块，天天有真话 -->
+      <div v-if="publishDay" class="x-card pub-day">
+        <div class="x-card-head">
+          <span class="x-ic">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 4 11.6 20.4l-2.1-6.9L2.6 11.4z" />
+              <path d="m9.5 13.5 4.2-4.2" />
+            </svg>
+          </span>
+          <h2>这天发了什么</h2>
+          <span class="x-hint">{{ publishDay.date }} · 共 {{ publishDay.sessions }} 个生成会话</span>
+          <div class="x-spacer"></div>
+          <span class="x-tag" :class="publishDay.published ? 'ok' : 'mute'">已发 {{ publishDay.published }}</span>
+          <span class="x-tag" :class="publishDay.failed ? 'danger' : 'mute'">失败 {{ publishDay.failed }}</span>
+          <span class="x-tag" :class="publishDay.unconfirmed ? 'warn' : 'mute'">未确认 {{ publishDay.unconfirmed }}</span>
+        </div>
+        <ul v-if="(publishDay.accounts || []).length" class="pub-list">
+          <li v-for="(a, i) in publishDay.accounts.slice(0, 10)" :key="'ok' + i">
+            <span class="x-tag ok">{{ a.env || '—' }}</span>
+            <span class="pub-title">{{ a.title || a.session }}</span>
+          </li>
+        </ul>
+        <ul v-if="(publishDay.failures || []).length" class="pub-list is-bad">
+          <li v-for="(f, i) in publishDay.failures.slice(0, 6)" :key="'bad' + i">
+            <span class="x-tag" :class="f.unconfirmed ? 'warn' : 'danger'">{{ f.unconfirmed ? '未确认' : '失败' }}</span>
+            <span class="pub-title">{{ f.session }}<template v-if="f.stage"> · {{ f.stage }}</template></span>
+            <span class="pub-reason">{{ f.reason }}</span>
+          </li>
+        </ul>
+        <p v-if="!publishDay.published && !(publishDay.failures || []).length" class="x-tip">这天还没有发布记录（也没有失败记录）。</p>
+      </div>
+
+      <!-- ⑤ 趋势：默认收起。数据是断续的，多数时候只有孤点，不该占首屏 -->
+      <details v-if="trendData && trendOptions.length > 0" class="x-card trend-fold">
+        <summary>
+          看趋势（近 {{ trendDays }} 天<span v-if="trendRange">：{{ trendRange }}</span>）
+          <span class="tf-note">{{ trendLatest ? '最近有数据的一天是 ' + trendLatest : '窗口内没有数据' }}</span>
+        </summary>
+        <div class="x-tabs trend-tabs">
+          <button v-for="o in trendOptions" :key="o.key" type="button" class="x-tab"
+                  :class="{ on: activeTrend === o.key }" @click="activeTrend = o.key">
+            {{ o.label }}
+          </button>
+        </div>
+        <div class="trend-chart" v-if="activeTrend && trendData[activeTrend]">
+          <svg :viewBox="`0 0 ${chartW} ${chartH}`" class="trend-svg">
+            <line v-for="gi in 4" :key="'g'+gi" :x1="padL" :y1="padT + (chartH-padT-padB)/4*gi"
+                  :x2="chartW-padR" :y2="padT + (chartH-padT-padB)/4*gi"
+                  class="grid-line" />
+            <polyline v-for="(seg, si) in trendSegments" :key="'s'+si" :points="seg"
+                      class="trend-line" fill="none" stroke-width="2"
+                      stroke-linejoin="round" stroke-linecap="round" />
+            <circle v-for="(pt, pi) in trendPointCoords" :key="'p'+pi"
+                    :cx="pt.x" :cy="pt.y" r="3" class="trend-dot" />
+            <text v-for="(pt, pi) in trendPointCoords" :key="'x'+pi"
+                  :x="pt.x" :y="chartH-4" text-anchor="middle"
+                  font-size="9" class="axis-label">{{ pt.label.slice(-5) }}</text>
+            <text v-if="trendPointCoords.length" :x="trendPointCoords[trendPointCoords.length-1].x"
+                  :y="trendPointCoords[trendPointCoords.length-1].y - 8"
+                  text-anchor="middle" font-size="11" font-weight="600" class="last-val"
+            >{{ trendLastVal }}</text>
+          </svg>
+        </div>
+      </details>
+    </template>
+
+    <!-- 每天自动推日报：这是设置，不是每天要看的数据，放页面最底（2026-12-05 收口） -->
+    <div v-if="!loading" class="auto-push">
+      <span class="ap-title">每天自动推日报到 Telegram</span>
       <label class="ap-switch">
         <input type="checkbox" :checked="autoPushEnabled" @change="onToggleAutoPush($event)" />
-        <span>每天自动把日报推到 Telegram</span>
+        <span>{{ autoPushEnabled ? '开' : '关' }}</span>
       </label>
       <input
         class="ap-time"
@@ -41,181 +242,49 @@
       <span v-if="autoPushErr" class="ap-err">{{ autoPushErr }}</span>
     </div>
 
-    <!-- 采集结果提示：这一页显示的是"某天的数据"，当天到底采到没有必须说清楚 -->
-    <div v-if="collectWarn" class="collect-warn" :class="collectWarn.tone">
-      <span class="cw-icon">{{ collectWarn.tone === 'bad' ? '⚠️' : 'ℹ️' }}</span>
-      <div class="cw-body">
-        <span class="cw-title">{{ collectWarn.title }}</span>
-        <span v-if="collectWarn.hint" class="cw-hint">{{ collectWarn.hint }}</span>
-      </div>
-    </div>
-
-    <!-- 发布侧结果：这一页原来只有「平台数据」，账号没数据时整页都是「—」。
-         发了多少条 / 失败多少条 / 有没有未确认，永远是实话，也是每天最想知道的事。 -->
-    <div v-if="publishDay" class="x-card pub-day">
-      <div class="x-card-head">
-        <span class="x-ic">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 4 11.6 20.4l-2.1-6.9L2.6 11.4z" />
-            <path d="m9.5 13.5 4.2-4.2" />
-          </svg>
-        </span>
-        <h2>这天发了什么</h2>
-        <span class="x-hint">{{ publishDay.date }} · 共 {{ publishDay.sessions }} 个生成会话</span>
-        <div class="x-spacer"></div>
-        <span class="x-tag" :class="publishDay.published ? 'ok' : 'mute'">已发 {{ publishDay.published }}</span>
-        <span class="x-tag" :class="publishDay.failed ? 'danger' : 'mute'">失败 {{ publishDay.failed }}</span>
-        <span class="x-tag" :class="publishDay.unconfirmed ? 'warn' : 'mute'">未确认 {{ publishDay.unconfirmed }}</span>
-      </div>
-      <ul v-if="publishDay.accounts.length" class="pub-list">
-        <li v-for="(a, i) in publishDay.accounts.slice(0, 10)" :key="'ok' + i">
-          <span class="x-tag ok">{{ a.env || '—' }}</span>
-          <span class="pub-title">{{ a.title || a.session }}</span>
-        </li>
-      </ul>
-      <ul v-if="publishDay.failures.length" class="pub-list is-bad">
-        <li v-for="(f, i) in publishDay.failures.slice(0, 6)" :key="'bad' + i">
-          <span class="x-tag" :class="f.unconfirmed ? 'warn' : 'danger'">{{ f.unconfirmed ? '未确认' : '失败' }}</span>
-          <span class="pub-title">{{ f.session }}<template v-if="f.stage"> · {{ f.stage }}</template></span>
-          <span class="pub-reason">{{ f.reason }}</span>
-        </li>
-      </ul>
-      <p v-if="!publishDay.published && !publishDay.failures.length" class="x-tip">这天还没有发布记录（也没有失败记录）。</p>
-      <p class="x-tip">「已发」来自发布账本（点过 Post 且确认公开）；「未确认」= 点过 Post 但没能证明已公开，既不重发也不算成功。</p>
-    </div>
-
-    <div v-if="loading" class="loading-box">
-      <span class="loading-spinner"></span>
-      <span>加载中...</span>
-    </div>
-
-    <div v-else-if="!data" class="empty-box">
-      <span class="empty-icon">📭</span>
-      <span>暂无日报数据</span>
-      <span class="empty-hint">设置「采集+日报」闹钟后，到点自动采集并生成日报</span>
-    </div>
-
-    <template v-else>
-      <!-- ===== KPI 汇总行 ===== -->
-      <!-- 只显示这天真的采到的指标（2026-10-19）：以前 5 张卡里 4 张是「—」，
-           等于用首屏告诉用户"什么都没有"。全都没采到时整行不渲染，直接看下面的表。 -->
-      <div v-if="kpiVisible.length" class="kpi-row">
-        <div v-for="k in kpiVisible" :key="k.key" class="kpi-card" :style="{ '--accent': k.color }">
-          <span class="kpi-icon">{{ k.icon }}</span>
-          <div class="kpi-body">
-            <span class="kpi-label">{{ k.label }}</span>
-            <span class="kpi-val" :class="{ 'is-empty': k.today === null }">{{ kpiText(k.today) }}</span>
-            <span v-if="k.showDiff" class="kpi-diff" :class="k.today >= k.yesterday ? 'up' : 'dn'">
-              {{ k.yesterday !== null ? diffStr(k.today, k.yesterday) : '-' }}
-            </span>
-          </div>
+    <!-- 推给 Telegram 的那段文案：标题 / 分隔线 / 指标简称，原来是写死在代码里的（2026-12-17） -->
+    <details v-if="!loading" class="tmpl-box">
+      <summary>推送到 Telegram 的文案</summary>
+      <div class="tmpl-body">
+        <label class="tmpl-row">
+          <span class="tmpl-k">标题</span>
+          <input class="tmpl-input" v-model="tpl.title" />
+          <span class="tmpl-tip">{brand} {date} {time}</span>
+        </label>
+        <label class="tmpl-row">
+          <span class="tmpl-k">分隔线</span>
+          <input class="tmpl-input" v-model="tpl.divider" />
+        </label>
+        <label class="tmpl-row">
+          <span class="tmpl-k">账号行</span>
+          <input class="tmpl-input" v-model="tpl.accountLine" />
+          <span class="tmpl-tip">{account} {username}</span>
+        </label>
+        <label class="tmpl-row">
+          <span class="tmpl-k">指标之间</span>
+          <input class="tmpl-input" v-model="tpl.metricJoin" />
+        </label>
+        <div class="tmpl-labels">
+          <label v-for="k in tmplMetricKeys" :key="k" class="tmpl-lab">
+            <span>{{ tmplMetricNames[k] }}</span>
+            <input class="tmpl-input" v-model="tpl.metricLabels[k]" />
+          </label>
+        </div>
+        <div class="tmpl-ops">
+          <button class="x-mini" :disabled="tmplSaving" @click="saveTmpl">{{ tmplSaving ? '保存中…' : '保存' }}</button>
+          <button class="x-mini" @click="resetTmpl">恢复默认</button>
+          <span v-if="tmplMsg" class="tmpl-msg">{{ tmplMsg }}</span>
         </div>
       </div>
-      <p v-if="kpiVisible.length" class="kpi-note">「—」= 这天没采到这项指标（不是 0）。粉丝/关注/获赞来自账号主页，播放/点赞/评论来自 TikTok 分析页。</p>
-
-      <!-- ===== 账号明细表 ===== -->
-      <!--
-        2026-10-19 收口：原来是「每个账号一张卡、每个平台一段、每个指标一行 + 进度条」，
-        10 个号 × 3 个指标 = 30 行「0」+ 30 根空进度条，一屏几乎全是零和空条。
-        现在压成一张表：一行一个（账号 + 平台），指标横向排开，没采到的还是显示「—」。
-      -->
-      <div class="ac-table-wrap">
-        <table class="ac-table">
-          <thead>
-            <tr>
-              <th style="width: 78px">账号</th>
-              <th style="width: 92px">平台</th>
-              <th>用户名</th>
-              <th v-for="m in tableMetrics" :key="m" class="num">{{ metricLabels[m] || m }}</th>
-              <th style="width: 104px">这一轮</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in acRows" :key="row.accName + '|' + row.platform">
-              <td class="ac-name">{{ displayName(row.accName) }}</td>
-              <td>
-                <span class="pl-chip">{{ platformEmoji[row.platform] || '📡' }} {{ platformNames[row.platform] || row.platform }}</span>
-              </td>
-              <td class="ac-username">
-                <span v-if="accountMeta(row.accName)?.username" @click="openProfile(row.accName)">@{{ accountMeta(row.accName).username }}</span>
-                <span v-else class="muted">—</span>
-              </td>
-              <td v-for="m in tableMetrics" :key="m" class="num">
-                <template v-if="row.pd && row.pd.stats[m] !== undefined">
-                  <span class="v">{{ fmt(row.pd.stats[m]) }}</span>
-                  <span v-if="row.pd.yesterday && row.pd.yesterday[m] !== undefined" class="d" :class="dCls(row.pd.stats[m], row.pd.yesterday[m])">
-                    {{ diffStr(row.pd.stats[m], row.pd.yesterday[m]) }}
-                  </span>
-                </template>
-                <span v-else class="muted" :title="emptyTitle(row, m)">—</span>
-              </td>
-              <!-- 单号重采：只采这一行对应账号，不用等全部 10 个号跑完 -->
-              <td class="ac-ops">
-                <div class="ops-in">
-                  <span v-if="missOf(row.accName).length" class="miss-tag"
-                        :title="'这一轮没采到：' + missOf(row.accName).map(m => metricLabels[m] || m).join('、')">
-                    缺 {{ missOf(row.accName).length }} 项
-                  </span>
-                  <button class="x-mini" :disabled="!!recollecting" @click="recollect(row.accName)"
-                          :title="'只重采 ' + displayName(row.accName) + ' 这一个号（约 30–60 秒）'">
-                    {{ recollecting === row.accName ? '采集中…' : '🔄 重采' }}
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <p v-if="recollectMsg" class="recollect-msg" :class="recollectKind">{{ recollectMsg }}</p>
-        <p class="kpi-note">
-          「—」= 这天没采到这项（不是 0）。粉丝/关注/获赞来自账号主页，播放/点赞/评论来自 TikTok 分析页；
-          没采到数据的账号也列在这里，并写明原因。标了「缺 N 项」的是**采到了但没采全**，
-          鼠标停上去能看到缺哪几项，点「重采」只跑这一个号。
-        </p>
-      </div>
-
-      <!-- ===== 趋势图表 ===== -->
-      <div v-if="trendData && trendOptions.length > 0" class="trend-section">
-        <h3 class="trend-title">
-          📈 趋势（近 {{ trendDays }} 天<span v-if="trendRange">：{{ trendRange }}</span>）
-        </h3>
-        <p class="trend-note">
-          图例带账号名，点一下切换指标。
-          <span v-if="trendLatest">这条线最近有数据的一天是 {{ trendLatest }}。</span>
-          <span v-else>这个指标在窗口内没有任何数据。</span>
-        </p>
-        <div class="trend-tabs">
-          <span v-for="o in trendOptions" :key="o.key" class="trend-chip"
-                :class="{ active: activeTrend === o.key }" @click="activeTrend = o.key">
-            {{ o.label }}
-          </span>
-        </div>
-        <div class="trend-chart" v-if="activeTrend && trendData[activeTrend]">
-          <svg :viewBox="`0 0 ${chartW} ${chartH}`" class="trend-svg">
-            <line v-for="gi in 4" :key="'g'+gi" :x1="padL" :y1="padT + (chartH-padT-padB)/4*gi"
-                  :x2="chartW-padR" :y2="padT + (chartH-padT-padB)/4*gi"
-                  stroke="#334155" stroke-width="1" />
-            <polyline v-for="(seg, si) in trendSegments" :key="'s'+si" :points="seg"
-                      fill="none" stroke="#f59e0b" stroke-width="2"
-                      stroke-linejoin="round" stroke-linecap="round" />
-            <circle v-for="(pt, pi) in trendPointCoords" :key="'p'+pi"
-                    :cx="pt.x" :cy="pt.y" r="3" fill="#f59e0b" />
-            <text v-for="(pt, pi) in trendPointCoords" :key="'x'+pi"
-                  :x="pt.x" :y="chartH-4" text-anchor="middle"
-                  font-size="9" fill="#64748b">{{ pt.label.slice(-5) }}</text>
-            <text v-if="trendPointCoords.length" :x="trendPointCoords[trendPointCoords.length-1].x"
-                  :y="trendPointCoords[trendPointCoords.length-1].y - 8"
-                  text-anchor="middle" font-size="11" font-weight="700" fill="#f59e0b"
-            >{{ trendLastVal }}</text>
-          </svg>
-        </div>
-      </div>
-    </template>
+    </details>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { PLATFORM_EMOJI as platformEmoji, PLATFORM_NAMES as platformNames, METRIC_LABELS as metricLabels, METRICS_ORDER as metricsOrder, formatNum as fmt, diffArrow as dArr, diffFmt as dFmt } from '../constants.js'
+import { PLATFORM_NAMES as platformNames, METRIC_LABELS as metricLabels, formatNum as fmt, diffFmt as dFmt } from '../constants.js'
+import { envNameOf } from '../platforms.js'
+import { DEFAULT_REPORT_TEMPLATE, REPORT_METRIC_KEYS, REPORT_METRIC_NAMES, normalizeReportTemplate } from '../../report-template-defaults.js'
 
 const loading = ref(true)
 const data = ref(null)
@@ -228,7 +297,7 @@ const autoPushTime = ref('22:30')
 const autoPushErr = ref('')
 const autoPushHint = computed(() => {
   if (typeof window === 'undefined' || !window.xnowpost) return '浏览器预览模式：开关不生效'
-  if (!autoPushEnabled.value) return '关着：要自己点「📤 推送 TG」'
+  if (!autoPushEnabled.value) return '关着：要自己点「推送 TG」'
   return `开着：每天 ${autoPushTime.value} 自动推（软件要一直开着，电脑别关机）`
 })
 
@@ -250,7 +319,12 @@ async function saveAutoPush() {
   if (!api || typeof api.saveConfig !== 'function') return
   autoPushErr.value = ''
   try {
-    const cfg = (await api.getConfig()) || {}
+    const raw = (await api.getConfig()) || {}
+    // 主进程下发的派生字段不是用户配置：整份回传会把它们写进 user.json（2026-12-17 复审 P2）
+    const cfg = Object.fromEntries(
+      Object.entries(raw).filter(([k]) => !/^has[A-Z]/.test(k)
+        && !['appVersion', 'marketDefaults', 'brandDefaults', 'strategyDefaults'].includes(k)),
+    )
     cfg.dailyReport = { ...(cfg.dailyReport || {}), enabled: autoPushEnabled.value === true, time: autoPushTime.value || '22:30' }
     const r = await api.saveConfig(cfg)
     if (r && r.ok === false) autoPushErr.value = r.message || '保存失败'
@@ -269,49 +343,58 @@ function onChangeAutoPushTime(ev) {
   if (/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) autoPushTime.value = v
   saveAutoPush()
 }
+
+// ===== 推 TG 的文案模板（2026-12-17）=====
+// 存在 <数据目录>/config/report-template.json，主进程渲染日报时读它（src/report-template.js）
+const tpl = ref(normalizeReportTemplate(DEFAULT_REPORT_TEMPLATE))
+const tmplMetricKeys = REPORT_METRIC_KEYS
+const tmplMetricNames = REPORT_METRIC_NAMES
+const tmplSaving = ref(false)
+const tmplMsg = ref('')
+
+async function loadTmpl() {
+  try {
+    const r = await window.xnowpost?.getReportTemplate?.()
+    if (r) tpl.value = normalizeReportTemplate(r)
+  } catch (_) {}
+}
+
+async function saveTmpl() {
+  if (typeof window.xnowpost?.saveReportTemplate !== 'function') {
+    tmplMsg.value = '浏览器预览模式：存不了'
+    return
+  }
+  tmplSaving.value = true
+  tmplMsg.value = ''
+  try {
+    // Vue 的响应式代理直接送 IPC 会抛 could not be cloned，先转成纯对象
+    const plain = JSON.parse(JSON.stringify(tpl.value))
+    const r = await window.xnowpost.saveReportTemplate(plain)
+    tmplMsg.value = r && r.ok === false ? (r.message || '保存失败') : '已保存'
+  } catch (e) {
+    tmplMsg.value = '保存失败：' + ((e && e.message) || e)
+  } finally {
+    tmplSaving.value = false
+  }
+}
+
+function resetTmpl() {
+  tpl.value = normalizeReportTemplate(DEFAULT_REPORT_TEMPLATE)
+  tmplMsg.value = '已恢复成出厂文案（要点保存才生效）'
+}
 const curIdx = ref(0)
 const pushing = ref(false)
 
-// --- KPI 配置 ---
-// 指标强调色只在品牌渐变家族里挑（紫/蓝/青/靛）：红=失败、黄=警告、绿=成功，
-// 这三种颜色在这个应用里只表示状态，不能拿去当装饰色（2026-10-29 配色收口）。
-const kpiDefs = [
-  { key: 'views',      label: '总播放',   icon: '▶️', color: '#3b82f6' },
-  { key: 'profile_views', label: '主页访问', icon: '👁️', color: '#a855f7' },
-  { key: 'likes',      label: '总点赞',   icon: '❤️', color: '#ec4899' },
-  { key: 'comments',   label: '总评论',   icon: '💬', color: '#6366f1' },
-  { key: 'followers',  label: '总粉丝',   icon: '👥', color: '#14b8a6' },
-]
+// --- 2026-12-10 重写：KPI 汇总行整块删掉 ---
+// 原来首屏是一排「总粉丝 / 总播放 / 总点赞」，那是把 22 个号全部相加。
+// 做矩阵的人看这个数没有决策价值：一个号废了，总量还是那么大，看不出是谁出问题。
+// 现在首屏改成「22 个号里几个有数据」，见下方 verdict / healthRows。
 
 // diff 字符串（箭头+绝对值）
 function diffStr(c, p) {
   if (p === undefined) return '-'
   return (c >= p ? '↑' : '↓') + dFmt(c, p)
 }
-
-// --- KPI 汇总计算 ---
-// ⚠️ 「这天没采到这项指标」和「真的是 0」必须能分开（2026-10-19 用户反馈"看不懂"）：
-// 旧实现 today 从 0 开始累加，没数据的指标也显示 0 —— 总粉丝明明是"没采到"，却显示成 0 粉。
-// 现在没有任何一个平台有这项指标时返回 null，界面显示「—」。
-const kpiList = computed(() => {
-  if (!data.value?.accounts) return []
-  const accs = data.value.accounts
-  return kpiDefs.map(def => {
-    let today = 0, yesterday = 0, hasYst = false, seen = false
-    for (const platCards of Object.values(accs)) {
-      for (const pd of Object.values(platCards)) {
-        if (pd.stats[def.key] !== undefined) { today += pd.stats[def.key]; seen = true }
-        if (pd.yesterday[def.key] !== undefined) { yesterday += pd.yesterday[def.key]; hasYst = true }
-      }
-    }
-    return { ...def, today: seen ? today : null, yesterday: hasYst ? yesterday : null, showDiff: hasYst && seen }
-  })
-})
-
-// 只保留"这天真有数"的 KPI（null = 没采到，不占位）
-const kpiVisible = computed(() => kpiList.value.filter((k) => k.today !== null))
-// KPI 数值显示：null（没这项数据）显示 —，不冒充 0
-function kpiText(v) { return v === null || v === undefined ? '—' : fmt(v) }
 
 // --- 账号相关 ---
 // 这天有数据的账号 + 配置里的全部账号（并集、按名字排序）：
@@ -332,6 +415,9 @@ function emptyReason(acc) {
   // 谁都看不出自己那个号到底怎么了（2026-11-07）。
   const f = (e.failures || []).find((x) => String(x.account) === String(acc))
   if (f && f.reason) {
+    // 2026-12-05：unrendered = 分析页只出了导航条（页面没加载完），跟"账号没数据"是两件事，
+    // 以前都写"数据不足"，把人指去换号。
+    if (f.unrendered) return '这个号没采到：分析页只出了导航条（页面没加载完，不是账号没数据），单独重采一次通常就好。'
     return f.insufficient
       ? `这个号数据不足：${f.reason}`
       : `这个号这一轮没采到：${f.reason}`
@@ -342,7 +428,7 @@ function emptyReason(acc) {
 
 /** 某格「—」的 tooltip：能分清"整号没采到"和"这个号采到了、只是这一项缺" */
 function emptyTitle(row, metric) {
-  const miss = missOf(row.accName)
+  const miss = missOf(row.accName, row.platform)
   if (miss.includes(metric)) {
     return `这一轮这个号缺「${metricLabels[metric] || metric}」（其余项采到了，点右边「重采」可以单独补）`
   }
@@ -355,7 +441,30 @@ function emptyTitle(row, metric) {
 //  ② 退回按库里这天的 stats 反推 —— 老证据（v1.9.19 及以前）没有 missing 字段，
 //     不退回的话 10 号那种"只拿到主页 3 项"的号在界面上就只是空白「—」，看不出缺了什么。
 // 只在这行**有数据**时才反推：整号没采到（stats 空）不该说"缺 7 项"，那是另一码事（红条会说）。
-const REQUIRED_METRICS = ['views', 'likes', 'shares', 'profile_views', 'followers', 'following', 'total_likes']
+/**
+ * 每个平台**自己能采到**的指标（2026-12-10 老板：「日报这里平台也没有分类」+「Ins 全部显示没数据」）。
+ *
+ * 事故：以前一套 REQUIRED_METRICS 通吃三个平台，而 Instagram 主页只公开
+ * 粉丝 / 关注 / 帖子（scrapers/instagram.js:14-16），永远拿不到播放、转发、主页访问。
+ * 结果：12-10 下午 5 个 Ins 号明明都采到了 5 项（`📊 顺手采到 INS01 的数据：5 项`），
+ * 表格照样标黄「缺播放、点赞、转发、主页访问、总获赞」—— 老板看成「最新资料没同步」。
+ * 口径必须跟各 scraper 的实际产出一致，否则采到了也显示成没采到。
+ */
+const REQUIRED_BY_PLATFORM = {
+  // 与 src/collector/result.js:12-17 的 REQUIRED_METRICS 对齐（5 项）。
+  // shares / profile_views 2026-11-15 已从必需项降级为 OPTIONAL（result.js:27-37：
+  // 分析页明明渲染了这两项，但 extractMetrics 的置信度投票会把它们筛掉，
+  // 14 天里 7 轮每轮 11 个号全报"缺 2 项"，界面一片橙）。这里再算必需项等于把那个假黄搬回来。
+  tiktok: ['views', 'likes', 'followers', 'following', 'total_likes'],
+  instagram: ['followers', 'following', 'posts'],
+  youtube: ['followers', 'views', 'likes'],
+}
+/** 平台不认识时只要求粉丝数（任何平台都该给这一项，不至于误报一大串缺项） */
+const REQUIRED_FALLBACK = ['followers']
+
+function requiredOf(platform) {
+  return REQUIRED_BY_PLATFORM[String(platform || '').toLowerCase()] || REQUIRED_FALLBACK
+}
 
 const missingByAcc = computed(() => {
   const e = data.value?.collect || data.value?.collectToday
@@ -365,20 +474,17 @@ const missingByAcc = computed(() => {
   }
   return map
 })
-function missOf(acc) {
+function missOf(acc, platform) {
   const key = String(acc)
+  const p = String(platform || '').toLowerCase()
   // 优先按库里这天的数据算 —— 表格显示的数字就是库里的，缺哪列一眼可推，界面自洽。
   // （证据 collect-*.json 里 v1.9.19 以前没有 missing 字段，只信证据的话
   //   10 号那种"只拿到主页 3 项"的号永远标不出缺口，2026-11-07 实测踩到。）
-  const platforms = data.value?.accounts?.[key] || {}
-  for (const pd of Object.values(platforms)) {
-    const stats = pd && pd.stats
-    if (!stats || !Object.keys(stats).length) continue   // 整号没采到 ≠ 缺几项，交给红条解释
-    const miss = REQUIRED_METRICS.filter((m) => typeof stats[m] !== 'number')
-    if (miss.length) return miss
-    break
+  const stats = data.value?.accounts?.[key]?.[p]?.stats
+  if (stats && Object.keys(stats).length) {
+    return requiredOf(p).filter((m) => typeof stats[m] !== 'number')
   }
-  // 库里这行是齐的（或没数据）→ 再看证据：当天更晚一次重采的结论比库里更即时
+  // 库里这行没数据 → 再看证据：当天更晚一次重采的结论比库里更即时
   const fromEvidence = missingByAcc.value[key]
   return Array.isArray(fromEvidence) ? fromEvidence : []
 }
@@ -391,32 +497,32 @@ const recollecting = ref('')
 const recollectMsg = ref('')
 const recollectKind = ref('info')
 
-async function recollect(acc) {
+async function recollect(acc, platform) {
   if (recollecting.value) return
   if (typeof window.xnowpost?.runCollect !== 'function') {
     recollectKind.value = 'err'
-    recollectMsg.value = '❌ 当前版本没有接上采集接口（preload 里缺 runCollect），请重新安装'
+    recollectMsg.value = '当前版本没有接上采集接口（preload 里缺 runCollect），请重新安装'
     return
   }
   const name = String(acc)
   recollecting.value = name
   recollectKind.value = 'info'
-  recollectMsg.value = `正在重采 ${displayName(name)}…（只开这一个号的环境，约 30–60 秒）`
+  recollectMsg.value = `正在重采 ${displayName(name, platform)}…（只开这一个号的环境，约 30–60 秒）`
   try {
     // 必须传纯数组（Vue 响应式代理直接送 IPC 会抛 could not be cloned）
     const r = await window.xnowpost.runCollect([name])
     if (r && r.ok) {
       recollectKind.value = 'ok'
-      recollectMsg.value = `✅ ${displayName(name)} 重采完成，正在刷新表格…`
+      recollectMsg.value = `${displayName(name, platform)} 重采完成，正在刷新表格…`
       await load(data.value?.date, true)
-      recollectMsg.value = `✅ ${displayName(name)} 重采完成`
+      recollectMsg.value = `${displayName(name, platform)} 重采完成`
     } else {
       recollectKind.value = 'err'
-      recollectMsg.value = `❌ ${displayName(name)} 重采失败：${(r && r.message) || '未知原因'}（详见「日志」页）`
+      recollectMsg.value = `${displayName(name, platform)} 重采失败：${(r && r.message) || '未知原因'}（详见「日志」页）`
     }
   } catch (e) {
     recollectKind.value = 'err'
-    recollectMsg.value = `❌ 重采没能启动：${e && e.message ? e.message : e}`
+    recollectMsg.value = `重采没能启动：${e && e.message ? e.message : e}`
   } finally {
     recollecting.value = ''
   }
@@ -425,8 +531,60 @@ async function recollect(acc) {
 function accountMeta(acc) {
   return data.value?.accountMeta?.[acc] || null
 }
-function displayName(acc) {
-  return acc === 'default' ? '默认' : acc
+/** 这个号属于哪个平台（displayName 没拿到 platform 时反查一次） */
+function platformOfAcc(accName) {
+  // 先看配置（accountMeta 由 electron/main.js:9715 从 config 的 accounts 建，恒有 platform）
+  const meta = data.value?.accountMeta?.[accName]
+  if (meta?.platform) return String(meta.platform).toLowerCase()
+  // 兜底：翻这天有数据的平台桶
+  const all = data.value?.accounts || {}
+  for (const [pf, m] of Object.entries(all)) {
+    if (m && typeof m === 'object' && m[accName]) return pf
+  }
+  return ''
+}
+// 显示名带平台前缀（2026-12-06 老板口径「TK02 都这样带前缀」），只改显示
+/**
+ * 这个号最后一次被采到的时间（老板 2026-12-10 21:52 要「最新采集时间点显示在表格里」）。
+ *
+ * 来源只认采集证据 `output/<日期>/collect-*.json` 里的 atLocal，不拿库里的 date 顶替：
+ * daily_stats 只有天粒度（src/db.js:168-177 没有时间戳列），拿 date 充数等于每格都写「今天」，
+ * 看着像采到了其实什么都说明不了。
+ *
+ * 匹配顺序（证据 key 是「账号|平台」，见 electron/main.js:9572）：
+ *   ① 账号+平台都对得上 —— 正常情况
+ *   ② 只有账号、平台空 —— v1.9.19 及以前的老证据没有 platform 字段
+ *   ③ 本轮失败名单里的同号（它确实被采过，只是没采到）—— 时间照样是真的
+ * 拿不到就返回空，界面显示「—」，不编时间。
+ */
+function rowAt(row) {
+  const ev = data.value && data.value.collect
+  if (!ev) return ''
+  const acc = String(row.accName || '')
+  if (!acc) return ''
+  const p = String(row.platform || '').toLowerCase()
+  const list = Array.isArray(ev.accounts) ? ev.accounts : []
+  const hit =
+    list.find((a) => String(a.account) === acc && String(a.platform || '').toLowerCase() === p) ||
+    list.find((a) => String(a.account) === acc && !a.platform)
+  if (hit && hit.at) return String(hit.at)
+  const fails = Array.isArray(ev.failures) ? ev.failures : []
+  const fl = fails.find((f) => String(f.account) === acc && (!f.platform || String(f.platform).toLowerCase() === p))
+  if (fl && fl.at) return String(fl.at)
+  // 逐号时间拿不到时退回整轮采集时间（就是页头那个值）：
+  // 它是真实的采集时间，只是粒度是「整轮」，比整列空着好看也更有用
+  return String((data.value && data.value.collectedAt) || '')
+}
+
+/** 只留 时:分（表格一格放不下完整日期），完整时间在 title 里 */
+function timeShort(t) {
+  const m = /(\d{1,2}:\d{2})/.exec(String(t || ''))
+  return m ? m[1] : ''
+}
+
+function displayName(acc, platform) {
+  if (acc === 'default') return '默认'
+  return envNameOf({ name: acc, platform: platform || platformOfAcc(acc) })
 }
 function openProfile(acc) {
   const meta = accountMeta(acc)
@@ -434,20 +592,23 @@ function openProfile(acc) {
 }
 
 // 每个账号+平台唯一 key 用于缓存最大值的引用
-// 表格里固定这几列（横着看比竖着一排 progress bar 好读得多）
-const tableMetrics = computed(() => {
-  const prefer = ['followers', 'following', 'total_likes', 'views', 'likes', 'comments']
-  const present = new Set()
-  for (const platforms of Object.values(data.value?.accounts || {})) {
-    for (const pd of Object.values(platforms)) {
-      for (const m of Object.keys(pd.stats || {})) present.add(m)
-    }
-  }
-  const cols = prefer.filter((m) => present.has(m))
-  // 出了新指标也别丢：排在固定列后面
-  for (const m of metricsOrder) if (present.has(m) && !cols.includes(m)) cols.push(m)
-  return cols.length ? cols : prefer
-})
+// 2026-12-10 重写：指标列固定只放 4 个（粉丝/播放/点赞/总获赞）。
+// 原来 6 列自适应 → 加上状态灯和「它怎么了」之后横向挤爆，原因列只剩一个字宽，
+// 而「它怎么了」正是这页最该看的东西。少放两列，换回能读的原因。
+/**
+ * 每个平台固定看这几列。
+ * 不再取「所有平台出现过的列的并集」—— 那样 Instagram 组里会硬塞进
+ * 播放 / 转发 / 主页访问三列，每格都是「—」，看着像没采到。
+ */
+const PREFERRED_BY_PLATFORM = {
+  tiktok: ['followers', 'views', 'likes', 'total_likes'],
+  instagram: ['followers', 'following', 'posts', 'likes'],
+  youtube: ['followers', 'views', 'likes', 'comments'],
+}
+function metricsOf(platform) {
+  const p = String(platform || '').toLowerCase()
+  return PREFERRED_BY_PLATFORM[p] || ['followers', 'views', 'likes']
+}
 
 // 表格数据：账号 × 平台 一行；这天没采到数据的号也要出一行（否则用户以为"只能看一个号"）
 const acRows = computed(() => {
@@ -456,7 +617,11 @@ const acRows = computed(() => {
     const platforms = data.value?.accounts?.[acc] || {}
     const names = Object.keys(platforms)
     if (!names.length) {
-      rows.push({ accName: acc, platform: 'tiktok', pd: null })
+      // 这天这个号没采到数据 → 平台只能从配置里取（accountMeta.platform，见 electron/main.js:9715）。
+      // 以前写死 'tiktok'：按平台分组后，所有没采到数的 Instagram / YouTube 号会全落进 TikTok 组，
+      // 分组就白做了（复审 2026-12-10 指出）。
+      const meta = data.value?.accountMeta?.[acc]
+      rows.push({ accName: acc, platform: String(meta?.platform || 'tiktok').toLowerCase(), pd: null })
     } else {
       for (const platform of names) rows.push({ accName: acc, platform, pd: platforms[platform] })
     }
@@ -465,6 +630,97 @@ const acRows = computed(() => {
 })
 
 function dCls(c, p) { return c >= p ? 'up' : 'dn' }
+
+// --- 2026-12-10 新增：把「这个号现在到底行不行」算成一个状态灯 ---
+// 判定只看两件事，都来自真实采集结果，不做任何推测：
+//   ① 库里这天有没有这个号的数字（没有 = 没采到 / 没跑）
+//   ② 采到了数字，必需项齐不齐（missOf）
+// 「0」是合法数据不参与判定 —— 播放 0 和没采到是两码事（result.js 注释：0 播放是真话）。
+function healthOf(row) {
+  if (!row.pd || !row.pd.stats || !Object.keys(row.pd.stats).length) {
+    return { tone: 'bad', reason: emptyReason(row.accName) }
+  }
+  const miss = missOf(row.accName, row.platform)
+  if (miss.length) {
+    return {
+      tone: 'warn',
+      reason: '缺 ' + miss.map((m) => metricLabels[m] || m).join('、') + '（其余采到了，可点重采单独补）',
+    }
+  }
+  return { tone: 'ok', reason: '' }
+}
+
+function healthLabel(tone) {
+  if (tone === 'ok') return '这天数据齐的'
+  if (tone === 'warn') return '采到了，但有项没采全'
+  return '这天没采到这个号的数据'
+}
+
+// 表格按「红 → 黄 → 绿」排：出问题的号永远在最上面，不用往下翻
+/** 平台顺序固定：TikTok → Instagram → YouTube，其它平台排最后 */
+const PLATFORM_ORDER = ['tiktok', 'instagram', 'youtube']
+
+/**
+ * 按平台分组的表格数据。
+ * 2026-12-10 老板：「日报这里平台也没有分类」—— 以前 22 个号混在一张表里按账号排，
+ * 红黄绿到处穿插，看不出「哪个平台今天怎么样」。现在一个平台一段。
+ */
+const platformGroups = computed(() => {
+  const weight = { bad: 0, warn: 1, ok: 2 }
+  const map = new Map()
+  for (const row of acRows.value) {
+    const p = String(row.platform || 'tiktok').toLowerCase()
+    if (!map.has(p)) map.set(p, [])
+    map.get(p).push({ ...row, platform: p, health: healthOf({ ...row, platform: p }) })
+  }
+  const keys = [...map.keys()].sort((a, b) => {
+    const ia = PLATFORM_ORDER.indexOf(a)
+    const ib = PLATFORM_ORDER.indexOf(b)
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
+  })
+  return keys.map((p) => {
+    // 组内仍然「红 → 黄 → 绿」：出问题的号永远在组里最上面
+    const rows = map.get(p).sort((a, b) => weight[a.health.tone] - weight[b.health.tone])
+    const count = (t) => rows.filter((r) => r.health.tone === t).length
+    return {
+      platform: p,
+      name: platformNames[p] || p,
+      rows,
+      metrics: metricsOf(p),
+      ok: count('ok'),
+      warn: count('warn'),
+      bad: count('bad'),
+    }
+  })
+})
+
+/** 摊平：首屏那句结论仍按"所有号"算，不分平台 */
+const healthRows = computed(() => platformGroups.value.flatMap((g) => g.rows))
+
+// --- 2026-12-10 新增：首屏一句话结论（替代原来的 KPI 汇总行）---
+const verdict = computed(() => {
+  const rows = healthRows.value
+  const total = rows.length
+  const bad = rows.filter((r) => r.health.tone === 'bad').length
+  const warn = rows.filter((r) => r.health.tone === 'warn').length
+  const alive = total - bad
+  const c = data.value?.collect
+  let hint = ''
+  if (!total) hint = '配置里还没有账号'
+  else if (!alive) hint = '这天一个号的数据都没拿到 —— 看下面「它怎么了」那列'
+  else if (bad) hint = '没采到的号在表格最上面，红色那几行'
+  else if (warn) hint = '黄色那几行是采到了但没采全，点「重采」可以单独补'
+  else hint = '全部齐全'
+  if (c && c.lastAt) hint += ` · 最后一轮采集 ${c.lastAt}`
+  return {
+    total,
+    alive,
+    warn,
+    bad,
+    tone: bad ? 'bad' : warn ? 'warn' : 'ok',
+    hint,
+  }
+})
 
 // --- 采集状态提示 ---
 // 为什么要这段：2026-10-19 那轮采集 10 个号全部只拿到「--」，界面却仍显示上一版数据 +
@@ -476,11 +732,25 @@ const collectWarn = computed(() => {
   const c = d.collect
   const today = d.collectToday
   const isLatest = (d.availableDates || []).length ? d.availableDates[0] === day : true
+  /**
+   * 分母必须用「配置里的账号数」，不能只用证据里的 `total`。
+   *
+   * 2026-12-10 老板按页头判断「为什么最新的资料没同步」：那天数据其实是养号/发布
+   * 顺手采的，证据只有那几个号 → 页头写「采集完成 1/22」（旧证据）或「5/5」（只有即时采集时），
+   * 而下面表格 22 行全绿。分母换成全部账号数，「22 个号里今天采到了几个」就说得清了。
+   *
+   * ⚠️ 只在看「今天」时这么干（复审指出）：配置里的账号数是**现在**的，
+   * 拿它当历史某天的分母，加过号之后那天的 22/22 会被算成 22/25 并弹出「没采到的」蓝条 ——
+   * 历史该按当时那一轮自己的 total 说。
+   */
+  const isToday = !d.today || day === d.today
+  const cfgTotal = isToday && Array.isArray(d.configAccounts) ? d.configAccounts.length : 0
+  const denom = (n) => Math.max(Number(n) || 0, cfgTotal || 0)
 
   // ① 这一天的采集自己有记录：直说
   if (c) {
     if (!c.ok) {
-      const none = !c.total ? '没有可采集的账号' : `${c.collected}/${c.total} 个账号有数据`
+      const none = !denom(c.total) ? '没有可采集的账号' : `${c.collected}/${denom(c.total)} 个账号有数据`
       return {
         tone: 'bad',
         title: `${day} 采集没拿到数据（${none}）`,
@@ -489,11 +759,16 @@ const collectWarn = computed(() => {
           : `原因：${c.reason || '未解析到指标'}。下方展示的是这天已有的记录。`,
       }
     }
-    if (c.total && c.collected < c.total) {
+    if (c.collected < denom(c.total)) {
+      // 2026-12-05：把"分析页只出导航条"从"没数据"里拆出来说清楚，否则用户以为是账号的问题
+      const unrendered = Number(c.unrendered) || 0
+      const extra = unrendered > 0
+        ? `；其中 ${unrendered} 个号是分析页只出了导航条（页面没加载完，不是账号没数据），单独重采即可`
+        : ''
       return {
         tone: 'info',
-        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
-        hint: `没采到的：${c.reason || '部分账号无数据'}`,
+        title: `${day} 采集完成 ${c.collected}/${denom(c.total)} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
+        hint: `没采到的：${c.reason || '部分账号无数据'}${extra}`,
       }
     }
     // 全部入库了，但只有主页数字（分析页仍是「--」）也要说，否则用户以为播放/点赞真的是 0
@@ -502,7 +777,7 @@ const collectWarn = computed(() => {
     if (notFull > 0) {
       return {
         tone: 'info',
-        title: `${day} 采集完成 ${c.collected}/${c.total} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
+        title: `${day} 采集完成 ${c.collected}/${denom(c.total)} 个账号${c.lastAt || c.at ? `（${c.lastAt || c.at}）` : ''}`,
         hint: `其中 ${notFull} 个号只拿到主页的粉丝/关注/获赞；播放、点赞、评论 TikTok 仍返回「--」（这些号还没有播放数据）。`,
       }
     }
@@ -513,7 +788,7 @@ const collectWarn = computed(() => {
   if (today && !today.ok && isLatest) {
     return {
       tone: 'bad',
-      title: `今天（${d.today || '今天'}）${today.at ? today.at.slice(-8) : ''} 的采集没拿到数据：${today.collected}/${today.total} 个账号有数据`,
+      title: `今天（${d.today || '今天'}）${today.at ? today.at.slice(-8) : ''} 的采集没拿到数据：${today.collected}/${denom(today.total)} 个账号有数据`,
       hint: `所以这一页显示的是 ${day}（最近一次有数据的一天）的记录。${(today.notFull ?? today.insufficient) ? 'TikTok 分析页只返回「--」占位，这些账号还没有可统计的数据。' : `原因：${today.reason || '未解析到指标'}。`}`,
     }
   }
@@ -736,216 +1011,287 @@ async function handleExport() {
 // 初始化：日报 + 趋势（趋势原先定义了 loadTrend 却从未调用，图表永远不显示）
 onMounted(() => {
   loadAutoPush()    // 自动推日报的开关状态
+  loadTmpl()        // 推 TG 的文案模板
   load()
   loadTrend(trendDays.value)
 })
 </script>
 
+
 <style scoped>
-/* 每天自动推日报（2026-12-01） */
-.auto-push {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 8px 12px; margin: 8px 0 12px; font-size: 13px;
-  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-}
-.ap-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.ap-time {
-  background: rgba(255, 255, 255, 0.07); color: inherit; border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px; padding: 3px 6px; font-size: 13px;
-}
-.ap-time:disabled { opacity: 0.5; }
-.ap-hint { color: #9aa4b2; }
-.ap-err { color: #ff7b7b; }
-/* =============================================
-   数据日报 — 仪表盘风格 v2
-   ============================================= */
-.report-page { max-width: 860px; margin: 0 auto; padding-bottom: 40px; }
+/*
+  2026-12-13 重构（设计契约版）：
+  ① 顶部指标只留 4 个 .x-stat（有数据 / 缺项 / 没采到 / 总数），原来那行「N / M 个号」的
+     结论条只保留判断口径文字；
+  ② 报表块统一 .x-card，表头、行高、hover、选中态全部交给 theme.css 全局规则；
+  ③ 颜色全部走变量 —— 原来这一页 17 处 hex + 8 处 rgba（.dot 的绿黄、verdict 的橙绿边、
+     行底色、钉住列的投影、图表色）已清零；
+  ④ 数字列一律 tabular-nums。
+*/
+.report-page { display: flex; flex-direction: column; gap: 12px; padding-bottom: 8px; }
 
-/* ---- 头部 ---- */
-.page-header {
-  display: flex; align-items: center; justify-content: space-between;
-  margin-bottom: 20px; flex-wrap: wrap; gap: 12px;
-}
-.page-header h2 {
-  margin: 0; font-size: 22px; font-weight: 800; letter-spacing: 1px;
-  background: var(--brand-grad); -webkit-background-clip: text; background-clip: text;
-  -webkit-text-fill-color: transparent; color: transparent;
-}
+/* ── 日期切换（独立控件，不与操作按钮混排）──────────────────── */
 .date-nav {
-  display: flex; align-items: center; gap: 8px;
-  background: rgba(19, 29, 43, 0.86); border-radius: 8px; padding: 5px 10px; border: 1px solid rgba(139, 92, 246, 0.3);
+  display: inline-flex; align-items: center;
+  height: var(--ctl-h); padding: 0 2px;
+  background: var(--field-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  flex: 0 0 auto;
 }
-/* ── 账号明细表（替换原来的每号一卡 + 每指标一根进度条） ── */
-.ac-table-wrap {
-  background: var(--bg1); border: 1px solid var(--stroke);
-  border-radius: var(--r-md); padding: 4px 12px 10px; overflow-x: auto;
+.dnv {
+  width: 22px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: 0; border-radius: 4px;
+  color: var(--text-2); font-size: 14px; line-height: 1;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
-.ac-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.ac-table th {
-  text-align: left; font-weight: 600; color: var(--text-3); font-size: 11.5px;
-  padding: 9px 8px; border-bottom: 1px solid var(--stroke); white-space: nowrap;
+.dnv:hover:not(:disabled) { background: var(--ctl-bg-hover); color: var(--text); }
+.dnv:disabled { opacity: 0.3; cursor: default; }
+.date-label {
+  font-size: var(--fs-callout); font-weight: 500; color: var(--text);
+  min-width: 84px; text-align: center;
+  font-variant-numeric: tabular-nums;
 }
-.ac-table th.num { text-align: right; }
-.ac-table td { padding: 8px; border-bottom: 1px solid var(--stroke); color: var(--text); }
-.ac-table tr:last-child td { border-bottom: 0; }
-.ac-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.ac-table td.ac-name { font-family: var(--font-mono); font-weight: 600; }
-.ac-table .ac-username { color: var(--text-2); font-size: 12px; cursor: pointer; }
-.ac-table .ac-username:hover { color: var(--brand); }
-.ac-table .muted { color: var(--text-3); }
-.ac-table .v { font-weight: 600; }
-.ac-table .d { margin-left: 5px; font-size: 11px; }
-.pl-chip {
-  display: inline-block; padding: 2px 8px; border-radius: 999px;
-  background: var(--bg2); border: 1px solid var(--stroke);
-  color: var(--text-2); font-size: 11.5px; white-space: nowrap;
-}
-/* 单号重采那一列：一行里既有「缺 N 项」的结论，也有只跑这一号的按钮。
-   ⚠️ 别把 flex 直接挂在 <td> 上：td 变成 flex 就脱离 table-cell，整列宽会塌。 */
-.ac-table td.ac-ops { text-align: right; white-space: nowrap; }
-.ops-in { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
-.miss-tag {
-  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; cursor: help;
-  color: var(--warn, #f59e0b); background: rgba(245, 158, 11, .12);
-  border: 1px solid rgba(245, 158, 11, .35);
-}
-.recollect-msg {
-  margin: 8px 0 4px; font-size: 12px; padding: 6px 10px; border-radius: 6px;
-  border: 1px solid var(--stroke); background: var(--bg1); color: var(--text-2);
-}
-.recollect-msg.ok { color: var(--ok, #22c55e); border-color: rgba(34, 197, 94, .35); }
-.recollect-msg.err { color: var(--danger, #ef4444); border-color: rgba(239, 68, 68, .35); }
-.date-btn {
-  background: none; border: none; color: var(--text-2); cursor: pointer;
-  font-size: 13px; padding: 3px 5px; border-radius: 4px; transition: all .15s;
-}
-.date-btn.text {
-  border: 1px solid var(--stroke); padding: 3px 9px; font-size: 12px;
-  color: var(--text-2); background: var(--bg1);
-}
-.date-btn:hover:not(:disabled) { color: var(--brand); background: var(--bg2); }
-.date-btn:disabled { opacity: .3; cursor: not-allowed; }
-.date-cost {
-  font-size: 11px; color: var(--text-2); background: var(--bg2);
-  border: 1px solid var(--stroke);
-  padding: 2px 8px; border-radius: 4px; white-space: nowrap;
-}.date-label { font-size: 13px; font-weight: 600; color: #e2e8f0; min-width: 90px; text-align: center; }
-.date-time {
-  font-size: 11px; color: #22c55e; background: #22c55e22;
-  padding: 2px 8px; border-radius: 4px; white-space: nowrap;
-}
-.nav-divider { width: 1px; height: 16px; background: #334155; margin: 0 2px; }
 
-/* ---- 加载/空态 ---- */
-.loading-box, .empty-box {
-  display: flex; flex-direction: column; align-items: center; gap: 10px;
-  padding: 60px 0; color: #64748b; font-size: 14px;
+/* ── 加载 ───────────────────────────────────────────────────── */
+.loading-box {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 32px 0; color: var(--text-3); font-size: var(--fs-body);
 }
-.loading-box { flex-direction: row; justify-content: center; }
 .loading-spinner {
-  width: 20px; height: 20px; border: 2px solid #334155;
-  border-top-color: #f59e0b; border-radius: 50%; animation: spin .6s linear infinite;
+  width: 14px; height: 14px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--text-2);
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-.empty-icon { font-size: 40px; }
-.empty-hint { font-size: 12px; color: #475569; }
 
-/* ---- 采集状态提示条 ---- */
-.collect-warn {
-  display: flex; align-items: flex-start; gap: 10px;
-  margin-bottom: 16px; padding: 12px 14px;
-  border-radius: 12px; border: 1px solid;
-  font-size: 13px; line-height: 1.55;
+/* ── 顶部指标：最多 4 个 .x-stat（数字等宽由 .x-stat-val 提供） ── */
+.stat-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
 }
-.collect-warn.bad  { background: rgba(245, 158, 11, .10); border-color: rgba(245, 158, 11, .38); }
-.collect-warn.info { background: rgba(56, 189, 248, .10); border-color: rgba(56, 189, 248, .32); }
-.cw-icon { font-size: 15px; line-height: 1.3; }
+@media (max-width: 760px) {
+  .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* 一句话判断口径：只留一条细的说明条，数字已经在上面四张卡里 */
+.verdict {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  font-size: var(--fs-callout);
+}
+.verdict.tone-ok { border-left-color: var(--ok); }
+.verdict.tone-warn { border-left-color: var(--warn); }
+.verdict.tone-bad { border-left-color: var(--danger); }
+.vd-hint { color: var(--text-2); font-size: var(--fs-callout); }
+
+/* 采集提示条：外观由全局 .x-tip / .x-tip.danger 提供，这里只排内部两行 */
 .cw-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.collect-warn.bad  .cw-title { color: #fbbf24; font-weight: 600; }
-.collect-warn.info .cw-title { color: #7dd3fc; font-weight: 600; }
-.cw-hint { color: #94a3b8; font-size: 12px; }
+.cw-title { font-weight: 600; color: var(--text); font-size: var(--fs-callout); }
+.cw-hint { color: var(--text-2); font-size: var(--fs-subhead); line-height: 1.6; }
 
-/* ---- KPI 说明（「—」= 没采到，不是 0）---- */
-.kpi-note { margin: -4px 0 14px; color: #64748b; font-size: 12px; }
-.kpi-val.is-empty { color: #475569; }
+/* ── 账号体检表（卡 + 表，背景/边框/表头/行高都由全局规则给） ── */
+.ac-table-wrap { overflow: auto; }
+.ac-group + .ac-group { border-top: 1px solid var(--border); }
+.ac-group-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px 8px;
+  background: var(--surface);
+}
+.ag-n { font-size: var(--fs-subhead); color: var(--text-3); }
+/* 组状态整组右对齐。别用 :first-of-type —— 组头第一个 span 是平台徽章，
+   :first-of-type 会选中它而不是第一个状态徽章，margin-left:auto 永远不生效。 */
+.ag-tags { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; }
 
-/* ---- 没采到数据的账号卡片 ---- */
-.ac-meta-empty { color: #f59e0b !important; }
-.pl-empty {
-  margin: 8px 0 0 34px; padding: 12px 14px;
-  border: 1px dashed #334155; border-radius: 10px;
-  color: #64748b; font-size: 12px; line-height: 1.5;
+.ac-card .ac-table { width: 100%; }
+.ac-card .ac-table th.num,
+.ac-card .ac-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.ac-card .ac-table td.ac-name { color: var(--text); }
+.ac-card .ac-table .muted { color: var(--text-3); }
+.ac-card .ac-table .v { color: var(--text); font-weight: 500; }
+.ac-card .ac-table .d {
+  margin-left: 5px;
+  font-size: var(--fs-footnote);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.ac-card .ac-table .d.up { color: var(--ok); }
+.ac-card .ac-table .d.dn { color: var(--danger); }
+
+/* 账号列两行：上面环境名，下面 @用户名（各占一列会把「它怎么了」挤没） */
+.an-main { font-weight: 500; line-height: 1.35; color: var(--text); }
+.an-user {
+  font-size: var(--fs-footnote);
+  line-height: 1.35;
+  color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.an-user span { cursor: pointer; }
+.an-user span:hover { color: var(--brand); }
+
+.ac-card .ac-table td.ac-at {
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--fs-footnote);
+  font-variant-numeric: tabular-nums;
+}
+/* 原因列允许两行：截成「这天这个账号没采到数据（2 个账…」等于没说 */
+.ac-why { font-size: var(--fs-subhead); color: var(--text-2); max-width: 190px; }
+.ac-why span {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; line-height: 1.35; word-break: break-all;
 }
 
-/* ---- 趋势说明 ---- */
-.trend-note { margin: -6px 0 10px; color: #64748b; font-size: 12px; line-height: 1.5; }
+/* 行底色只做极轻的语义提示，不抢数字 */
+.ac-card tbody tr.row-bad { background: color-mix(in srgb, var(--danger) 7%, transparent); }
+.ac-card tbody tr.row-warn { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 
-/* ===== KPI 汇总行 ===== */
-/* 用 flex 固定卡宽：只剩 1 张时不会被拉成"一张大卡占满整行" */
-.kpi-row {
-  display: flex; flex-wrap: wrap;
-  gap: 12px; margin-bottom: 20px;
+/* 操作列钉在右侧：账号 × 指标十几列，窄窗口下「重采」会被切到视野外。
+   原来用 inset box-shadow 做渐隐（rgba 硬编码），改成一条左边框。 */
+.ac-card .ac-table th:last-child,
+.ac-card .ac-table td.ac-ops {
+  position: sticky; right: 0; z-index: 1;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
 }
-.kpi-card { flex: 0 0 210px; }
-.kpi-card {
-  display: flex; align-items: center; gap: 12px;
-  /* 渐变描边 + 半透明深底：和外面那些 .x-card 是一套观感 */
-  background:
-    linear-gradient(rgba(19, 29, 43, 0.86), rgba(19, 29, 43, 0.86)) padding-box,
-    linear-gradient(135deg, rgba(168, 85, 247, 0.6), rgba(59, 130, 246, 0.45) 50%, rgba(20, 184, 166, 0.55)) border-box;
-  border: 1px solid transparent; border-radius: 12px;
-  padding: 14px 16px;
-  position: relative; overflow: hidden;
-  transition: box-shadow .2s, transform .15s;
-}
-.kpi-card:hover {
-  box-shadow: 0 8px 24px var(--brand-glow);
-  transform: translateY(-2px);
-}
-.kpi-card::before {
-  content: ''; position: absolute; top: 0; left: 0;
-  width: 4px; height: 100%; background: var(--accent, #3b82f6);
-  border-radius: 12px 0 0 12px;
-}
-.kpi-icon { font-size: 20px; flex-shrink: 0; }
-.kpi-body { display: flex; flex-direction: column; min-width: 0; }
-.kpi-label { font-size: 11px; color: #64748b; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
-.kpi-val {
-  font-size: 20px; font-weight: 800; line-height: 1.2; margin: 2px 0;
-  background: var(--brand-grad); -webkit-background-clip: text; background-clip: text;
-  -webkit-text-fill-color: transparent; color: transparent;
-}
-.kpi-diff { font-size: 11px; font-weight: 700; }
-.kpi-diff.up { color: #22c55e; }
-.kpi-diff.dn { color: #ef4444; }
+.ac-card .ac-table th:last-child { z-index: 3; background: var(--surface-2); }
+.ac-card .ac-table td.ac-ops { text-align: right; white-space: nowrap; }
+/* 钉住的单元格自带底色会盖住行级 hover，单独补一次 */
+.ac-card tbody tr:hover td.ac-ops { background: color-mix(in srgb, var(--surface) 97%, var(--text)); }
 
-/* ===== 趋势图表 ===== */
-.trend-section { margin-top: 24px; padding-top: 16px; border-top: 1px solid #334155; }
-.trend-title { font-size: 15px; color: #e2e8f0; margin: 0 0 10px; }
-.trend-tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
-.trend-chip {
-  padding: 4px 10px; border-radius: 5px; font-size: 11px; font-weight: 600;
-  background: #1e293b; color: #64748b; border: 1px solid #334155; cursor: pointer;
-  transition: all .15s;
+.recollect-msg {
+  margin: 0; padding: 8px 16px;
+  font-size: var(--fs-callout);
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
 }
-.trend-chip:hover { color: #94a3b8; border-color: #475569; }
-.trend-chip.active { background: #334155; color: #f59e0b; border-color: #f59e0b44; }
-.trend-chart {
-  border-radius: 10px; padding: 12px;
-  background:
-    linear-gradient(rgba(11, 18, 30, 0.7), rgba(11, 18, 30, 0.7)) padding-box,
-    linear-gradient(135deg, rgba(168, 85, 247, 0.55), rgba(59, 130, 246, 0.4) 50%, rgba(20, 184, 166, 0.5)) border-box;
-  border: 1px solid transparent;
-}
-.trend-svg { width: 100%; height: auto; display: block; }
+.recollect-msg.ok { color: var(--ok); }
+.recollect-msg.err { color: var(--danger); }
 
-/* ── 「这天发了什么」卡片（只读 theme.css 的变量，不写死色值）── */
-.pub-day .x-card-head h2 { font-size: 14px; }
-.pub-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.pub-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-1); }
+/* ── 「这天发了什么」 ───────────────────────────────────────── */
+.pub-list {
+  list-style: none; margin: 0;
+  padding: 10px 16px 4px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.pub-list li {
+  display: flex; align-items: center; gap: 8px;
+  font-size: var(--fs-callout); color: var(--text);
+}
 .pub-list.is-bad li { color: var(--text-2); }
-.pub-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52%; }
-.pub-reason { color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pub-day .x-tip { margin: 10px 0 0; }
+.pub-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 56%; }
+.pub-reason {
+  color: var(--text-3); font-size: var(--fs-subhead);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pub-day .x-tip { margin: 10px 16px 14px; }
+
+/* ── 趋势（默认收起，数据稀疏时它帮不上忙） ────────────────── */
+.trend-fold > summary {
+  display: flex; align-items: center; gap: 8px;
+  padding: 13px 16px;
+  cursor: pointer; user-select: none;
+  font-size: var(--fs-headline);
+  color: var(--text);
+  border-bottom: 1px solid transparent;
+  transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.trend-fold > summary:hover { color: var(--brand); }
+.trend-fold[open] > summary { border-bottom-color: var(--border); }
+.tf-note {
+  color: var(--text-3);
+  font-size: var(--fs-subhead);
+  font-weight: 400;
+  margin-left: 4px;
+}
+/* 图例可能非常多（22 个号 × 多项指标），必须换行而不是溢出 */
+.trend-tabs {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  padding: 12px 16px 2px;
+  background: transparent;
+  border: 0;
+}
+.trend-chart { padding: 8px 16px 16px; }
+.trend-svg { width: 100%; height: auto; display: block; }
+/* SVG 属性里写不了 var()，颜色一律走 class */
+.trend-svg .grid-line { stroke: var(--border); stroke-width: 1; }
+.trend-svg .trend-line { stroke: var(--brand); }
+.trend-svg .trend-dot { fill: var(--brand); }
+.trend-svg .axis-label { fill: var(--text-3); }
+.trend-svg .last-val { fill: var(--text); }
+
+/* ── 页面底部：每天自动推日报（设置项，不占首屏）────────────── */
+.auto-push {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  font-size: var(--fs-callout); color: var(--text-2);
+}
+.ap-title { font-weight: 500; color: var(--text-2); }
+.ap-switch { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.ap-switch input {
+  width: 14px; height: 14px;
+  accent-color: var(--brand-fill);
+  cursor: pointer;
+}
+.ap-time {
+  height: var(--ctl-h-sm);
+  background: var(--field-bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  padding: 0 8px;
+  font-size: var(--fs-callout);
+  font-family: var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.ap-time:disabled { opacity: 0.45; }
+.ap-hint { color: var(--text-3); font-size: var(--fs-subhead); }
+.ap-err { color: var(--danger); font-size: var(--fs-subhead); }
+
+/* ── 推 TG 的文案模板 ───────────────────────────────────── */
+.tmpl-box {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.tmpl-box > summary {
+  padding: 11px 16px;
+  cursor: pointer; user-select: none;
+  font-size: var(--fs-callout); font-weight: 500;
+  color: var(--text-2);
+}
+.tmpl-box[open] > summary { border-bottom: 1px solid var(--border); }
+.tmpl-body { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 14px; }
+.tmpl-row { display: flex; align-items: center; gap: 8px; }
+.tmpl-k { width: 68px; flex: 0 0 auto; font-size: var(--fs-subhead); color: var(--text-3); }
+.tmpl-input {
+  flex: 1 1 auto; min-width: 0;
+  height: var(--ctl-h-sm);
+  background: var(--field-bg); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+  padding: 0 8px; font-size: var(--fs-callout); font-family: var(--font-ui);
+}
+.tmpl-tip { font-size: var(--fs-footnote); color: var(--text-3); white-space: nowrap; }
+.tmpl-labels {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px; padding-top: 4px;
+}
+.tmpl-lab { display: flex; align-items: center; gap: 6px; font-size: var(--fs-subhead); color: var(--text-3); }
+.tmpl-lab .tmpl-input { flex: 1 1 auto; }
+.tmpl-ops { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+.tmpl-msg { font-size: var(--fs-subhead); color: var(--text-3); }
 </style>

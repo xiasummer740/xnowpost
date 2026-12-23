@@ -1,8 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" style="background:#0f0f11">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- 暗色优先：窗口创建到 CSS 加载完成之间不闪白（Electron 冷启动可见） -->
+  <meta name="color-scheme" content="dark">
   <!--
     CSP（P1-8 S2 收紧）：
     - script-src 去掉 'unsafe-inline'：已核对 `npm run build` 产物 dist/index.html，
@@ -15,6 +17,8 @@
   -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'none'; connect-src 'self' ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none';">
   <title>XNOWPost</title>
+  <!-- 启动守卫：白屏时把错误画到页面上，正常情况不显示 -->
+  <script src="./boot-guard.js"></script>
 </head>
 <body>
   <div id="app"></div>

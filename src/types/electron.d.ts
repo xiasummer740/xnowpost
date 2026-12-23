@@ -252,6 +252,8 @@ saveSchedules(jobs: Array<Record<string, unknown>>): Promise<ApiResult>
   }>
   launchAccountEnv(env: string, action?: 'launch' | 'stop'): Promise<ApiResult>
   onAccountProgress(callback: (payload: { type: 'start' | 'line' | 'done'; text: string }) => void): () => void
+  /** 改资料 / 抓资料跑完后主进程广播一次（2026-12-20）：所有页面收到就重读 */
+  onProfilesUpdated?(callback: (payload: { at: number; envs: string[] }) => void): () => void
 }
 
 export {}

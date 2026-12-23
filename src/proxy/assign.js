@@ -26,8 +26,11 @@ import { DEFAULT_PORTS } from './xray-config.js';
  * @param {Array<{env:string, port:number}>} [o.keep] 其它环境已占用的端口（不参与本次分配）
  * @param {number[]} [o.usedNodeIndexes]    已经被其它环境占用的 SK5 序号（本次分配不许再给，避免复用）
  * @param {Array<{env:string, nodeIndex:number}>} [o.currentSlots] 本次勾选环境里「已经绑过节点」的（重排时保持原节点，不换 IP）
+ * @param {number[]} [o.excludeNodeIndexes] 本轮**一个都不许挑**的节点（2026-12-12「换一条闲置 SK5」：
+ *        勾选环境的老节点虽然退回闲置池，但不能再被挑中 —— 否则线性扫又会扫回同一条死节点，
+ *        界面上点了没反应，老板看到的就是「换 SK5 失败」）
  */
-export function planAssignments({ envs = [], profiles = [], nodeCount = 0, ports = DEFAULT_PORTS, keep = [], usedNodeIndexes = [], currentSlots = [] } = {}) {
+export function planAssignments({ envs = [], profiles = [], nodeCount = 0, ports = DEFAULT_PORTS, keep = [], usedNodeIndexes = [], currentSlots = [], excludeNodeIndexes = [] } = {}) {
   const list = [...new Set((Array.isArray(envs) ? envs : []).map((e) => String(e || '').trim()).filter(Boolean))];
   if (!list.length) return { ok: false, message: '没有选中任何环境', slots: [] };
   if (!nodeCount) return { ok: false, message: '还没粘 SK5 清单（一条都没有）', slots: [] };
@@ -45,6 +48,12 @@ export function planAssignments({ envs = [], profiles = [], nodeCount = 0, ports
   // pickNode 从 0 号开始线性扫，YT01 要是在 INS08 前面处理就会把 0 号抢走，
   // INS08 反而被挤去别的节点 —— 用户只想给 YT01 补一条，结果两个号都换了 IP。
   const reservedOld = new Set([...prevByEnv.values()].filter((n) => Number.isInteger(n) && n >= 0));
+  // 本轮禁挑的节点（「换一条闲置 SK5」时传进来；不计入 usedIndexes，免得把可用数算少）
+  const excluded = new Set(
+    (Array.isArray(excludeNodeIndexes) ? excludeNodeIndexes : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n >= 0 && n < nodeCount),
+  );
   const freeCount = Math.max(0, nodeCount - usedIndexes.size);
   if (list.length > nodeCount) {
     return {
@@ -83,6 +92,8 @@ export function planAssignments({ envs = [], profiles = [], nodeCount = 0, ports
     }
     for (let i = 0; i < nodeCount; i += 1) {
       if (usedIndexes.has(i) || usedThisRound.has(i)) continue;
+      // 「换一条闲置 SK5」点名不要的那几条（自己刚退回来的死节点），再空也不挑
+      if (excluded.has(i)) continue;
       // 旧台账里别的环境正在用的节点，不给新人抢（同一个人自己的旧节点已在上面处理）
       if (reservedOld.has(i) && prev !== i) continue;
       usedThisRound.add(i);

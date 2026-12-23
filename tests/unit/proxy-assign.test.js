@@ -184,3 +184,53 @@ test('全选重排：新环境不许抢旧环境正在用的节点', () => {
     assert.equal(byEnv.get(`ENV${String(i).padStart(3, '0')}`), i, `ENV00${i} 必须留在原节点`);
   }
 });
+
+/* ── 2026-12-12 老板：「账号和环境没问题，是 SK5 不通」→ 要能换掉死了的节点 ── */
+
+test('force 换出口：currentSlots 传空就从闲置里重挑，不再保留旧节点（死节点换掉）', () => {
+  const keep = [{ env: 'TK01', port: 1081, nodeIndex: 0 }];
+  // 默认：已分配过的环境保留原节点（IP 不漂移）
+  const keepOld = planAssignments({
+    envs: ['TK27'],
+    nodeCount: 5,
+    keep,
+    usedNodeIndexes: [0],
+    currentSlots: [{ env: 'TK27', nodeIndex: 2 }],
+  });
+  assert.equal(keepOld.ok, true);
+  assert.equal(keepOld.slots[0].nodeIndex, 2, '默认应保留旧节点 2');
+  // force（forceSwap 勾上 = 传空 currentSlots）：换到闲置的 1 号
+  const swapped = planAssignments({
+    envs: ['TK27'],
+    nodeCount: 5,
+    keep,
+    usedNodeIndexes: [0],
+    currentSlots: [],
+  });
+  assert.equal(swapped.ok, true);
+  assert.equal(swapped.slots[0].nodeIndex, 1, 'force 后应换到闲置节点 1');
+  assert.notEqual(swapped.slots[0].port, 1081, '端口不能和人家撞');
+});
+
+test('force 换出口必须排除刚退回来的老节点：不许又扫回同一条死节点', () => {
+  // 老板实况：54 条清单、34 条台账（0–30 + 33 被占），TK27=#31、TK28=#32 两条死节点
+  const keep = [...Array.from({ length: 31 }, (_, i) => ({ env: `E${i}`, nodeIndex: i })), { env: 'TK22', nodeIndex: 33 }];
+  const used = keep.map((s) => s.nodeIndex);
+  const r = planAssignments({
+    envs: ['TK27', 'TK28'],
+    nodeCount: 54,
+    keep,
+    usedNodeIndexes: used,
+    currentSlots: [],
+    excludeNodeIndexes: [31, 32],
+  });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.slots.map((s) => s.nodeIndex), [34, 35], '应换到 34/35 两条闲置，不是回到 31/32');
+});
+
+test('不传 exclude 时仍会挑到空出来的最小号（证明上面那条测试测的是 exclude 的作用）', () => {
+  const keep = Array.from({ length: 31 }, (_, i) => ({ env: `E${i}`, nodeIndex: i }));
+  const used = keep.map((s) => s.nodeIndex);
+  const r = planAssignments({ envs: ['TK27'], nodeCount: 54, keep, usedNodeIndexes: used, currentSlots: [] });
+  assert.equal(r.slots[0].nodeIndex, 31, '没有 exclude 就会扫回 31 —— 这就是「换 SK5 失败」的根因');
+});

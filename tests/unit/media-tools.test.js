@@ -191,6 +191,29 @@ describe('resolveTool 的优先级：bundled → PATH → 常见位置', () => {
     assert.equal(hit.path, null);
   });
 
+  // 2026-12-16 VM B 实测：官方安装器的「用户级安装」把版本目录直接放在 %LOCALAPPDATA% 下，
+  // 没有 Programs 这一层。首页假红「edge-tts 没有找到」就是这么来的。
+  test('edge-tts 落在 %LOCALAPPDATA%\\Python311\\Scripts（无 Programs 层的用户级安装）', () => {
+    const exe = path.join(LOCAL, 'Python311', 'Scripts', `edge-tts${EXE}`);
+    const hit = resolveTool('edge-tts', opts({
+      env: { ...ENV, PATH: '' },
+      exists: existsFrom([exe]),
+      readdir: readdirFrom({ [LOCAL]: ['Python311', 'Microsoft', 'Temp'] }),
+    }));
+    assert.equal(hit.path, norm(exe));
+    assert.equal(hit.source, 'common');
+  });
+
+  test('python 落在 %LOCALAPPDATA%\\Python311 根目录（同一个用户级安装）', () => {
+    const exe = path.join(LOCAL, 'Python311', `python${EXE}`);
+    const hit = resolveTool('python', opts({
+      env: { ...ENV, PATH: '' },
+      exists: existsFrom([exe]),
+      readdir: readdirFrom({ [LOCAL]: ['Python311', 'Microsoft'] }),
+    }));
+    assert.equal(hit.path, norm(exe));
+  });
+
   test('注入 readdir 后能枚举 winget Packages 的 <包>/<版本>/bin', () => {
     const pkg = 'Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe';
     const ver = 'ffmpeg-7.1-full_build';

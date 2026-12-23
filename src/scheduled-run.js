@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from './fs-atomic.js';
+import { classifyRunLevel } from './run-level.js';
 
 /**
  * 轮次结果码（也是 `describeScheduledRun()` 的分支集合）。
@@ -90,6 +91,7 @@ export function pickSession(lines) {
 /** `runWithRetry()` 的返回值 → 结果码（唯一映射，别在别处再写一份） */
 export function resultFromRunWithRetry(r) {
   if (!r) return 'failed';
+  if (r.stopped) return 'interrupted';
   if (r.ok) return r.partial ? 'partial' : 'ok';
   if (r.insufficient) return 'insufficient';
   if (r.unconfirmed) return 'unconfirmed';
@@ -127,6 +129,10 @@ export function fmtCost(n) {
  * 光有 `accounts` 看不出「01/02/03 是没跑，还是跑了但记录丢了」——用户 2026-11-03 就是
  * 盯着「养号 8 个号」问「其它账号呢，什么状态也没说呀」。有了 planned，界面就能把缺的号
  * 灰着列出来（`mergePlannedAccounts()`）。
+ *
+ * `dropped`（2026-12-13 加）：计划里有、但**预检判死没让它跑**的号 + 原因
+ * （`[{env:'TK05', reason:'未登录'}]`）。界面把「跳过」和「缺」分开说，
+ * 跳过的不计入缺号、也不进 `accounts`（进了就会被判成「部分完成」）。
  */
 export function buildRunRecord({
   job = {},
@@ -139,6 +145,10 @@ export function buildRunRecord({
   logFile = '',
   accounts = [],
   planned = [],
+  // 2026-12-13：预检判死（未登录 / 平台侧封禁 / 要验证）而**这一轮没让跑**的号。
+  // 必须和 accounts 分开存：塞进 accounts 会让 run-level.js 把整轮判成「部分完成」，
+  // 27 个号全养满也变黄；不存又在界面上彻底看不见（只剩调度器日志里有一行）。
+  dropped = [],
   // 2026-12-02 审查 P1-8：这一轮是「等锁超时被放弃」的（没真跑）。
   // 落进 runs 记录，catch-up 见到它就当作「今天还没跑」，当天还能补。
   deferred = false,
@@ -146,9 +156,13 @@ export function buildRunRecord({
   const startedAt = Number(startedAtMs) || Date.now();
   const finishedAt = Number(finishedAtMs) || startedAt;
   // 只留三样：环境名 / 级别 / 一句人话。行数（11 个号）和长度都收着点，别让记录文件变日志副本。
+  // 上限沿革：30（初版）→ 60（2026-12-13 早，老板已配到 28 个号，涨过 30 就截断，
+  // 界面按截断后的 planned 算「缺 N」，显示的是假缺号）→ **200**（同日，老板拍「抬」）。
+  // 一个记录 ≤ 200 行 × 3 字段，文件还是几十 KB 量级，不值当再省。
+  const MAX_ROWS = 200;
   const accs = (Array.isArray(accounts) ? accounts : [])
     .filter((a) => a && a.env)
-    .slice(0, 30)
+    .slice(0, MAX_ROWS)
     .map((a) => ({
       env: String(a.env).slice(0, 12),
       level: ['ok', 'warn', 'error'].includes(a.level) ? a.level : 'ok',
@@ -157,7 +171,12 @@ export function buildRunRecord({
   const plan = [...new Set((Array.isArray(planned) ? planned : [])
     .map((e) => String(e || '').trim().slice(0, 12))
     .filter(Boolean))]
-    .slice(0, 30);
+    .slice(0, MAX_ROWS);
+  const dropList = (Array.isArray(dropped) ? dropped : [])
+    .map((d) => (typeof d === 'string' ? { env: d, reason: '' } : d))
+    .filter((d) => d && d.env)
+    .slice(0, MAX_ROWS)
+    .map((d) => ({ env: String(d.env).slice(0, 12), reason: String(d.reason || '').slice(0, 40) }));
   return {
     v: 1,
     jobId: Number.isFinite(Number(job.id)) ? Number(job.id) : null,
@@ -178,6 +197,8 @@ export function buildRunRecord({
     planned: plan,
     // 只有 true 才写盘：老的记录文件没有这个键，别让它们凭空多个 false 字段
     ...(deferred === true ? { deferred: true } : {}),
+    // 同理：一个都没跳过就不写这个键，老记录和新记录结构保持一致
+    ...(dropList.length ? { dropped: dropList } : {}),
   };
 }
 
@@ -280,7 +301,9 @@ export function describeScheduledRun(record, ev = {}) {
   };
   const sessionPrefix = r.session ? `${r.session} ` : '';
 
-  switch (r.result) {
+  // 2026-12-04：判级只看 `src/run-level.js` 一处 —— 记录里的 result 是进程退出码，
+  // 16 个号发出 14 条时它仍写 failed，直接拿来说话会把已发布的事实说成「整轮失败」。
+  switch (classifyRunLevel(r.result, r.accounts || [])) {
     case 'ok': {
       const pub = publishedText(evidence.published);
       if (pub) return `✅ 定时轮次完成${where}：${pub}${withTook()}。`;
@@ -311,10 +334,19 @@ export function describeScheduledRun(record, ev = {}) {
       return `⚠️ 定时轮次未确认${where}：已点发布按钮但没能证明已公开（不重试、不重发），请到 TikTok 后台核对${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     case 'insufficient':
       return `ℹ️ 定时轮次结束${where}：数据不足（TikTok 分析页只返回「--」占位，本轮不重试，账号有数据后会自己恢复）${withTook()}。`;
-    case 'partial':
-      // 养号有账号被拦/白屏，但别的号是真的养了。说「失败」会让用户以为整晚白跑，
-      // 说「完成」又不老实 —— 只按落盘证据说话：哪几个号没养成。
-      return `⚠️ 定时轮次部分完成${where}：${r.reason || '部分账号没养成'}，其余账号已正常养完（不重试，避免重复点赞）${withTook(logName ? [`日志 ${logName}`] : [])}。`;
+    case 'partial': {
+      // 有账号没成、但别的号是真的跑完了。说「失败」会让用户以为整晚白跑，说「完成」又不老实 ——
+      // 只按落盘证据说话：哪几个号没成。原来 result 是超时/未确认时补一句，别把状态弄丢。
+      const rawNote =
+        r.result === 'timeout'
+          ? '（子进程超时被强制结束，产物状态未定）'
+          : r.result === 'unconfirmed'
+            ? '（有号点了发布但没证明已公开）'
+            : '';
+      const warm = r.mode === 'warmup';
+      const why = r.reason || (warm ? '部分账号没养成' : '部分账号没成');
+      return `⚠️ 定时轮次部分完成${where}：${why}${rawNote}，其余账号已正常${warm ? '养完' : '跑完'}（不重试，避免重复${warm ? '点赞' : '发布'}）${withTook(logName ? [`日志 ${logName}`] : [])}。`;
+    }
     case 'timeout':
       return `⏱️ 定时轮次超时${where}：子进程被强制结束，产物/发布状态未知，本轮没重试 —— 请人工确认${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     case 'skipped':
@@ -373,6 +405,51 @@ export function markRunReported(item, at = new Date().toISOString()) {
   } catch {
     return false;
   }
+}
+
+/**
+ * 这一轮该不该由**养号脚本自己**写「已完成任务」记录。
+ *
+ * 2026-12-13：老板在虚拟机里看到同一天 01:00 有两条养号轮次 ——
+ *   `2026-12-13-0100-38.json`（调度器写，label「养号」，planned 28）
+ *   `2026-12-13-0100-0.json`（脚本写，label「养号 TK 27 个号（命令行）」，planned 27）
+ * 两条 finishedAtMs 一模一样（08:19:22），是**同一轮被记了两遍**。
+ * 原因：调度器 spawn 脚本时设了 `XNOWPOST_FROM_SCHEDULER=1`（scheduler.js 养号分支），
+ * 但 tk-warmup.mjs 写记录那段没看这个标记，无条件又写一条「命令行轮次」。
+ *
+ * 口径：定时任务发起的轮次 → 记录由调度器写（带 jobId / 闹钟名）；
+ *       主进程发起的轮次（助手 run_warmup）→ 记录由主进程 writeManualRunRecord 写；
+ *       人从命令行起的轮次 → 脚本自己写（那时候没人替它写，不写界面上就没有这一轮）。
+ *
+ * 两个标记都认，是因为**发起方有两处**（复审判出：只认调度器标记时，助手叫的
+ * TikTok 养号仍然双写 —— main.js 的 run_warmup 自己写一条，脚本又写一条）：
+ *   `XNOWPOST_FROM_SCHEDULER=1`      ← src/scheduler.js 养号分支
+ *   `XNOWPOST_PARENT_RECORDS_RUN=1`  ← electron/main.js 助手 run_warmup
+ * 新增第三个发起方时，**必须在这里同时加标记**，否则会再冒出同样的双写。
+ */
+export function shouldWriteOwnRunRecord(env = process.env) {
+  const e = env || {};
+  if (String(e.XNOWPOST_FROM_SCHEDULER || '') === '1') return false;
+  if (String(e.XNOWPOST_PARENT_RECORDS_RUN || '') === '1') return false;
+  return true;
+}
+
+/**
+ * 取走养号分支挂在 job 上的「本轮预检跳过的号 + 原因」（scheduler.js 养号分支写入 `_dropped`），
+ * 取完立刻清空 —— 返回空数组表示这轮一个都没跳。
+ *
+ * 为什么必须清空（2026-12-13 复审判出）：cron 闭包长期持有**同一个 job 对象**
+ * （scheduleLoop 的 next 回调传的就是它），挂在 job 上的东西会跨轮残留。下一轮若在
+ * 养号分支赋值之前就早退（锁被占 / 被暂停 / 预检全灭），轮次记录里就会写进上一轮的跳过名单。
+ *
+ * 为什么不再有 `_runEnvs`（同日改）：planned 现在写**闹钟原本要养的那批号**，跳过的号单独
+ * 记在 dropped 里，界面按 `planned - dropped` 推出实际下发，不需要再挂一份可变名单。
+ */
+export function takeDropped(job) {
+  if (!job) return [];
+  const list = Array.isArray(job._dropped) ? job._dropped : [];
+  job._dropped = null;
+  return list.slice();
 }
 
 /** 清理过期记录（按记录里的 finishedAtMs，不按 mtime —— 拷贝/解压会改 mtime） */

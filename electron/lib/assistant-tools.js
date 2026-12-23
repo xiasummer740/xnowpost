@@ -13,6 +13,9 @@
  */
 
 import { platformKeys, PUBLISH_PLATFORMS } from '../../src/platforms/index.js';
+import { getStrategy } from '../../src/engine/strategy.js';
+import { readProfileOverride } from '../../src/market-override.js';
+import { readAssistantConfig, fillAssistantPrompt } from '../../src/assistant-config.js';
 
 /** 工具权限级别 */
 export const LEVEL = {
@@ -38,7 +41,9 @@ export const CONFIG_WHITELIST = {
   heroI2V: { type: 'boolean', label: '开场镜图生视频' },
   voiceLang: { type: 'enum', values: ['auto', 'zh', 'en'], label: '配音语言' },
   materialsMaxScenes: { type: 'number', min: 1, max: 9, label: '截图最多占用分镜' },
-  'dailyLimit.videos': { type: 'number', min: 1, max: 20, label: '每日视频上限' },
+  // 预留键：当前全仓没有消费点（每日上限还没接进调度）。留着是因为它是唯一
+  // 带点号的 number 白名单项，assistant-tools.test.js 用它验证「点号路径还原成嵌套」。
+  'dailyLimit.videos': { type: 'number', min: 1, max: 20, label: '每日视频上限（预留）' },
 };
 
 /** 定时任务类型的中文名（和界面 `src/renderer/constants.js` 的 MODE_LABEL_MAP 对齐） */
@@ -67,15 +72,20 @@ export { PUBLISH_PLATFORMS };
  * key 必须和 `src/engine/strategy.js` 的 STRATEGIES 一致 —— 助手传错 key，
  * 引擎会退出码 1 并列出可选，用户会看到"跑了一轮什么都没出"。
  */
-export const STRATEGY_LABELS = {
-  growth_tips: '海外 · 涨粉运营干货',
-  price_hook: '海外 · 涨粉价格引爆',
-  social_proof: '海外 · 涨粉信任背书',
-  agent_recruit: '海外 · 代理计划',
-  multi_platform: '海外 · 矩阵攻略',
-  vpn_promo: '海外 · VPN 网络服务',
-  ad_delivery: '国内 · 投放服务（播放/互动数据）',
-};
+/**
+ * 业务方向的中文名（确认卡上用）。
+ * 2026-12-13：以前写死「海外 · 涨粉运营干货」，客户换了业务，AI 助手还在说涨粉。
+ * 现在从策略表读 —— 客户在配置页改过的角度名会跟着走。
+ * key 必须和 `src/engine/strategy.js` 的 STRATEGIES 一致（传错 key 引擎会退出码 1）。
+ */
+export function strategyLabel(key) {
+  if (!key) return '';
+  let ov = {};
+  try { ov = readProfileOverride().strategies || {}; } catch { ov = {}; }
+  const s = getStrategy(key, ov);
+  if (!s) return '';
+  return `${s.market === 'domestic' ? '国内' : '海外'} · ${s.label}`;
+}
 /** 一轮对话最多带几轮历史（防止上下文无限长大把费用拉起来） */
 export const MAX_HISTORY_MESSAGES = 24;
 
@@ -242,7 +252,7 @@ export const TOOL_DEFS = [
       strategy: {
         type: 'string',
         enum: ['growth_tips', 'price_hook', 'social_proof', 'agent_recruit', 'multi_platform', 'vpn_promo', 'ad_delivery'],
-        description: '业务方向（可选，决定市场）：vpn_promo / growth_tips / price_hook / social_proof / agent_recruit / multi_platform = 海外市场（TikTok 涨粉、VPN、代理）；ad_delivery = 国内市场（短视频投放 & 互动数据）。海外和国内不会出现在同一条视频里；不传=按权重轮换',
+        description: '业务方向（可选，决定市场）。取值是策略 key：growth_tips / price_hook / social_proof / agent_recruit / multi_platform / vpn_promo 属海外市场，ad_delivery 属国内市场；两个市场的业务不会出现在同一条视频里。每个 key 具体讲什么由用户在「配置 → 视频讲什么」里定义。不传=按权重轮换',
       },
       account: { type: 'string', description: '目标账号（配置里的名字）：TikTok 用 "02"，Instagram 用 "INS02"；传了就生成完直发这个号（会按这个号自己的平台选发布器）' },
       autoPublish: { type: 'boolean', description: '给了 account 时是否生成完自动发布，默认 true' },
@@ -602,7 +612,8 @@ export function describeToolCall(name, args = {}, ctx = {}) {
     case 'run_engine': {
       // 只出文案：没有成片，什么都不发 —— 卡上必须写清楚。
       // 2026-10-19 实测：卡里写「账号按配置（通常是 01）· 会花钱」，用户以为会发到 01。
-      const biz = STRATEGY_LABELS[a.strategy] ? `，业务方向「${STRATEGY_LABELS[a.strategy]}」` : '';
+      const bizName = strategyLabel(a.strategy);
+      const biz = bizName ? `，业务方向「${bizName}」` : '';
       if (a.mode === 'text') {
         return `跑一轮只出文案（约 ¥0.01，只调 DeepSeek）${a.topic ? `，主题「${a.topic}」` : ''}${biz} · 不配音、不生图、不合成、不发布 · 会花钱`;
       }
@@ -920,61 +931,19 @@ export function listUndoable(stack, now = Date.now(), windowMs = UNDO_WINDOW_MS)
     .map((tx) => ({ id: tx.id, label: tx.label, at: tx.at, text: describeUndo(tx, now) }));
 }
 
-/** 系统提示词（口径都在这里，改它等于改助手的人格与底线） */
+/**
+ * 系统提示词。
+ *
+ * 2026-12-17：措辞本身不再是写死的常量 —— 用户在「AI 助手」页能改
+ * （存 config/assistant-config.json，默认值见 src/assistant-config.js）。
+ * 这里只负责把动态值填进占位符。
+ */
 export function buildSystemPrompt({ today = '', appVersion = '', model = '', memory = [] } = {}) {
   const memBlock = formatMemoryForPrompt(memory);
-  return [
-    '你是 XNOWPost（多平台自动发布工具：TikTok + Instagram）的内置运维助手，只说中文。',
-    `今天是 ${today}，应用版本 ${appVersion}${model ? `，当前文案模型 ${model}` : ''}。`,
-    '',
-    '工作方式：',
-    '1. 需要事实时**先调用工具**，不要凭印象回答；工具没给你的数字不许编。',
-    '2. 一次性需要多个信息时可以同时调多个工具。',
-    '3. 回答要短、要有具体数字和时间（例如「10 条已发 / 1 条失败」），不要长篇大论。',
-    '4. 需要改动配置或跑任务时，直接调用对应工具 —— 系统会先把改动给用户确认，不需要你在文字里再问一遍。',
-    '5. 如果用户的问题缺信息（比如「关掉那个闹钟」），先用 get_schedule 查清楚再动手，不要猜 id。',
-    '6. **跑生成 / 发布 / 采集只代表"已启动"**（一条要跑几分钟）。用户问「发成功了吗」时，',
-    '   必须再调 get_last_task 看真实结果（账本 / FAILED 标记 / 进程是否还在），然后给三态结论：',
-    '   ✅ 已发布 / ❌ 失败（附原因）/ ⏳ 还在跑（附已等多久）。**不许把"已启动"说成"已发布"。**',
-    '7. 结论要写在第一行，别让用户自己去翻工具行；失败时给出可执行的下一步。',
-    '8. **用户点名了账号/环境（「发 TK02」「账号 02」「发到 INS01」）时，run_engine / run_publish 必须带 account**。',
-    '   不传就等于"发到默认账号 01"，发出去撤不回来 —— 2026-10-19 真出过这事故。拿不准就先问，',
-    '   宁可多问一句，也不许先跑再报告「发错号了」。',
-    '9. **用户点名了"具体哪一条"（标题、第几条、某个生成时间）时，run_publish 必须带 pick**：',
-    '   先用 get_pending 拿到序号 n 和标题，再把序号或标题照抄进 pick。',
-    '   绝不许"待发里随便挑一条发"再报告发了哪条 —— 用户说要哪条就发哪条，找不到就直说找不到。',
-    '10. **用户点名了"哪一轮会话"（pm_1911、19:11 那次）时，get_last_task 要带 session**：',
-    '    不带 session 返回的是"最近一次发布 + 最近一场会话"，很容易把别处的成功当成它的结果。',
-    '    工具会一起给 `lastSession`（含 files/ageMin/hasText），照它说，别自己推断"它只生成了文案"。',
-    '   只有用户说「全发」才传 all: true。',
-    '   pick 点名的条目即使是历史日期也照发（不需要 includeOld），别再追问"要不要 includeOld"。',
-    '',
-    '平台（很重要，各平台是**完全分开**的）：',
-    '- 账号名：TikTok 是 `01`…`11`，Instagram 是 `INS01`/`INS02`…，YouTube 是 `YT01`；用户说「03 号」= TikTok 的 03。',
-    '- **待发队列、已发布标记、定时任务、养号、采集都是按平台分开的**，同一条内容可以每个平台各发一次。',
-    '- 发非 TikTok 的内容时必须让平台落到对应值：传 account=INS0x / env=INS0x / platform=instagram，',
-    '  或 account=YT01 / platform=youtube。都不传 = 按 TikTok 处理（这是历史默认）。',
-    '- get_pending 也要带 platform，否则看到的是 TikTok 的队列，序号和别的平台对不上。',
-    '- 用户问「哪个号被封了 / 号还能用吗」：用 get_accounts，看 `accountState`（suspended=平台已停用、challenge=要人工验证）',
-    '  和 `loggedIn`（cookie 层）—— **cookie 有效不等于账号可用**，被停用的号 cookie 还在。',
-    '- 平台能力不一样，别一概而论：TikTok 支持视频自动发布 + 养号 + 图文入库；',
-    '  Instagram 支持视频(Reels) + 图文轮播发布 + 养号 + 只采主页三项（粉丝/关注/帖子），',
-    '  **Ins 网页版改不了用户名和全名**（只能 App 改），也没有播放/触达数据（个人号没有 insights）；',
-    '  YouTube 支持视频发布（Studio 四步向导，竖屏内容按 Shorts 分发）+ 资料同步，**养号还没接**。',
-    '',
-    '事实口径（很重要，别搞错）：',
-    '- 「未确认」= 点过发布按钮但没能证明已公开：不算成功、也不会重发，需要人工去后台核对。',
-    '- 图标/日报里的「—」= 没采到数据，不是 0；这些账号本来就没播放/粉丝。',
-    '- 默认只发当天内容；历史日期的会话要显式 includeOld 才会发。',
-    '- 一条视频成本约 ¥0.03：文案 ¥0.01 + 封面生图 ¥0.02；只出文案约 ¥0.01。',
-    '- 改配置 / 改定时这类写操作，执行前会自动快照，30 分钟内界面上有「撤销」；',
-    '  跑生成 / 发布 / 采集不可撤销（钱和内容已经出去了），所以这类动作要更谨慎。',
-    '',
-    '记忆：',
-    '- 用户说了会复用的偏好（例如「配音一律英文」「09:05 只发视频」「02 号是英国号」「INS03 只养号不发」）时，',
-    '  用 remember 记下来；一次性的问题不要记。',
-    '- 记之前先用 get_memory 看有没有记过，重复的不要记第二遍。',
-    '- 用户让你忘掉某事时用 forget。',
-    memBlock,
-  ].filter((x) => x !== '').join('\n');
+  const cfg = readAssistantConfig();
+  const modelLine = model ? `，当前文案模型 ${model}` : '';
+  let tpl = cfg.systemPrompt;
+  // 没记过东西就把那一行占位符整行删掉，别在提示词里留一行空的「记忆：」
+  if (!String(memBlock || '').trim()) tpl = tpl.replace(/^[ \t]*\{memBlock\}[ \t]*\r?\n?/m, '');
+  return fillAssistantPrompt(tpl, { today, appVersion, modelLine, memBlock });
 }

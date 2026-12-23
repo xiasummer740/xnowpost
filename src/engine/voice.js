@@ -19,6 +19,9 @@ const EDGE_TTS = findEdgeTTS();
 // 否则每段漂移 0.5s、越往后错得越多（P2-21）。
 export const SCENE_GAP_SEC = 0.5;
 
+/** 配音段间 / 重试前的等待：微软免费 TTS 短时间连打会被拒（2026-12-04 07:31 实测空音频） */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /** 无文本分镜占用的时间轴长度（秒） */
 const EMPTY_SCENE_SEC = 5;
 
@@ -103,10 +106,22 @@ export async function generateVoice(scenes, outputDir, lang = 'zh', { targetSec 
   let durations = [];     // 每段占用的时间轴长度（= 配音时长 + 段间静音）
   let parts = [];         // 参与拼接的音频片段（按时间轴顺序）
 
+  // 段间静音按目标时长缩：7 段 × 0.5s = 3.5s，在 25s 目标里占 14% ——
+  // 语音本身不算慢，却因为间隔把总长顶过线，白提速重录一遍（2026-12-13 实测 27.9s vs 25s）。
+  // 只在**用户明确把目标设得比默认更短**（<25s）时缩；`config/default.json` 就是 25，
+  // 若按 <=28 判会让所有老机器一起从 0.5s 掉到 0.3s，违反"不填一字不差"（2026-12-13 复审 P4）。
+  const gapSec = (targetSec > 0 && targetSec < 25) ? 0.3 : SCENE_GAP_SEC;
+
   /** 录一遍：返回该轮的 parts / durations / 总时长 */
   const synthPass = async (rate) => {
     const p = [];
     const d = [];
+    // 2026-12-04 TK07 事故：第 5 段拿到 0 字节音频，整条视频报废、当天断更。
+    // 现在单段失败先重试 3 次同一音色，仍不行再试 1 次备选音色；0 字节一律算失败。
+    const altVoice = (lang === 'zh'
+      ? ['zh-CN-YunxiNeural', 'zh-CN-XiaoxiaoNeural']
+      : ['en-US-AriaNeural', 'en-US-GuyNeural']).find((v) => v && v !== config.voice) || null;
+    const voicePlan = [config.voice, config.voice, config.voice, altVoice].filter(Boolean);
     for (let i = 0; i < scenes.length; i++) {
       const text = lang === 'zh' ? scenes[i].scene_text_zh : scenes[i].scene_text_en;
 
@@ -121,18 +136,38 @@ export async function generateVoice(scenes, outputDir, lang = 'zh', { targetSec 
       const clipPath = path.join(voiceDir, `clip_${String(i + 1).padStart(2, '0')}_${lang}.mp3`);
       console.log(`  🔊 配音 ${i + 1}/${scenes.length}: ${text}`);
 
-      // 文案作为单个 argv 参数传递：无论里面有引号、%VAR%、& 还是 | 都不会被解释
-      runTool(EDGE_TTS, [
-        '--voice', config.voice,
-        `--rate=${rate}`,
-        '--text', text,
-        '--write-media', clipPath,
-      ], { timeout: 60000, label: 'edge-tts' });
+      let dur = null;
+      let lastErr = null;
+      for (let a = 0; a < voicePlan.length; a++) {
+        if (a > 0) {
+          const wait = Math.min(6000, 1200 * a);
+          console.log(`  🔁 配音 ${i + 1}/${scenes.length} 第 ${a} 次重试（${voicePlan[a]}，等 ${wait}ms）`);
+          await sleep(wait);
+        }
+        try {
+          // 文案作为单个 argv 参数传递：无论里面有引号、%VAR%、& 还是 | 都不会被解释
+          runTool(EDGE_TTS, [
+            '--voice', voicePlan[a],
+            `--rate=${rate}`,
+            '--text', text,
+            '--write-media', clipPath,
+          ], { timeout: 60000, label: 'edge-tts' });
+          if (!fs.statSync(clipPath).size) throw new Error('生成 0 字节音频（接口没返回声音）');
+          dur = getAudioDuration(clipPath);
+          break;
+        } catch (e) {
+          lastErr = e;
+          console.log(`  ⚠️ 配音 ${i + 1}/${scenes.length} 失败：${String(e.message || e).split('\n')[0].slice(0, 120)}`);
+          try { fs.removeSync(clipPath); } catch (e2) { /* 没生成文件时忽略 */ }
+        }
+      }
+      if (dur === null) throw lastErr || new Error(`配音 ${i + 1}/${scenes.length} 失败`);
 
-      const dur = getAudioDuration(clipPath);
-      p.push(clipPath);
-      p.push(await silenceFor(SCENE_GAP_SEC));   // 真的把 0.5s 静音写进音频
-      d.push(dur + SCENE_GAP_SEC);
+        p.push(clipPath);
+      p.push(await silenceFor(gapSec));   // 真的把这 0.3~0.5s 静音写进音频
+      d.push(dur + gapSec);
+      // 段间节流：7 段挤在十几秒内连打会被微软免费接口拒（2026-12-04 07:31:40–56 实测）
+      if (i < scenes.length - 1) await sleep(400 + Math.floor(Math.random() * 400));
     }
     return { parts: p, durations: d, total: d.reduce((s, x) => s + x, 0) };
   };

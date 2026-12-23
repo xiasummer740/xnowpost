@@ -284,7 +284,13 @@ export async function startSensing(page, { logFile, shotDir, intervalMs = 300, l
     await page.evaluate(SENSE_INIT);
   } catch (err) {
     log(`  ⚠️ 页面观察器安装失败（不影响发布）: ${(err.message || '').split('\n')[0]}`);
-    return { stop: () => 0, stats: { total: 0 } };
+    // ⚠️ 2026-12-06 事故：这里原来只 return { stop, stats }，**没有 shot**。
+    //    调用方写的是 `if (sense) await sense.shot('before-post')` —— 只判空不判方法，
+    //    于是抛 `sense.shot is not a function`，整个发布流程被打断、转进兜底逻辑，
+    //    09:00 那轮 11 个号里 10 个因此点了 Post 却没发出去（后台核对确认视频不存在）。
+    //    返回一个**结构完整**的空实现，别让调用方拿到半个对象。
+    const noopShot = async () => null;
+    return { stop: () => 0, stats: { total: 0, shots: 0 }, shot: noopShot, stats2: () => ({ total: 0, shots: 0 }) };
   }
   if (logFile) {
     try { await fsp.writeFile(logFile, `# 页面事件流（真实时间 | 页面内相对秒 | 类型 | 细节）\n`, 'utf-8'); } catch { /* 目录只读 */ }

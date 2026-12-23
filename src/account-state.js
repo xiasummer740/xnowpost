@@ -38,15 +38,45 @@ export function classifyInsAccountState(o = {}) {
 }
 
 /**
+ * TikTok 主页撞到"用不了"的页面时，到底是**账号已不存在**还是**要人机验证**？
+ *
+ * 2026-12-05 真机事故：17 个号里 7 个采不到，主页显示 "Page not available"
+ * （新的账号不存在文案），而代码只认老文案 "Couldn't find this account"
+ * → 判不出来 → 界面上还是绿的「已登录」，老板以为软件坏了。
+ * 同一天 205.238.47.x 网段三个号全灭，定时任务照旧往这些死号发东西。
+ *
+ * 判据顺序（先判死，再判验证）：
+ *   ① 账号不存在措辞 → suspended（TikTok 两套文案都在用，见下）
+ *   ② 明确停用/封禁措辞 → suspended
+ *   ③ 验证措辞 → challenge
+ *
+ * @param {{bodyText?:string}} o
+ * @returns {'suspended'|'challenge'|''}
+ */
+export function classifyTkAccountState(o = {}) {
+  const body = String(o.bodyText || '');
+  // ① "这个号不存在"：老文案 + 2026-12 新版 "Page not available"
+  const gone = /Couldn['’]?t find this account|找不到这个账号|Page not available|This account doesn['’]?t exist|该页面不可用|账号不存在/i.test(body);
+  // ② 停用/封禁
+  const disabled = /account (?:has been )?(?:disabled|deactivated|banned)|违反社区规定|账号被封|账号被停用|封禁|suspended account/i.test(body);
+  // ③ 要验证
+  const verify = /verify it['’]?s you|confirm you['’]?re human|请验证|确认是本人|需要验证|Verify to continue|安全验证/i.test(body);
+  if (gone || disabled) return 'suspended';
+  if (verify) return 'challenge';
+  return '';
+}
+
+/**
  * @param {string} file  account-profiles.json 的绝对路径
  * @param {string} env   环境名（TK01 / INS03 / YT01…）
  * @param {'challenge'|'suspended'|'ok'} state
- * @param {{at?:string}} [opts]
+ * @param {{at?:string, reason?:string}} [opts]  reason：给界面显示"为什么判成这样"（account-gone / challenge / recovered）
  * @returns {{ok:boolean, changed:boolean, previous:string, state:string}}
  */
 export function markAccountState(file, env, state, opts = {}) {  const key = String(env || '').trim().toUpperCase();
   const next = String(state || '').trim().toLowerCase();
   const at = String((opts && opts.at) || new Date().toISOString());
+  const reason = String((opts && opts.reason) || '').trim();
   const out = { ok: false, changed: false, previous: '', state: next };
   if (!key || !['ok', 'challenge', 'suspended'].includes(next)) return out;
   let profiles = {};
@@ -63,6 +93,8 @@ export function markAccountState(file, env, state, opts = {}) {  const key = Str
     return out;   // 状态没变：不写盘，避免无意义的 mtime 变化
   }
   profiles[key] = { ...prev, env: key, accountState: next, accountStateAt: at };
+  if (reason) profiles[key].accountStateReason = reason;
+  else if (next === 'ok') delete profiles[key].accountStateReason;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     writeJsonAtomicSync(file, profiles, 2);

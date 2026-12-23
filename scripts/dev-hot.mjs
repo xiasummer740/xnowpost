@@ -81,6 +81,15 @@ function killTree(pid) {
 /* ------------------------------------------------------------------ */
 /* 3. 等端口起来                                                       */
 /* ------------------------------------------------------------------ */
+// 复用端口前的校验：抓首页看有没有 Vite 客户端的标记
+async function isOurVite(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1500) });
+    if (!r.ok) return false;
+    return (await r.text()).includes('/@vite/client');
+  } catch { return false; }
+}
+
 function waitPort(port, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
@@ -110,6 +119,8 @@ function startElectron() {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ATTACH_CONSOLE;
+  // 让 main.js 连 Vite（否则它在 dist/index.html 存在时永远加载旧产物，HMR 白等）
+  env.XNOW_DEV_SERVER = '1';
 
   // 未打包时 main.js 走 loadURL('http://localhost:5173')
   // --remote-debugging-port：给自动化验收用（Playwright connectOverCDP 连 9222）。
@@ -236,9 +247,17 @@ process.on('SIGTERM', () => shutdown(0));
   }
 
   const viteReady = await (async () => {
-    // 端口已被占（上次没退干净）就直接复用
-    const already = await waitPort(VITE_PORT, 800);
-    if (already) { log('vite', `:${VITE_PORT} 已有服务在跑，直接复用`, C.yellow); return true; }
+    // 端口已被占（上次没退干净）就直接复用 —— 但必须先确认对面真是 Vite。
+    // 只看端口通不通等于「谁占住就信谁」：任意本地进程抢注 5173 就能让开发版窗口
+    // 加载它的页面，而那个窗口带着完整的 preload 桥（electron/main.js:811 想防的就是这个）。
+    if (await isOurVite(VITE_PORT)) {
+      log('vite', `:${VITE_PORT} 已是 Vite 服务，直接复用`, C.yellow);
+      return true;
+    }
+    if (await waitPort(VITE_PORT, 300)) {
+      log('vite', `:${VITE_PORT} 被别的进程占着（不是 Vite），中止：不把带 preload 的窗口交给不受控页面`, C.red);
+      return false;
+    }
     log('vite', `启动开发服务器 :${VITE_PORT} …`);
     viteProc = spawn(
       NODE,

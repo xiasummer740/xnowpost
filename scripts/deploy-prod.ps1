@@ -3,7 +3,8 @@
 # 作用：打包 → 覆盖 E:\software\XNOWPost → 启动，桌面双击用的就是最新代码
 
 $ErrorActionPreference = 'Stop'
-$proj = 'F:\summer\vs-code\xnowpost'
+# 项目根用脚本自身位置推（scripts\ 的上一级）：本机绝对路径不许写进仓库
+$proj = Split-Path $PSScriptRoot -Parent
 $dst  = 'E:\software\XNOWPost'
 $src  = Join-Path $proj 'release\win-unpacked'
 

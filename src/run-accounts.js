@@ -40,7 +40,7 @@ const NOISE = /指纹环境|已启动|已关闭|窗口缩到任务栏/;
  *   养号  `⚠️ TK05 看了 4 条（真播 3 条，共 38 秒） · 无动作 · 卡住11次`
  *   养号  `❌ TK09 养号失败：环境 TK09 的浏览器进程起来了，但页面 150 秒都没就绪…`
  *   批量  `✅ 批量 · 账号 01（1/11） 完成` / `❌ 批量 · 账号 01（1/11） 失败：…`
- *   采集  `✅ 01: {"views":4,…} (@xnow.matrix)` / `❌ 03: …`
+ *   采集  `✅ 01: {"views":4,…} (@demo_legacy_handle)` / `❌ 03: …`
  */
 export function parseAccountLine(raw) {
   const line = String(raw || '').replace(/^\[[^\]]*\]\s*/, '').trim();   // 去掉日志时间戳
@@ -95,7 +95,7 @@ export function parseAccountResults(lines = []) {
 }
 
 /**
- * 逐号结论 + 「计划覆盖的账号」→ 表格要画的那一排（缺的号也画出来）
+ * 逐号结论 + 「计划覆盖的账号」+ 「预检跳过的账号」→ 表格要画的那一排
  *
  * 为什么要有它（2026-11-03 用户口径）：「还有其它账号呢，什么状态也没说呀」——
  * 14:00 那轮养号配置的是 11 个号，记录里只有 8 个（旧的 400 行缓冲把 01/02/03 挤掉了），
@@ -104,21 +104,45 @@ export function parseAccountResults(lines = []) {
  * 现在按 `planned` 补位：有结论的用结论，没结论的给一条 `level:'none'`（界面灰显）——
  * 缺几号、缺哪几号，一眼看见。`planned` 里没有、但确实有结论的号也照画（老记录没 planned）。
  *
- * @returns {{rows: Array<{env:string, level:string, text:string, missing?:boolean}>, missing: string[]}}
+ * 2026-12-13 加第三参 `dropped`（`[{env, reason}]`，调度器预检判死的号）：
+ *   这些号**这轮根本没让它跑**，画成灰牌但写清原因（未登录 / 已封禁 / 要验证），
+ *   而且**不计入 missing** —— 「跳过」和「缺」是两件事：缺 = 该跑却没结论（可能漏了），
+ *   跳过 = 明确没跑（有原因）。以前把它们从 planned 里删掉，界面上就彻底消失了。
+ *   ⚠️ 也**不要**塞进 `accounts`：`run-level.js` 见到 warn 就判「部分完成」，
+ *   27 个号全养满也会被染成黄牌。
+ *
+ * @returns {{rows: Array<{env:string, level:string, text:string, missing?:boolean, skipped?:boolean}>, missing: string[], skipped: string[], empty: boolean}}
  */
-export function mergePlannedAccounts(accounts = [], planned = []) {
+export function mergePlannedAccounts(accounts = [], planned = [], dropped = []) {
   const list = (Array.isArray(accounts) ? accounts : []).filter((a) => a && a.env);
   const planList = (Array.isArray(planned) ? planned : [])
     .map((e) => String(e || '').trim())
     .filter(Boolean);
+  // env → 原因（原因可能为空串，所以用 has() 判存在，不能用真值判断）
+  const dropMap = new Map();
+  for (const d of Array.isArray(dropped) ? dropped : []) {
+    const env = String((d && d.env) || (typeof d === 'string' ? d : '')).trim();
+    if (!env) continue;
+    dropMap.set(env, String((d && d.reason) || '').trim());
+  }
   // 一条结论都没有 = 「这轮没记逐号结论」，和「缺了某几个号」是两件事：
   // 前者画一排灰牌等于把 11 个号都说成"缺"，但结果又写着「全部成功」——用户会当成自相矛盾。
   // 所以全空时不补位，交给界面说「这轮没记逐号结论（计划 11 个号）」。
-  if (!list.length) return { rows: [], missing: planList, empty: true };
+  // 跳过的号即使在这一支也要报出来（它跟"有没有记下来"无关，是确实没让它跑）。
+  if (!list.length) {
+    const skippedOnly = planList.filter((env) => dropMap.has(env));
+    return {
+      rows: [],
+      missing: planList.filter((env) => !dropMap.has(env)),
+      skipped: [...new Set(skippedOnly)],
+      empty: true,
+    };
+  }
   const byEnv = new Map();
   for (const a of list) byEnv.set(String(a.env).trim(), a);
   const rows = [];
   const missing = [];
+  const skipped = [];
   const seen = new Set();
   for (const env of planList) {
     if (seen.has(env)) continue;
@@ -127,13 +151,19 @@ export function mergePlannedAccounts(accounts = [], planned = []) {
     if (hit) {
       rows.push(hit);
       byEnv.delete(env);
-    } else {
-      rows.push({ env, level: 'none', text: '本轮没有这个号的结论（没跑到它，或记录没落地）', missing: true });
-      missing.push(env);
+      continue;
     }
+    if (dropMap.has(env)) {
+      const why = dropMap.get(env) || '预检未通过';
+      rows.push({ env, level: 'none', text: `本轮跳过：${why}`, skipped: true });
+      skipped.push(env);
+      continue;
+    }
+    rows.push({ env, level: 'none', text: '本轮没有这个号的结论（没跑到它，或记录没落地）', missing: true });
+    missing.push(env);
   }
   for (const hit of byEnv.values()) rows.push(hit);
-  return { rows, missing, empty: false };
+  return { rows, missing, skipped, empty: false };
 }
 
 /**

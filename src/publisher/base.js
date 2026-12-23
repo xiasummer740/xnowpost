@@ -68,6 +68,7 @@ import fs from 'fs-extra';
 import { markerFileFor } from '../publish-marker.js';
 import { appendLedger, dataDirOfSession } from '../publish-history.js';
 import { writeJsonAtomicSync } from '../fs-atomic.js';
+import { captionFailToday, bumpCaptionFail, captionGiveUpMessage, CAPTION_FAIL_GIVEUP } from './caption-attempts.js';
 
 /** 适配器**必须**实现的方法。少一个就 `assertAdapter` 报错。 */
 export const REQUIRED_METHODS = ['open', 'upload', 'fillMeta', 'post', 'verify', 'close'];
@@ -212,6 +213,23 @@ export async function runPublishPipeline(opts) {
   const platform = adapter?.platform || '?';
   assertAdapter(adapter, platform);
 
+  /**
+   * 「文案连续填不准」刹车（2026-12-17 复审 P0-2）。
+   *
+   * 无人值守路径（scheduler → `src/publisher/index.js`）不经 `publish-one.js`，
+   * 刹车只装在那边的话，这条路照样每轮重开环境 + 重传一遍整段视频。
+   * 所以最外层这里再拦一次：当天已到上限就**连环境都不打开**。
+   */
+  if (!dryRun) {
+    // 按平台算（2026-12-17 复审 P2）：同一会话多平台共用计数文件，别让一个平台停掉另一个
+    const already = captionFailToday(sessionPath, { platform });
+    if (already >= CAPTION_FAIL_GIVEUP) {
+      const reason = captionGiveUpMessage(already);
+      log(`  ⏹️ [${platform}] ${reason}`);
+      return { ok: false, confirmed: false, url: '', reason, clicked: false, code: 'CAPTION_INCOMPLETE' };
+    }
+  }
+
   const startedAt = Date.now();
   const left = () => budgetMs - (Date.now() - startedAt);
   const checkBudget = (where) => {
@@ -291,9 +309,33 @@ export async function runPublishPipeline(opts) {
     const reason = String(e?.message || e);
     if (e?.budgetExceeded) log(`  ⏱️ [${platform}] ${reason}`);
     else log(`  ❌ [${platform}] 发布失败: ${reason}`);
+    // 文案填不准记一次（演练不记：演练填不进去不该占用当天的真实机会）
+    if (e?.code === 'CAPTION_INCOMPLETE' && !dryRun) {
+      const n = bumpCaptionFail(sessionPath, e, { platform });
+      log(`  ⚠️ [${platform}] 文案没填准（今天第 ${n} 次，连续 ${CAPTION_FAIL_GIVEUP} 次后本条当天停发）`);
+    }
     // 点过按钮就保持"未确认"，绝不因为异常改成"已确认"
-    return { ok: false, confirmed: false, url: '', reason, clicked: !!clickedAt };
+    // `code` 原样透出（2026-12-17 复审 P0）：调用方要靠 CAPTION_INCOMPLETE 这类确定性失败
+    // 认出「重试也填不进去」，否则每条内容每轮都重开环境、重传一遍整段视频，永不收敛。
+    return { ok: false, confirmed: false, url: '', reason, clicked: !!clickedAt, code: String(e?.code || '') };
   } finally {
+    /**
+     * 收尾顺手采集一次（2026-12-10 晚，老板：「发布视频…都会完成采集动作吗」）。
+     *
+     * 放在 `adapter.close()` **之前**：这时候窗口还在、登录态刚用过，
+     * 单号只多花 3~6 秒；事后再补要重开一次环境，30~60 秒/号。
+     *
+     * 跑 dry-run 时**不采**：演练的语义就是不产生任何副作用，写库也算副作用。
+     * 采集本身永远不抛（`collectFromOpenPage` 内部全 catch），所以不会盖住发布结果。
+     */
+    if (!dryRun && page) {
+      try {
+        const { collectAndLog } = await import('../collector/quick.js');
+        await collectAndLog(page, (m) => log(m), { env: envId });
+      } catch (e) {
+        log(`  ⚠️ [${platform}] 发布后顺手采数跳过（不影响发布结果）：${String(e?.message || e).slice(0, 120)}`);
+      }
+    }
     try {
       await adapter.close({ envId, log, page });
     } catch (e) {

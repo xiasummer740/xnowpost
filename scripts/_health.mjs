@@ -41,7 +41,7 @@ const enabled = arr.filter((j) => j && j.enabled).sort((a, b) => String(a.time).
 p(`\n【1】应跑清单  文件 mtime=${fs.existsSync(schedFile) ? fs.statSync(schedFile).mtime.toLocaleString('sv-SE') : '缺失'}`);
 if (!enabled.length) {
   p('  ⚠️ 一个启用的闹钟都没有 —— 今天不会有任何定时任务执行');
-  p('     （scheduler.js 的 DEFAULT_JOBS 模板本身全是 enabled:false，读坏配置会静默落到这个状态）');
+  p('     （2026-12-22 起 scheduler.js 首次启动不预置任何闹钟，SEED_JOBS 是空列表）');
 } else {
   for (const j of enabled) p(`  #${String(j.id).padEnd(3)} ${j.time}  ${String(j.mode).padEnd(8)} ${j.label || ''}`);
 }
@@ -164,7 +164,7 @@ if (fs.existsSync(schedLog)) {
   const text = fs.readFileSync(schedLog, 'utf8');
   const PATTERNS = [
     ['没有启用的定时任务', '⚠️ 全部闹钟被禁用/配置读坏 → 一整天不会执行'],
-    ['读取 schedule.json 失败', '⚠️ 配置读取失败 → 退回全禁用的 DEFAULT_JOBS'],
+    ['读取 schedule.json 失败', '⚠️ 配置读取失败（1.13.153 及之前会退回全禁用的出厂模板）'],
     ['schedule.json 格式不是数组', '⚠️ 配置文件格式坏了'],
     ['被关闭/重启', '⚠️ 应用中途退出'],
     ['闹钟触发', '⏱️ 触发记录'],
@@ -191,7 +191,7 @@ if (missed) {
   p(`  ❌ ${missed} 个启用闹钟到点了但没触发`);
   if (disabledAll) {
     p('     直接原因：日志里有「没有启用的定时任务」→ 那一刻 schedule.json 里一个 enabled 都没有。');
-    p('     要么用户全关了，要么配置被写坏后退回 DEFAULT_JOBS（scheduler.js:88 两个模板都是 enabled:false）。');
+    p('     要么用户全关了，要么配置被写坏（1.13.153 及之前会退回全禁用的出厂模板）。');
   } else if (lastLogAt && isToday && lastLogAt < nowHm) {
     p(`     直接原因：调度器日志停在前面的 ${lastLogAt}，之后没有任何输出 → 应用/调度器没在运行（应用退出=定时不执行，无补跑）。`);
   } else {

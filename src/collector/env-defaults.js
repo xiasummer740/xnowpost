@@ -46,6 +46,8 @@ export const DEFAULT_TIMEZONE = 'America/Los_Angeles';
  * @param {string} opts.base  浏览器内核 API 地址（如 http://127.0.0.1:8000/api/v1）
  * @param {any}    opts.axios axios 实例（避免这个文件自己再 import 一份）
  * @param {string} opts.locale 目标界面语言，默认 zh-CN
+ * @param {boolean} opts.onlyIfEmpty 只补空值：profile 上已经有值就不再动它（用户手填的时区/语言
+ *   必须留得住 —— 每次启动都改回出厂值等于输入框白给，2026-12-17 复审 P0）
  * @param {(env:string)=>any} opts.applyScreen 改窗口尺寸的函数（主进程传 applyUniformScreen 进来）
  * @returns {Promise<{screen:string, locale:string, changed:string[]}>}
  */
@@ -53,6 +55,7 @@ export async function applyEnvDefaults(env, opts = {}) {
   const name = String(env || '').trim();
   const out = { screen: '', locale: '', timezone: '', changed: [] };
   if (!name) return out;
+  const onlyIfEmpty = opts.onlyIfEmpty === true;
 
   // ① 窗口尺寸（本地指纹文件）
   try {
@@ -69,7 +72,9 @@ export async function applyEnvDefaults(env, opts = {}) {
       const me = (list.data?.profiles || []).find((p) => String(p.name) === name);
       if (me) {
         const cur = String(me.locale || '');
-        if (cur !== want) {
+        if (onlyIfEmpty && cur) {
+          out.locale = cur;
+        } else if (cur !== want) {
           const r = await axios.patch(`${base}/profiles/${encodeURIComponent(name)}`, { locale: want }, { timeout: 30000, validateStatus: () => true });
           if (r.status < 400) {
             out.locale = want;
@@ -90,7 +95,9 @@ export async function applyEnvDefaults(env, opts = {}) {
          */
         const wantTz = String(opts.timezone || DEFAULT_TIMEZONE);
         const curTz = String(me.timezone || '');
-        if (curTz !== wantTz) {
+        if (onlyIfEmpty && curTz) {
+          out.timezone = curTz;
+        } else if (curTz !== wantTz) {
           const rt = await axios.patch(`${base}/profiles/${encodeURIComponent(name)}`, { timezone: wantTz }, { timeout: 30000, validateStatus: () => true });
           if (rt.status < 400) {
             out.timezone = wantTz;

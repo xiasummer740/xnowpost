@@ -16,7 +16,8 @@
 # 用法：pwsh -NoProfile -File scripts\build-manual.ps1
 
 $ErrorActionPreference = 'Stop'
-$root = 'F:\summer\vs-code\xnowpost'
+# 项目根用脚本自身位置推（scripts\ 的上一级）：本机绝对路径不许写进仓库
+$root = Split-Path $PSScriptRoot -Parent
 $wu = Join-Path $root 'release\win-unpacked'
 $stage = Join-Path $root 'output\_asar-stage'
 $asarCli = Join-Path $root 'node_modules\@electron\asar\bin\asar.js'

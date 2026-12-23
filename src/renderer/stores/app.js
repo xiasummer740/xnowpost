@@ -7,7 +7,7 @@ export const useAppStore = defineStore('app', {
       siliconflowApiKey: '',
       pexelsApiKey: '',
       tgBotToken: '',
-      tgChannelId: '@your_channel',
+      tgChannelId: '',
       cdpEndpoint: 'http://localhost:9222',
       dataDir: '',
     },
@@ -47,7 +47,11 @@ export const useAppStore = defineStore('app', {
         // 在这里统一转成纯数据，作为最后一道防线。
         let safeOptions = {};
         try { safeOptions = JSON.parse(JSON.stringify(options || {})); } catch (_) { safeOptions = {}; }
-        result = (await window.xnowpost.runEngine(mode, topic, safeOptions)) || { ok: true };
+        // 回包为空必须当失败（2026-12-21 复审 P1）：原来兜底 `{ ok: true }` 把「主进程被 kill /
+        // 窗口销毁 / IPC 返回 undefined」当成成功，批量循环会继续往下跑没执行的选题，
+        // 熔断判定（balance-guard.js 要求 ok === false）和取消标记双双失效。
+        result = (await window.xnowpost.runEngine(mode, topic, safeOptions))
+          || { ok: false, message: '引擎无回包（主进程可能已退出）' };
         if (!result.ok) {
           this.addLog('error', result.message || '执行失败');
         }

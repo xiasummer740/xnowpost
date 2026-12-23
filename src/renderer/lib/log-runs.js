@@ -93,12 +93,13 @@ export function summarizeRuns(runs) {
     success: count('success'),
     error: count('error'),
     unknown: count('unknown'),
+    running: count('running'),
     misc: all.length - tasks.length,
   };
 }
 
 /** 从一轮的日志行里抽出摘要 */
-function summarize(run) {
+function summarize(run, isLast = false) {
   const lines = run.lines;
   const errors = [];
   const warnings = [];
@@ -146,13 +147,20 @@ function summarize(run) {
 
   const startMs = toMs(run.startTime);
   const endMs = toMs(endTime || lastTime);
+  // 最后一轮还没写收尾行 = 正在跑。
+  // 2026-12-10 真机：13:00 的养号轮跑到 13:01，界面写「用了 1 分钟」——
+  // 读起来像已经结束了，老板会以为任务跑完（其实 16 个号才养到第 1 个）。
+  const open = !!isLast && !endTime;
   return {
     ...run,
     endTime: endTime || lastTime,
     durationMs: endMs - startMs,
     durationText: formatDuration(endMs - startMs),
-    result,
-    failReason: failLine ? failLine.replace(/^❌\s*/, '').slice(0, 120) : '',
+    open,
+    result: open ? 'running' : result,
+    // 2026-12-21 实战：多行错误裸 slice(0,120) 会在界面上断成半句（「失败：am_0153: publishOn」），
+    // 先把换行压成一个可见分隔再截，至少能看出后面还有内容。
+    failReason: failLine ? failLine.replace(/^❌\s*/, '').replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 160) : '',
     errors,
     warnings,
     accounts,
@@ -190,12 +198,13 @@ export function groupLogRuns(lines) {
   }
   if (current) runs.push(current);
 
-  return runs.map((r) => {
+  return runs.map((r, idx) => {
+    const isLast = idx === runs.length - 1;
     if (r.pre) {
       const s = summarize(r);
       return { ...s, title: r.title, startTime: r.lines[0] ? r.lines[0].time : '', result: 'muted', count: r.lines.length };
     }
-    return summarize(r);
+    return summarize(r, isLast);
   });
 }
 

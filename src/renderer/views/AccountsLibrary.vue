@@ -1,6 +1,5 @@
 <template>
   <div class="lib-page">
-    <!-- 标题栏 -->
     <div class="x-head">
       <h1>账号库</h1>
       <span class="x-sub">
@@ -14,68 +13,88 @@
     <div class="x-card">
       <div class="x-card-head">
         <h2>需手机验证（暂无法登录）</h2>
+        <span class="x-spacer"></span>
+        <span class="x-hint">{{ pending.length }}</span>
       </div>
-      <table v-if="pending.length" class="lib-table">
-        <thead>
-          <tr>
-            <th>环境</th><th>账号</th><th>密码</th><th>2FA 密钥</th><th>卡点</th><th>记录时间</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="p in pending" :key="p.env + p.user">
-            <td>{{ p.env }}</td>
-            <td>{{ p.user }}</td>
-            <td>{{ p.pass }}</td>
-            <td class="mono">{{ p.secret }}</td>
-            <td class="warn">{{ p.note }}</td>
-            <td>{{ p.at }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-else class="lib-empty">暂无</div>
+      <div v-if="pending.length" class="tbl-wrap">
+        <table class="lib-table">
+          <thead>
+            <tr>
+              <th>环境</th><th>账号</th><th>密码</th><th>2FA 密钥</th><th>卡点</th><th>记录时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in pending" :key="p.env + p.user">
+              <td>{{ p.env }}</td>
+              <td>{{ p.user }}</td>
+              <td class="mono">{{ p.pass }}</td>
+              <td class="mono">{{ p.secret }}</td>
+              <td><span class="x-tag warn">{{ p.note }}</span></td>
+              <td class="dim">{{ p.at }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="x-empty">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16v12H4z" /><path d="M8 11h8M8 15h5" /></svg>
+        <span class="x-empty-title">暂无记录</span>
+        <span class="x-empty-hint">需要手机验证的号会出现在这里</span>
+      </div>
     </div>
 
     <!-- 可用账号 -->
     <div class="x-card">
       <div class="x-card-head">
         <h2>可用账号</h2>
+        <span class="x-spacer"></span>
+        <span class="x-hint">{{ usable.length }}</span>
       </div>
-      <table v-if="usable.length" class="lib-table">
-        <thead>
-          <tr><th>环境</th><th>账号</th><th>平台</th><th>登录态</th><th>出口</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="a in usable" :key="a.env">
-            <td>{{ a.env }}</td>
-            <td>{{ a.username }}</td>
-            <td>{{ platformOf(a) }}</td>
-            <td><span class="ok">已登录</span></td>
-            <td class="mono">{{ a.proxy }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-else class="lib-empty">暂无</div>
+      <div v-if="usable.length" class="tbl-wrap">
+        <table class="lib-table">
+          <thead>
+            <tr><th>环境</th><th>账号</th><th>平台</th><th>登录态</th><th>出口</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="a in usable" :key="a.env">
+              <td>{{ a.env }}</td>
+              <td>{{ a.username }}</td>
+              <td>{{ platformOf(a) }}</td>
+              <td><span class="x-tag ok">已登录</span></td>
+              <td class="mono dim">{{ a.proxy }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="x-empty">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16v12H4z" /><path d="M8 11h8M8 15h5" /></svg>
+        <span class="x-empty-title">暂无记录</span>
+        <span class="x-empty-hint">需要手机验证的号会出现在这里</span>
+      </div>
     </div>
 
     <!-- 未登录的（如果有） -->
     <div v-if="needLogin.length" class="x-card">
       <div class="x-card-head">
         <h2>未登录</h2>
+        <span class="x-spacer"></span>
+        <span class="x-hint">{{ needLogin.length }}</span>
       </div>
-      <table class="lib-table">
-        <thead><tr><th>环境</th><th>账号</th><th>平台</th></tr></thead>
-        <tbody>
-          <tr v-for="a in needLogin" :key="a.env">
-            <td>{{ a.env }}</td><td>{{ a.username }}</td><td>{{ platformOf(a) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="tbl-wrap">
+        <table class="lib-table">
+          <thead><tr><th>环境</th><th>账号</th><th>平台</th></tr></thead>
+          <tbody>
+            <tr v-for="a in needLogin" :key="a.env">
+              <td>{{ a.env }}</td><td>{{ a.username }}</td><td>{{ platformOf(a) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 
 const pending = ref([]);
 const accounts = ref([]);
@@ -128,18 +147,32 @@ async function load() {
   }
 }
 
-onMounted(load);
+/**
+ * 资料被改过 / 抓过就重读（2026-12-20 第二轮）。
+ * 原来只有 onMounted 读一次，从账号页改完资料切到账号库看到的还是旧数据。
+ */
+let offProfiles = null;
+onMounted(() => {
+  load();
+  offProfiles = window.xnowpost?.onProfilesUpdated?.(() => load()) || null;
+});
+onUnmounted(() => {
+  if (offProfiles) offProfiles();
+  offProfiles = null;
+});
 </script>
 
 <style scoped>
-.lib-page { display: flex; flex-direction: column; gap: 16px; }
-.lib-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.lib-table th, .lib-table td {
-  text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.06);
-}
-.lib-table th { color: var(--text-dim); font-weight: 500; font-size: 12px; }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.ok { color: #4ade80; }
-.warn { color: #fbbf24; }
-.lib-empty { padding: 18px; color: var(--text-dim); font-size: 13px; }
+/* 账号库：表格与卡片统一由 .x-card / 全局表样式提供，这里只补列内排版 */
+.lib-page { display: flex; flex-direction: column; gap: 8px; }
+
+/* 列多、2FA 密钥 32 位不断行 —— 横向滚动交给 wrapper，别把卡片撑破 */
+.tbl-wrap { overflow: auto; max-height: none; }
+
+.lib-table { width: 100%; border-collapse: separate; border-spacing: 0; }
+.lib-table td { white-space: nowrap; }
+.lib-table td:first-child { color: var(--text); font-weight: 500; }
+
+.mono { font-family: var(--font-mono); letter-spacing: 0.4px; }
+.dim { color: var(--text-3); }
 </style>

@@ -46,6 +46,34 @@ export function envPlatforms() {
   return allPlatforms().filter((p) => ENV_PREFIX[p.key])
 }
 
+/**
+ * 账号 → 界面上显示的完整名字（平台前缀 + 号码）。
+ *
+ * 2026-12-06 老板口径：「TK02 都这样带前缀」。
+ * 同一个号在「账号」列显示 `02`、下一列「环境」显示 `TK02`，看着像两个东西 ——
+ * 统一成带前缀的名字，整个界面一眼能对上是哪个环境。
+ *
+ * ⚠️ 只影响显示。`account.name`、闹钟里存的 `account` / `collectAccounts` 一个字不动，
+ * 采集器和调度器靠原值匹配，动了就是全盘错位。
+ *
+ * @param {object|string} account 账号对象（读 name / accountName / platform），或直接给名字
+ * @returns {string} 如 `TK02`、`INS01`；认不出平台或已经带前缀的原样返回
+ */
+export function envNameOf(account) {
+  const a = account && typeof account === 'object' ? account : { name: account }
+  const raw = String(
+    a.name != null ? a.name : (a.accountName != null ? a.accountName : '')
+  ).trim()
+  if (!raw) return ''
+  // 配置里的号默认就是 TikTok（各处都写 `platform || 'tiktok'`），跟着这个口径走
+  const prefix = ENV_PREFIX[String(a.platform == null || a.platform === '' ? 'tiktok' : a.platform).toLowerCase()]
+  // 认不出平台 / 平台没有前缀 → 原样给，别硬拼一个错的
+  if (!prefix) return raw
+  // 已经带了前缀的（INS01、TK02）别再叠一层
+  if (raw.toLowerCase().startsWith(prefix.toLowerCase())) return raw
+  return prefix + raw
+}
+
 export const PLATFORMS = {
   tiktok: {
     key: 'tiktok',

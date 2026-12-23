@@ -6,8 +6,18 @@ import { createRequire } from 'module';
 import { spawn, spawnSync } from 'child_process';
 import { initUpdater, downloadUpdate, quitAndInstall, checkForUpdates } from './updater.js';
 import { allocateAccountEnvs } from '../src/account-env.js';
+import { archiveAccount, checkArchive, checkArchiveBatch, removeArchiveAt, readArchive } from '../src/account-archive.js';
+// 懒人设定（任务组）：多平台 × 多任务 × 执行策略，调度器读同一个文件展开成普通闹钟
+import { expandGroups, describeGroup, validateGroup, migrateLegacyJobs } from '../src/lazy-groups.js';
+import { buildDuplicateMap } from '../src/dup-account.js';
+import { pruneAccountFromJobs, findGhostAccounts, namesByPlatform } from '../src/schedule-accounts.js';
+import { parseAccountText } from '../src/import-parse.js';
 // 发布账本 / 最后发布时间（扫描逻辑与命令行脚本共用同一份实现）
 import { latestPublishByEnv, readLedger } from '../src/publish-history.js';
+// 2026-12-21 实战抓到的真 bug：下面 publishOne() 薄包装调 publishOneItem，但这份 import 从来没加过，
+// 打包后运行时报 ReferenceError: publishOneItem is not defined —— TikTok「自动发布」因此 100% 失败
+// （历史页 49 条内容全是「TikTok 待发」，平台页还显示「已接通」）。
+import { publishOneItem } from '../src/publisher/publish-one.js';
 // 账号健康自检（纯函数 + 14 条单测）：判断"语言/时区与出口 IP 是否矛盾、同 IP 几个号、行为节奏"
 import { summarizeHealth, healthHeadline } from '../src/account-health.js';
 // 定时轮次的落盘记录（调度器写 / 这里读），纯函数 + 落盘helper，单测在 tests/unit/scheduled-run.test.js
@@ -28,10 +38,30 @@ import { createAccountCollector } from '../src/run-accounts.js';
 import { detectInterruptedRun, buildInterruptLine } from './lib/interrupted-run.js';
 // 同一任务「连续失败几轮」（纯函数 + 单测 run-streak.test.js）：首页任务表打标 + 页首降级
 import { computeRunStreaks, buildStreakView } from './lib/run-streak.js';
+import { mergeGroupRows } from './lib/schedule-plan-group.js';
 // 待发队列按"真有账号的平台"过滤（纯函数 + 单测 publish-queue.test.js）
 import { resolveQueuePlatforms } from './lib/publish-queue.js';
 // 平台 → 养号脚本 的唯一映射（助手 run_warmup 用，和定时任务同一份；单测 warmup-scripts.test.js）
 import { warmScriptFor, WARM_SCRIPTS } from '../src/warmup-scripts.js';
+// 养号全局默认值（2026-12-10）：左侧「养号设置」页一次配好，所有养号闹钟留空时共用
+import { readWarmupDefaults, writeWarmupDefaults, patchWarmupDefaults } from '../src/warmup-defaults.js';
+import { readReportTemplate, writeReportTemplate, renderDailyReportText } from '../src/report-template.js';
+import { commentStats, readCommentState, writeCommentState } from '../src/warmup-comments-state.js';
+import { parseComments, DEFAULT_COMMENTS } from '../src/warmup-comments.js';
+// 「我的业务」内置原文：配置页要拿它当「不填就用这段」的对照（2026-12-13）
+import { MARKETS } from '../src/engine/market.js';
+import { STRATEGY_DEFAULTS } from '../src/engine/strategy.js';
+import { readProfileOverride, DEFAULT_BRAND, DEFAULT_FALLBACK_TITLE } from '../src/market-override.js';
+// 自定义市场（2026-12-22）：markets.json 只由主进程写，界面走 IPC 提交整份列表。
+import { marketOptions, saveCustomMarkets, readCustomMarkets } from '../src/market-registry.js';
+import {
+  readAllPromptStates,
+  readPromptState,
+  writePromptOverride,
+  resetPromptOverride,
+} from '../src/prompt-overrides.js';
+// 生成指令的「常用参数」层（2026-12-10）：把正文里的硬数字抽成旋钮，普通用户不用看 JSON
+import { readPromptParamState, writePromptParams, resetPromptParams } from '../src/prompt-params.js';
 // 环境窗口标题前缀（窗口侧脚本与单测共用一份实现）
 // 纯逻辑工具抽到 ./lib/sanitize.js，便于被单元测试直接导入（main.js 本身无法在 node --test 里加载）
 import {
@@ -121,9 +151,9 @@ import * as proxyEngine from '../src/proxy/engine.js';
 import { parseSocksList, publicNode } from '../src/proxy/socks-list.js';
 import { planAssignments } from '../src/proxy/assign.js';
 // SK5 单条编辑 / 单条删除（纯逻辑在 src/proxy/node-edit.js，这里只做 IPC + 重建内核）
-import { applyUpdateNode, applyDeleteNode, applySetExpiry } from '../src/proxy/node-edit.js';
+import { applyUpdateNode, applyDeleteNode, applySetExpiry, applyPurgeNodes } from '../src/proxy/node-edit.js';
 // 到期日判定（与界面共用同一份纯函数，避免两边对「今天到期」的理解不一致）
-import { expiryState, summarizeExpiry } from '../src/proxy/expiry.js';
+import { expiryState, summarizeExpiry, normalizeExpiry } from '../src/proxy/expiry.js';
 // 节点描述（`vless · host:port · 备注`）来自解析层，别再拼第二份
 import { describeNode } from '../src/proxy/node.js';
 // 原子写：关键状态文件（定时任务 / 凭据）必须「要么旧的、要么新的」。
@@ -136,7 +166,7 @@ import { resolveFoxDataDir, resolveFoxApiBase } from '../src/paths.js';
 // 内核自启动 + 首启体检（2026-12-01 审查 P0-1 工程侧）：
 // 客户机没装内核 / 没装 ffmpeg 时，界面要能自己说清缺什么、点一下能补，
 // 而不是等用户点「一键添加」才看到一句红字。
-import { probeKernel, resolveKernel, startKernel, buildHealthItems } from '../src/kernel-bootstrap.js';
+import { probeKernel, resolveKernel, startKernel, buildHealthItems, migrateKernelData } from '../src/kernel-bootstrap.js';
 import { probeMediaTools } from '../src/media-tools.js';
 // 日报自动推送的判断逻辑（2026-12-01 审查 P1-4）：纯函数，24 条单测在 tests/unit/daily-report-push.test.js
 import { shouldPush, pushStateFile } from '../src/daily-report-push.js';
@@ -145,6 +175,10 @@ import { shouldPush, pushStateFile } from '../src/daily-report-push.js';
 import { readSecureJson, writeSecureJson, encryptionEnabled, setEncryptionEnabled, isEncrypted, keyFile, exportPlainBundle, importPlainBundle } from '../src/secure-store.js';
 // 跨进程互斥：调度器（独立进程）与界面手动发布/采集共用一个锁文件
 import * as runLock from '../src/run-lock.js';
+import { bioSentences, fillProfiles, reloadProfileConfig } from '../src/profile-gen.js';
+import { readProfileConfig, writeProfileConfig, DEFAULT_PROFILE_CONFIG } from '../src/profile-config.js';
+import { readAssistantConfig, writeAssistantConfig } from '../src/assistant-config.js';
+import { generateAvatars } from '../src/avatar-gen.js';
 
 /** 日志页一次最多渲染多少行（再多 DOM 会卡；文件本身不截断，界面可以「显示更早」） */
 const LOG_LINE_LIMIT = 6000;
@@ -332,6 +366,45 @@ const NODE_EXE = findNodeExe();
 // ⚠️ 必须在崩溃处理器之前声明：处理器闭包里要用它，声明在后面会踩 TDZ
 let DATA_DIR = ROOT;
 
+/**
+ * 全角 → 半角（2026-12-06 TK13 现场定的）。
+ *
+ * 事故：TK13 的密码存成 `Ellenfb969429！`，最后一位是**全角感叹号 U+FF01**。
+ * TikTok 登录页当场报 `Invalid special character`（不是密码错），
+ * 而登录脚本又把这页误判成 need-reset，提示老板去走「重置密码」——
+ * 重置密码对他完全没用，白折腾还可能再吃一次风控。
+ *
+ * 来源很明确：中文输入法下打 `!` 出来就是 `！`，导出/粘贴账号文件时带进来的手误。
+ * 归一化是**确定无损**的：全角区 U+FF01–U+FF5E 与半角 ASCII 恰好差 0xFEE0，一一对应；
+ * 全角空格 U+3000 同理（TikTok 密码不接受空格，这里一并归成半角空格，交给长度校验兜底）。
+ * TikTok 本身不允许全角字符，所以归一半角之后不可能是「把对的改错」。
+ */
+function toHalfWidth(s) {
+  return String(s ?? '')
+    .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/\u3000/g, ' ');
+}
+
+/**
+ * 凭据查重：用户名 **或** 邮箱已经属于别的环境 → 命中。
+ *
+ * 纯函数（只读 state），**主进程 handler 和 `--selfcheck` 共用同一份**。
+ * 抽出来就是为了让装机自检真的调用生线上那份逻辑 —— 抄一遍逻辑的「自检」等于没测
+ * （2026-12-06 老板：「是不是应该在开发版测试跑通后再去生产机真实验证」）。
+ */
+function findCredDupe(state, env, next) {
+  const unameNew = String((next && next.username) || '').trim().toLowerCase();
+  const mailNew = String((next && next.email) || '').trim().toLowerCase();
+  const byUsername = [];
+  const byEmail = [];
+  for (const [e2, v2] of Object.entries(state || {})) {
+    if (e2 === env || !v2) continue;
+    if (unameNew && String(v2.username || '').trim().toLowerCase() === unameNew) byUsername.push(e2);
+    if (mailNew && String(v2.email || '').trim().toLowerCase() === mailNew) byEmail.push(e2);
+  }
+  return { byUsername, byEmail, hit: byUsername.length > 0 || byEmail.length > 0 };
+}
+
 // 崩溃日志必须写到**可写**的地方。
 // ROOT 在打包后是 …/resources/app.asar（asar 内只读），
 // 原来写 ROOT/logs 会被 catch(_){} 静默吞掉 → 正式版永远拿不到崩溃证据。
@@ -440,10 +513,18 @@ const DEFAULT_CONFIG = {
   // 模型名写死在安装目录里的 default.json 里 = 用户想换只能改代码重新打包。
   deepseekModel: '',
   deepseekMaxTokens: 0,
+  // 文案供应商端点：空 = DeepSeek 官方。用户换 OpenAI / 月之暗面 / 通义 / 自建时填这里。
+  // 之前只读不存 —— DEFAULT_CONFIG 没有这个键，保存时被合并逻辑丢掉，等于设了也白设。
+  deepseekBaseUrl: '',
   siliconflowApiKey: '',
+  // 生图端点与模型：空 = 硅基流动 + MOSS-Image（老行为）
+  imageBaseUrl: '',
+  imageModel: '',
   pexelsApiKey: '',
   tgBotToken: '',
-  tgChannelId: '@your_channel',
+  // 出厂就是空：'@your_channel' 是占位符，非空会把「没配频道」显示成「已配」，
+  // 用户点一次保存就把它写进 user.json（C 组 2026-12-17）
+  tgChannelId: '',
   cdpEndpoint: 'http://localhost:9222',
   bitApiKey: '',
   browserType: 'FoxProfile',   // 浏览器内核=浏览器（默认） | bitbrowser=比特浏览器
@@ -507,6 +588,18 @@ let configWriteLock = Promise.resolve();
 // saveConfig 见到标记会先从原文里尽力抢救 accounts 再合并。
 let configCorrupted = null;
 
+/**
+ * 账号页点击卡顿修复（2026-12-06）：主进程 UI 线程同时服务 file:// 资源与 IPC 分发，
+ * 它被同步 sqlite / 同步写盘占住时，点击后的懒加载 chunk 就排队 → 界面"点了没反应"。
+ * 这里把 accounts:list 每轮轮询的固定开销压到接近 0。
+ */
+// key = cookie 库绝对路径 + 平台，value = { mtimeMs, out }：mtime 没变就不开库
+const cookieStateCache = new Map();
+// 诊断文件 _accounts-debug.json 60 秒最多写一次（只在人工排查时看）
+const ACCOUNTS_DEBUG_MIN_MS = 60 * 1000;
+let accountsDebugLastAt = 0;
+let accountsDebugLastOk = null;   // 成功/失败状态变了要立刻落盘，否则文件里留的是过期结论
+
 /** 读坏时的原文备份路径（同一个坏文件只备份一次） */
 function backupBrokenConfig() {
   if (configCorrupted) return configCorrupted.backupPath || '';
@@ -530,7 +623,11 @@ function backupBrokenConfig() {
 function loadConfig() {
   try {
     if (fs.existsSync(USER_CONFIG_PATH())) {
-      return { ...DEFAULT_CONFIG, ...fs.readJsonSync(USER_CONFIG_PATH()) };
+      const merged = { ...DEFAULT_CONFIG, ...fs.readJsonSync(USER_CONFIG_PATH()) };
+      // 出厂占位符 '@your_channel' 在**读取入口**就归一成空：调度器、通知器、子进程 env
+      // 全都吃这条链，只在界面层归一的话后台照旧拿假频道去发（2026-12-17 复审 P1-2）
+      if (String(merged.tgChannelId || '').trim() === '@your_channel') merged.tgChannelId = '';
+      return merged;
     }
   } catch (e) {
     console.error('读取配置失败:', e);
@@ -572,7 +669,12 @@ function saveConfig(config) {
     fs.writeJsonSync(USER_CONFIG_PATH(), merged, { spaces: 2 });
     // 同步到环境变量供引擎使用
     process.env.DEEPSEEK_API_KEY = merged.deepseekApiKey || '';
+    // 引擎侧 text.js / profile-gen.js 都读这个变量，主进程存了却不注入 = 换了供应商引擎仍打官方地址
+    process.env.DEEPSEEK_BASE_URL = merged.deepseekBaseUrl || '';
     process.env.SILICONFLOW_API_KEY = merged.siliconflowApiKey || '';
+    // 引擎侧 vision.js / mask.js / i2v.js / image.js 全读这个变量。
+    // 只存 Key 不注入端点 = 用户把生图换成中转站后，主进程走新地址、引擎还打官方。
+    process.env.SILICONFLOW_BASE_URL = merged.imageBaseUrl || '';
     process.env.TG_BOT_TOKEN = merged.tgBotToken || '';
     process.env.PEXELS_API_KEY = merged.pexelsApiKey || '';
     process.env.TG_CHANNEL_ID = merged.tgChannelId || '';
@@ -657,7 +759,11 @@ function addLog(type, message) {
   if (logBuffer.length > 500) logBuffer.shift();
   writeLogToFile(entry);
   if (mainWindow) {
-    mainWindow.webContents.send('engine:log', entry);
+    // 渲染进程崩溃 / 窗口正在销毁时 send 会抛 —— 那时**正是最需要写日志的时刻**，
+    // 不能让这一行把调用方（例如白屏自愈）整段中断。文件日志已经在上一步落盘了。
+    try {
+      mainWindow.webContents.send('engine:log', entry);
+    } catch (_) { /* 界面已不可用，日志文件里仍然有 */ }
   }
 }
 
@@ -711,6 +817,18 @@ function saveWinState(win) {
   } catch (_) {}
 }
 
+/**
+ * 白屏自愈的参数（2026-12-16 VM B 事故后补）。
+ * 抽成常量是因为它们会被代码审阅与测试反复引用，散在函数里等于没人敢调。
+ */
+const RENDER_WATCH_INTERVAL_MS = 3 * 60 * 1000;   // 看门狗采样间隔
+const RENDER_HEAL_COOLDOWN_MS = 10 * 60 * 1000;   // 两次自愈之间的冷却
+const RENDER_HEAL_MAX = 3;                        // 同一窗口最多自动重载几次（界面正常后归还额度）
+const RENDER_EMPTY_STREAK_TO_HEAL = 1;            // 复读确认后仍为空，一轮就动手
+const RENDER_RECHECK_DELAY_MS = 500;              // 读到空 #app 后隔多久复读（避开路由切换瞬间）
+const RENDER_HEAL_DELAY_MS = 400;                 // 崩溃回调里要等 webContents 收拾完才能重新导航
+const RENDER_FAIL_STREAK_TO_HEAL = 3;             // 连续几次「读都读不到」才算渲染进程卡死
+
 // === 窗口创建 ===
 function createWindow() {
   const saved = loadWinState();
@@ -733,15 +851,24 @@ function createWindow() {
     autoHideMenuBar: true,
   });
 
-  if (saved?.maximized) mainWindow.maximize();
+  // 默认最大化启动：没存过状态（首次装/清过配置）→ 最大化；上次是最大化 → 最大化；
+  // 只有用户亲手还原成小窗过（saved.maximized === false）才按记住的尺寸开，
+  // 不然老板每次点还原都被下次启动覆盖回去。
+  if (saved?.maximized !== false) mainWindow.maximize();
 
-  // 始终加载打包文件
+  // 默认始终加载打包文件
   const distIndex = path.join(ROOT, 'dist', 'index.html');
-  if (fs.existsSync(distIndex)) {
+  // 开发热更新（npm run dev:hot 设 XNOW_DEV_SERVER=1）：连 Vite，改 .vue 秒级生效。
+  // 只认这个显式环境变量，不靠「5173 有没有人监听」自动判断 —— 别的进程也能占这个端口，
+  // 一旦自动连上，等于把带完整 preload 桥的窗口交给一个不受控的本地页面。
+  const devServerUrl = !app.isPackaged && process.env.XNOW_DEV_SERVER === '1' ? 'http://127.0.0.1:5173' : '';
+  if (devServerUrl) {
+    mainWindow.loadURL(devServerUrl);
+  } else if (fs.existsSync(distIndex)) {
     mainWindow.loadFile(distIndex);
   } else if (!app.isPackaged) {
-    // 仅开发版允许连 Vite 开发服务器
-    mainWindow.loadURL('http://localhost:5173');
+    // 仅开发版允许连 Vite 开发服务器（127.0.0.1 而不是 localhost：Vite 只绑 IPv4）
+    mainWindow.loadURL('http://127.0.0.1:5173');
   } else {
     // 🔴 打包版绝不能回退到 http://localhost:5173：
     //    本机任意进程都能在 5173 上提供页面，而该页面会带着**完整的 preload 桥**运行，
@@ -759,6 +886,170 @@ function createWindow() {
       )
     );
   }
+
+  /**
+   * 2026-12-14：渲染自检。
+   *
+   * 白屏事故（老板虚拟机里 BOOT ERROR / MOUNT EMPTY）时主进程**一个字都不知道** ——
+   * 日志里 grep `BOOT|MOUNT|did-fail|白屏|renderer` 零命中，只能靠 boot-guard
+   * 画在页面上的那段红字反推，而且那段红字本身也可能是脚本没跑才出现的。
+   *
+   * 这里在页面加载完成后读一次 #app 的真实内容：挂载为空就报 warning 并带上
+   * 「加载了哪些 script / 页面文字是什么 / preload 桥在不在」，渲染进程的 console
+   * 错误也一起收进主日志。以后白屏不用再猜。
+   */
+  const probeRenderer = (why) => {
+    setTimeout(async () => {
+      try {
+        const r = await mainWindow.webContents.executeJavaScript(
+          '(()=>({'
+          + 'len: (document.getElementById("app") || {}).innerHTML ? document.getElementById("app").innerHTML.length : 0,'
+          + 'txt: String(document.body ? document.body.innerText || "" : "").slice(0, 160).replace(/\\s+/g, " "),'
+          + 'bridge: typeof window.xnowpost,'
+          + 'scripts: [].slice.call(document.querySelectorAll("script[src]")).map(function(s){return s.getAttribute("src");})'
+          + '}))()'
+        );
+        const ok = r && r.len > 0;
+        addLog(ok ? 'info' : 'warning',
+          `🖥️ 渲染自检(${why})：#app ${ok ? `已挂载 ${r.len} 字符` : '为空'} · bridge=${r && r.bridge}`
+          + (ok ? '' : ` · 脚本=[${((r && r.scripts) || []).join(', ')}] · 页面文字「${(r && r.txt) || ''}」`));
+        // XNOW_UI_SHOT=1 时顺手存一张界面图：虚拟机里 vmrun 的 captureScreen 抓不到
+        // GPU 渲染的窗口（拿到的永远是桌面/纯色），只能让 Electron 自己截。
+        if (ok && process.env.XNOW_UI_SHOT === '1') {
+          try {
+            const img = await mainWindow.webContents.capturePage();
+            const out = path.join(DATA_DIR, 'ui-capture.png');
+            fs.writeFileSync(out, img.toPNG());
+            addLog('info', `🖥️ 界面截图已存：${out}`);
+          } catch (e) {
+            addLog('warning', `🖥️ 界面截图失败：${e.message}`);
+          }
+        }
+      } catch (e) {
+        addLog('warning', `🖥️ 渲染自检失败(${why})：${e.message}`);
+      }
+    }, 8000);
+  };
+  mainWindow.webContents.on('did-finish-load', () => probeRenderer('did-finish-load'));
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    addLog('warning', `🖥️ 页面加载失败 code=${code} ${desc} url=${url}`);
+  });
+  // Electron 43 起 console-message 改成 (event, details)，旧的 5 参签名已 @deprecated。
+  // 两种签名都接：details 是对象就用它，否则按老参数解释 —— 升版后不会因为
+  // Number(details)=NaN 让这条日志静默失效（复审 P3）。
+  mainWindow.webContents.on('console-message', (...args) => {
+    const d = (args.length >= 2 && args[1] && typeof args[1] === 'object')
+      ? args[1]
+      : { level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4] };
+    if (Number(d.level) >= 2) {
+      addLog('warning', `🖥️ [renderer:${d.level}] ${String(d.message).slice(0, 300)} (${String(d.sourceId || '').split('/').pop()}:${d.lineNumber})`);
+    }
+  });
+
+  /**
+   * 2026-12-16：白屏自愈（VM B 实测事故）。
+   *
+   * 现象：B 上应用从 00:39 连跑到 16:43，界面变成 BOOT ERROR / MOUNT EMPTY，
+   * 而主日志里**一条记录都没有** —— 没有 did-fail-load、没有 render-process-gone、
+   * 也没有新的 did-finish-load，因为主进程压根没监听这几件事，只能靠 boot-guard 的红字反推；
+   * 重启应用立刻恢复，说明页面资源没坏，是渲染层长跑后丢了内容。
+   *
+   * 这里补三层，代价是每 RENDER_WATCH_INTERVAL_MS 一次极轻的 executeJavaScript：
+   *   1. 事件层：渲染进程退出 / 无响应 / 子进程退出都进主日志（带 reason、exitCode）。
+   *   2. 自愈层：渲染进程退出后重新导航；#app 复读确认仍为空也重新加载。
+   *   3. 护栏：冷却 RENDER_HEAL_COOLDOWN_MS、单窗口上限 RENDER_HEAL_MAX 次（界面正常后归还），
+   *      超限停手并报错，避免「不停 reload、界面永远刷不出来」的死循环；页面正在加载时不动作。
+   *
+   * 复审修订（同日）：
+   *   - 崩溃回调里**不能同步 reload**（渲染进程已 gone，同步调用拿不到页面）：延时 RENDER_HEAL_DELAY_MS，
+   *     崩溃态走 loadURL(当前 URL)、正常态走 reload，并挂 did-finish-load 确认真的回来了。
+   *   - 读不到 ≠ 空：executeJavaScript 抛错单独计数（连续 RENDER_FAIL_STREAK_TO_HEAL 次才算卡死）；
+   *     连 #app 元素都没有（data: 兜底页）一律不判白屏。
+   *   - 读到空先隔 RENDER_RECHECK_DELAY_MS 复读，仍空才动手 —— 3 分钟采样一次，撞上路由切换的概率本就极低，
+   *     但复读让它变成零。
+   */
+  let emptyStreak = 0;
+  let failStreak = 0;
+  let healCount = 0;
+  let lastHealAt = 0;
+
+  const reloadUI = (why) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (Date.now() - lastHealAt < RENDER_HEAL_COOLDOWN_MS) {
+      addLog('warning', `🖥️ 白屏自愈跳过（冷却中）：${why}`);
+      return;
+    }
+    if (healCount >= RENDER_HEAL_MAX) {
+      addLog('error', `❌ 白屏自愈已用满 ${RENDER_HEAL_MAX} 次，停止自动重载：${why} —— 请手动重启应用`);
+      return;
+    }
+    healCount += 1;
+    lastHealAt = Date.now();
+    emptyStreak = 0;
+    failStreak = 0;
+    addLog('warning', `🖥️ 白屏自愈第 ${healCount}/${RENDER_HEAL_MAX} 次：${why}，${RENDER_HEAL_DELAY_MS}ms 后重新加载界面`);
+    setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      try {
+        const wc = mainWindow.webContents;
+        const url = wc.getURL();
+        wc.once('did-finish-load', () => addLog('info', '🖥️ 白屏自愈完成：界面已重新加载并挂载'));
+        if (typeof wc.isCrashed === 'function' && wc.isCrashed()) wc.loadURL(url || distIndex);
+        else wc.reload();
+      } catch (e) {
+        addLog('error', `❌ 白屏自愈重新加载失败：${e.message}`);
+      }
+    }, RENDER_HEAL_DELAY_MS);
+  };
+
+  mainWindow.webContents.on('render-process-gone', (_e, d) => {
+    addLog('error', `❌ 渲染进程退出 reason=${(d && d.reason) || '?'} exitCode=${(d && d.exitCode) || 0}`);
+    reloadUI('渲染进程退出');
+  });
+  mainWindow.webContents.on('unresponsive', () => addLog('warning', '🖥️ 渲染进程无响应（unresponsive）'));
+  mainWindow.webContents.on('responsive', () => addLog('info', '🖥️ 渲染进程恢复响应'));
+
+  // 子进程（GPU / 网络等）退出：只记日志，不重载 —— GPU 崩了 reload 也救不回来，日志才能定位
+  if (!globalThis.__xnowChildGoneBound) {
+    globalThis.__xnowChildGoneBound = true;
+    app.on('child-process-gone', (_e, d) => {
+      addLog('warning', `🖥️ 子进程退出 type=${(d && d.type) || '?'} reason=${(d && d.reason) || '?'} exitCode=${(d && d.exitCode) || 0}`);
+    });
+  }
+
+  // 看门狗：3 分钟一采样；读到空先复读确认；读不到（抛错）单独计数。
+  // 返回值约定：>0 = 已挂载；0 = #app 存在但为空；-1 = 连 #app 元素都没有（data: 兜底页 / 页面还没解析完）。
+  const sampleAppLen = () => mainWindow.webContents.executeJavaScript(
+    '(document.getElementById("app")||{}).innerHTML ? document.getElementById("app").innerHTML.length : -1'
+  );
+  const renderWatchdog = setInterval(async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.webContents.isLoading()) return;
+    let len;
+    try {
+      len = await sampleAppLen();
+      failStreak = 0;
+    } catch (_) {
+      failStreak += 1;
+      if (failStreak >= RENDER_FAIL_STREAK_TO_HEAL) reloadUI(`界面连续 ${failStreak} 次读不到（渲染进程可能已卡死）`);
+      return;
+    }
+    if (len !== 0) {
+      // >0 正常挂载（顺便把自愈额度还回去）；-1 是兜底页或半成品文档，不当白屏
+      emptyStreak = 0;
+      if (len > 0) healCount = 0;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, RENDER_RECHECK_DELAY_MS));
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    let again;
+    try { again = await sampleAppLen(); } catch (_) { return; }
+    if (again !== 0) { emptyStreak = 0; return; }
+    emptyStreak += 1;
+    if (emptyStreak >= RENDER_EMPTY_STREAK_TO_HEAL) reloadUI(`#app 连续 ${emptyStreak} 轮为空（复读确认）`);
+  }, RENDER_WATCH_INTERVAL_MS);
+  if (typeof renderWatchdog.unref === 'function') renderWatchdog.unref();
+  mainWindow.once('closed', () => clearInterval(renderWatchdog));
 
   mainWindow.once('ready-to-show', () => {
     // 只在没有可信历史位置时才居中：
@@ -993,19 +1284,40 @@ async function ensureFoxProfileHeaded() {
  *      任务执行时浏览器照样自动打开（实测最小化后 launch 环境 8.7 秒正常）。
  * 失败只记日志，绝不阻塞应用启动。
  */
+let foxProfileGuardRunning = false;
 function startFoxProfileGuard() {
+  // 启动链、6 秒自愈、3 分钟巡检、界面按钮都可能在同一时刻调到这里。
+  // ps1 自己会探活，但没必要同时跑三个 powershell —— 一并挡掉。
+  if (foxProfileGuardRunning) return;
+  foxProfileGuardRunning = true;
   try {
     const script = app.isPackaged
       ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts', 'foxprofile-guard.ps1')
       : path.join(ROOT, 'scripts', 'foxprofile-guard.ps1');
-    if (!fs.existsSync(script)) return;
-    const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
+    if (!fs.existsSync(script)) {
+      foxProfileGuardRunning = false;
+      return;
+    }
+    // 把「内核在哪」告诉守护脚本：包内内核的入口是 resources\kernel\python\pythonw.exe，
+    // 老方案的入口是 <root>\.venv\Scripts\pythonw.exe —— 脚本自己猜不到，猜错就等于自愈
+    // 彻底失效（每次巡检一条「守护未成功」，2026-12-22 复审 P0-2）。
+    const guardKernel = resolveKernel({ explicitHome: loadConfig().foxProfileHome || '' });
+    const guardArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script];
+    if (guardKernel.home) guardArgs.push('-CoreRoot', guardKernel.home);
+    // 数据目录也得传：包内内核的代码目录只读，三个落盘路径靠 FOXPROFILE_* 指到 AppData。
+    // ps1 里的 Start-Process 会继承这份环境。
+    const child = spawn('powershell', guardArgs, {
       windowsHide: true,
+      ...(guardKernel.env ? { env: { ...process.env, ...guardKernel.env } } : {}),
     });
     let out = '';
     child.stdout?.on('data', (d) => { out += d.toString(); });
-    child.on('error', (e) => addLog('warning', `⚠️ 浏览器内核守护启动失败: ${e.message}`));
+    child.on('error', (e) => {
+      foxProfileGuardRunning = false;
+      addLog('warning', `⚠️ 浏览器内核守护启动失败: ${e.message}`);
+    });
     child.on('close', (code) => {
+      foxProfileGuardRunning = false;
       const txt = out.trim().replace(/\s+/g, ' ');
       if (txt.includes('starting') && txt.includes('api-ok')) {
         addLog('info', `🧩 浏览器内核原本没在运行，已自动拉起（${txt}）`);
@@ -1018,6 +1330,7 @@ function startFoxProfileGuard() {
       }
     });
   } catch (e) {
+    foxProfileGuardRunning = false;
     addLog('warning', `⚠️ 浏览器内核守护异常: ${e.message}`);
   }
 }
@@ -1055,7 +1368,6 @@ function startFoxProfileWatchdog() {
     foxProfileDownStreak = 0;
     addLog('warning', '⚠️ 浏览器内核没响应（连续 2 次巡检），正在自动拉起…');
     startFoxProfileGuard();
-  startFoxProfileWatchdog();
   }, 3 * 60 * 1000);
   foxProfileWatchTimer.unref?.();
 }
@@ -1282,7 +1594,21 @@ async function healthSnapshot() {
   const media = probeMediaTools({ appRoot: ROOT, resourcesPath: process.resourcesPath || '' });
   let sk5Count = 0;
   try { sk5Count = (proxyEngine.readNodes(DATA_DIR).nodes || []).length; } catch (_) { sk5Count = 0; }
-  const accountCount = Array.isArray(cfg.accounts) ? cfg.accounts.length : 0;
+  // 2026-12-13：账号数的口径要跟「账号」页一致。
+  // 原来只读 cfg.accounts（user.json 里的旧字段），而导入/登录后的号其实在
+  // data/env-accounts.json，内核里还有 32 个环境 —— 于是新用户把号导进来，
+  // 首页照旧红着喊「还没有账号」，点进去账号页却明明列着 32 个（VM 实测）。
+  let accountCount = Array.isArray(cfg.accounts) ? cfg.accounts.length : 0;
+  try {
+    const stFile = path.join(DATA_DIR, 'data', 'env-accounts.json');
+    if (fs.existsSync(stFile)) {
+      const st = JSON.parse(fs.readFileSync(stFile, 'utf8'));
+      const n = st && typeof st === 'object' ? Object.keys(st).length : 0;
+      if (n > accountCount) accountCount = n;
+    }
+  } catch (_) {
+    /* 读不到就退回配置里的数，不能因为一个统计把体检整条挂掉 */
+  }
   // kernel 一份里同时带「服务通没通」(probe) 和「目录能不能自己起」(resolveKernel)
   const items = buildHealthItems({ kernel: { ...probe, ...k }, media, sk5Count, accountCount });
   return { ok: items.every((i) => i.ok), base, items, checkedAt: new Date().toISOString() };
@@ -1293,17 +1619,45 @@ async function healthSnapshot() {
  * 以前启动只起 foxprofile-guard（保活），内核本来就没开的话会一直红着，
  * 用户以为软件坏了 —— 2026-12-01 审查把这条列成「装完即用」的头号缺口。
  */
-async function ensureKernelUp(reason = '启动') {
+/**
+ * 内核启动互斥（2026-12-22 治本）。
+ *
+ * 为什么必须加：调用方有四个 —— 启动链、6 秒后的 ensureFoxProfileHeaded、界面「启动环境」按钮、
+ * 以及 foxprofile-guard.ps1 自己。`probeKernel` 单次探活只等 3 秒，而内核冷启动要 3~15 秒，
+ * 于是后到的调用者都得出「没在跑」的结论，各往起拉一套 Python。B 上实测一次启动留下
+ * 4 个 pythonw、两套孤儿链（就是老板问「6 个进程对不对」那次）。
+ * 这里让并发调用共享同一个 Promise，等它落定再统一返回，后续调用直接拿到同一结果。
+ */
+let kernelBootInFlight = null;
+function ensureKernelUp(reason = '启动') {
+  if (kernelBootInFlight) return kernelBootInFlight;
+  kernelBootInFlight = ensureKernelUpInner(reason).finally(() => {
+    kernelBootInFlight = null;
+  });
+  return kernelBootInFlight;
+}
+
+async function ensureKernelUpInner(reason = '启动') {
   const base = foxApiBaseNow();
+  const k = resolveKernel({ explicitHome: loadConfig().foxProfileHome || '' });
+  // 包内内核（A'）首次上线时，把老 %LOCALAPPDATA%\FoxProfile 里的环境接过来，
+  // 否则老用户升级完看到「还没有账号」，等于让他重配一遍。
+  //
+  // 放在探活**之前**：老内核是常驻后台的，等它挂掉才迁移，等于让 node 侧和内核侧
+  // 长期各认一个数据目录（2026-12-22 复审 P2-5）。迁移本身幂等 —— 目标已存在就一个字都不动。
+  if (k.bundled) {
+    const mig = migrateKernelData({ bundled: true });
+    if (mig.migrated) addLog('info', `🧩 内核数据已接入：${mig.actions.join('；')}`);
+    if (!mig.ok && mig.actions.length) addLog('warning', `🧩 内核数据没能接入（继续用老目录）：${mig.actions.join('；')}`);
+  }
   const probe = await probeKernel({ base });
   if (probe.ok) return { ok: true, started: false, base };
-  const k = resolveKernel({ explicitHome: loadConfig().foxProfileHome || '' });
   if (!k.home || !k.pythonExe || !k.hasSrc) {
     addLog('warning', `🧩 浏览器内核没在跑，也没找到能自己启动的内核目录（${k.source}）—— 首页体检卡片里会写清缺什么`);
     return { ok: false, started: false, error: 'kernel_missing', detail: k };
   }
   addLog('info', `🧩 浏览器内核没在跑（${reason}），用 ${k.pythonExe} 拉起…`);
-  const r = await startKernel({ home: k.home, pythonExe: k.pythonExe, timeoutMs: 90000 });
+  const r = await startKernel({ home: k.home, pythonExe: k.pythonExe, timeoutMs: 90000, env: k.env || undefined });
   if (r.ok) {
     addLog('info', `🧩 浏览器内核已就绪（等了 ${Math.round(r.waitedMs / 1000)} 秒）`);
   } else {
@@ -1312,7 +1666,43 @@ async function ensureKernelUp(reason = '启动') {
   return { ok: r.ok, started: r.ok, error: r.error, waitedMs: r.waitedMs };
 }
 
+/**
+ * 由 setupIPC() 注入：给 `--selfcheck-region` 用。
+ *
+ * 为什么需要这么个口子（2026-12-06 老板问「开发版你没有演示数据吗，不然怎么测试跑通」）：
+ * 前端 e2e 连的是 Vite 页面，那里没有 `window.xnowpost`（只有 Electron 窗口里才有），
+ * 所以「识别地区」这种纯主进程功能，e2e 最多证明按钮在、点了不发请求 —— **证明不了链路通**。
+ * 只能让主进程自己跑一遍：`XNOWPost.exe --selfcheck-region` → 打印每个环境的结果 → 退出。
+ */
+/**
+ * 批量出头像的可中止把手（2026-12-19）。
+ * 一批 20 张按实测约 60 秒/张要跑二十分钟，以前点了取消没有任何东西能停它 ——
+ * 出图是主进程里一段 await 链，没有子进程可杀，唯一能打断它的就是 AbortSignal。
+ * 全局只留一个：同一时刻只允许一个批量任务（见 accounts:genAvatars 的 busy 判断），
+ * 按任务分桶是没必要的抽象。
+ */
+let avatarAbort = null;
+
+let __fetchAccountRegionForSelfcheck = null;
+let __readAccountsStateForSelfcheck = null;
+let __backfillRegionForSelfcheck = null;
+let __writeAccountsStateForSelfcheck = null;
+
 function setupIPC() {
+  /**
+   * 2026-12-14：account-meta.json 一次性归一（短名键 → 全名键 + 清掉串号的错误昵称）。
+   *
+   * 放在这里不是随便放的：`migrateAccountMeta` 定义在**本函数体内**（导入台账那一块），
+   * 原来把它放在 `setupIPC()` 调用点（whenReady 里）调，直接 `not defined` ——
+   * 日志里就是 `account-meta 归一跳过：migrateAccountMeta is not defined`。
+   * 函数声明会提升到本函数作用域顶部，所以放在开头就能用。
+   */
+  try {
+    migrateAccountMeta();
+  } catch (e) {
+    console.warn('[account-meta] 归一跳过：', e && e.message);
+  }
+
   // 获取配置
   ipcMain.handle('config:get', () => {
     const cfg = loadConfig();
@@ -1324,6 +1714,36 @@ function setupIPC() {
     }
     // 版本号下发给界面：不显示版本号的话，用户根本分不清装的是哪个包（踩过）
     out.appVersion = app.getVersion();
+    // 历史上已经把占位符写进 user.json 的机器：读的时候归一成空，界面才不会显示假频道（C1）
+    if (String(out.tgChannelId || '').trim() === '@your_channel') out.tgChannelId = '';
+    // 品牌的出厂默认（C2）：品牌名 / 兜底标题在界面上留空时到底用什么，得让用户看得见
+    out.brandDefaults = { brand: DEFAULT_BRAND, fallbackTitle: DEFAULT_FALLBACK_TITLE };
+    /**
+     * 「我的业务」的内置原文（2026-12-13）：配置页拿它当"不填就用这段"的对照。
+     * 只回传这三个键，不回传禁用词表 —— 禁用词是市场隔离的护栏，界面不给改。
+     */
+    out.marketDefaults = Object.fromEntries(
+      Object.entries(MARKETS).map(([k, m]) => [k, {
+        label: m.label,
+        business: m.business,
+        audience: m.audience,
+        payment: m.payment,
+        cta: (m.cover && m.cover.cta) || '',
+      }]),
+    );
+    /**
+     * 自定义市场（2026-12-22 老板口径「市场改成可自定义列表，不再只有海外/国内」）：
+     *   · markets        —— 下拉 / 分组用，含内置两项（builtin=true），形状见 market-registry.marketOptions
+     *   · customMarkets  —— 配置页「市场管理」回填用：要 isolate 原文才编辑得了，光有 key/label 不够
+     * 两个都是派生字段，界面保存时必须滤掉，别让它们落进 user.json。
+     */
+    out.markets = marketOptions();
+    out.customMarkets = readCustomMarkets();
+    /**
+     * 「视频角度」的内置原文（2026-12-13）：配置页拿它当"不填就用这段"的对照，
+     * Dashboard 的「业务方向」下拉拿它当默认标签。用户改过的措辞在 cfg.myStrategies 里。
+     */
+    out.strategyDefaults = STRATEGY_DEFAULTS;
     return out;
   });
 
@@ -1424,7 +1844,7 @@ A. 业务段落 = 第 1 段开场白、【讲什么】、【讲哪个方向】�
    用户没说全的（只说卖什么、没说卖给谁），按这门生意最合理的方式补全。
 B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
    —— 这几段是通用的拍摄方法，**逐字照抄出厂原文**，连引号、标点、换行都不要改（别把直引号改成弯引号）。
-   【绝对不许】里的红线（不写价格只写 0.03 元起、不留微信网址、不许承诺涨粉、上游服务商一律说成 XNOW）一个字都不许放宽。
+   【绝对不许】里的红线（不写具体价格数字、不留微信网址、不许承诺涨粉、上游服务商一律说成「${readProfileOverride().brand}」）一个字都不许放宽。
 
 硬规则，违反任何一条都算失败：
 1. 用户原话里的生意必须真的成为正文的主角，出现在业务段落里。
@@ -1526,9 +1946,28 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         addLog('error', `拒绝保存非法的数据目录: ${incoming.dataDir}`);
         return { ok: false, message: '数据目录必须是「安装目录之外」的绝对路径' };
       }
+      /**
+       * 自定义市场（2026-12-22）：`markets` 是**界面提交的整份列表**，落到独立的
+       * <数据目录>/config/markets.json，**不进 user.json** —— 同一个文件只能有一个写入方，
+       * 混进 user.json 就等于两个真相源，改哪个都不对。
+       * 字段缺失 = 这次保存不碰市场列表（旧版渲染层、或只想改别的设置）。
+       */
+      const hasMarkets = Object.prototype.hasOwnProperty.call(incoming, 'markets');
+      const marketsIn = hasMarkets ? incoming.markets : null;
+      if (hasMarkets) delete incoming.markets;
       await saveConfig(incoming);
+      if (hasMarkets) {
+        try {
+          saveCustomMarkets(marketsIn);
+        } catch (e) {
+          // user.json 已经写好了，这里失败只影响市场列表：如实报出去，别假装成功
+          addLog('error', '保存自定义市场失败: ' + e.message);
+          return { ok: false, message: '市场列表保存失败: ' + e.message };
+        }
+      }
       addLog('success', '配置已保存');
-      return { ok: true };
+      // 回读：规范化之后的列表才是真的（脏 key / 空项在这里已经被丢掉），界面拿它刷新
+      return { ok: true, markets: marketOptions(), customMarkets: readCustomMarkets() };
     } catch (e) {
       addLog('error', '保存配置失败: ' + e.message);
       return { ok: false, message: e.message };
@@ -1538,6 +1977,138 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
   // 获取当前数据目录路径
   ipcMain.handle('config:getDataDir', () => {
     return { path: DATA_DIR };
+  });
+
+  // ============ 养号设置（2026-12-10 老板要求）============
+  // 「每个闹钟都要设置一次太麻烦，左侧加个页面一次搞定」。
+  // 存 <数据目录>/config/warmup-defaults.json，闹钟留空就用这里的值。
+  ipcMain.handle('warmupDefaults:get', () => readWarmupDefaults());
+
+  ipcMain.handle('warmupDefaults:save', (_event, raw) => {
+    // ⚠️ 禁止页面调用：这是整份覆盖写，form 里没带的键会被当场写成空。
+    // 「评论词库」「养号设置」两个页面共用这份配置，各自只该写自己的键 →
+    // 一律走下面的 warmupDefaults:patch。留着这个 handler 只为兼容旧版渲染层。
+    try {
+      const saved = writeWarmupDefaults(raw);
+      addLog('success', '养号设置已保存（闹钟里留空的项会用它）');
+      return { ok: true, saved };
+    } catch (e) {
+      addLog('error', '保存养号设置失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 2026-12-16：「评论词库」是独立页面，走的是同一个 config 文件。
+  // 用整份覆盖写的 save 会让它把「养号设置」里的赞/藏/关注/节奏一起冲掉，
+  // 所以独立页面走这个只动自己字段的口子。
+  ipcMain.handle('warmupDefaults:patch', (_event, raw) => {
+    try {
+      const saved = patchWarmupDefaults(raw);
+      // 日志按实际改了哪些键说话：以前写死「评论词库已保存」，从养号设置页保存时
+      // 会在日志里留下一条误导人的记录（排查时以为评论被改过）。
+      const keys = Object.keys(raw && typeof raw === 'object' ? raw : {});
+      addLog('success', keys.length ? `养号配置已更新（${keys.join('、')}）` : '养号配置已更新');
+      return { ok: true, saved };
+    } catch (e) {
+      addLog('error', '保存养号配置失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 日报文案模板（2026-12-17）：推 TG 的标题/指标简称/分隔线，原来整段写死在这文件里
+  ipcMain.handle('reportTemplate:get', () => readReportTemplate());
+
+  ipcMain.handle('reportTemplate:save', (_event, raw) => {
+    try {
+      const saved = writeReportTemplate(raw);
+      addLog('success', '日报文案已保存');
+      return { ok: true, saved };
+    } catch (e) {
+      addLog('error', '保存日报文案失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 词库新鲜度：总共几条、还剩几条这一轮没用过（老板要判断池子该不该加词）
+  ipcMain.handle('comments:stats', (_event, raw) => {
+    try {
+      const given = parseComments(raw || '');
+      const fromConfig = parseComments(readWarmupDefaults().comments || '');
+      const list = given.length ? given : (fromConfig.length ? fromConfig : DEFAULT_COMMENTS);
+      return { ok: true, ...commentStats(list) };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 清空使用记录 = 让池子重新从「全都没用过」开始（老板换赛道/改词库后想重新洗牌）
+  ipcMain.handle('comments:resetUsed', () => {
+    try {
+      writeCommentState({ used: {} });
+      addLog('success', '评论使用记录已清空（词库重新洗牌）');
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 生成指令（提示词）可视化编辑 —— 2026-12-10 老板：「视频生成的指令现在也是写死的，
+  // 可以放在养号设置里一起，不用的用户也可以自定义配置，适应不同用户」
+  // 生效判定在引擎侧（src/engine/text.js 的 loadPrompt），这里只管读写数据目录那份。
+  ipcMain.handle('prompts:list', () => readAllPromptStates());
+
+  ipcMain.handle('prompts:get', (_event, key) => readPromptState(key));
+
+  ipcMain.handle('prompts:save', (_event, key, text) => {
+    try {
+      writePromptOverride(key, text);
+      const st = readPromptState(key);
+      addLog('success', `生成指令已保存：${st ? st.label : key}`);
+      return { ok: true, state: st };
+    } catch (e) {
+      addLog('error', '保存生成指令失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  ipcMain.handle('prompts:reset', (_event, key) => {
+    try {
+      resetPromptOverride(key);
+      const st = readPromptState(key);
+      addLog('success', `生成指令已恢复默认：${st ? st.label : key}`);
+      return { ok: true, state: st };
+    } catch (e) {
+      addLog('error', '恢复默认失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  // 常用参数（界面上的旋钮）：字幕字数、镜头秒数、正文长短、标签数、报的起价。
+  // 和上面整份原文编辑是两层东西：旋钮改的是参数，原文改的是措辞，各存各的文件。
+  ipcMain.handle('prompts:params', () => readPromptParamState());
+
+  ipcMain.handle('prompts:saveParams', (_event, patch) => {
+    try {
+      // IPC 传过来的 Vue 代理对象不能直接用（structuredClone 过不去），先拍平
+      const flat = JSON.parse(JSON.stringify(patch || {}));
+      const params = writePromptParams(flat);
+      addLog('success', '生成指令参数已保存');
+      return { ok: true, params };
+    } catch (e) {
+      addLog('error', '保存生成指令参数失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  ipcMain.handle('prompts:resetParams', () => {
+    try {
+      const params = resetPromptParams();
+      addLog('success', '生成指令参数已恢复默认');
+      return { ok: true, params };
+    } catch (e) {
+      addLog('error', '恢复参数默认失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
   });
 
   // 选择新数据目录（打开文件夹选择器）
@@ -1703,6 +2274,24 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         windowsHide: true,  // 不弹 CMD 窗口
         env: {
           ...process.env,
+          // 2026-12-13：以前只有「点保存配置」才把 key 写进 process.env（saveConfig 里那 7 行），
+          // 从没点过保存的机器，引擎子进程拿不到 SILICONFLOW_API_KEY → fetchAIImage 直接 throw('no key')
+          // → 每张底图 2 秒内失败 3 次 → 静默降级成纯 Canvas 占位图，日志还只写"暂时性错误"。
+          // 这里按 user.json 现读覆盖，process.env 只做兜底。
+          ...(() => {
+            const c = loadConfig() || {};
+            const out = {};
+            // 只跳过出厂占位符这一个字面量：真频道 ID 本身也是 @ 开头，
+            // 用 startsWith('@') 会把真值一起丢掉（2026-12-17 复审 P1-2）
+            const pick = (k, v) => { const s = String(v || '').trim(); if (s && s !== '@your_channel') out[k] = s; };
+            pick('DEEPSEEK_API_KEY', c.deepseekApiKey);
+            pick('SILICONFLOW_API_KEY', c.siliconflowApiKey);
+            pick('PEXELS_API_KEY', c.pexelsApiKey);
+            pick('TG_BOT_TOKEN', c.tgBotToken);
+            pick('TG_CHANNEL_ID', c.tgChannelId);
+            pick('BIT_API_KEY', c.bitApiKey);
+            return out;
+          })(),
           XNOWPOST_DATA_DIR: DATA_DIR,  // 引擎输出目录与"打开输出目录"按钮一致
           // 本次生成的临时选项（不动用户持久配置）：
           //   配音语言、用户当场选的截图。用环境变量传给子进程，
@@ -1786,7 +2375,11 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
           ? { ok: false, cancelled: true, message: '已取消' }
           : code === 0 && !errorMessage
             ? { ok: true, output }
-            : { ok: false, message: errorMessage || `进程异常退出 (code: ${code})` });
+            // 失败分支必须带 output（2026-12-21 复审 P0）：原来只回一句「进程异常退出 (code: 1)」，
+            // 而 402 余额不足、Key 无效这些真正有用的字样全在 output 里（stdout 2294 + stderr 2308 累积）。
+            // 不带的话渲染进程的 balance-guard.js 永远判不出欠费，首页「批量生成」45 连撞照旧重演。
+            // 手动链路（2317 / 2322 / 11062 / 11066）都是 finish(code) 单参调用，errorMessage 恒空，只靠 message 拿不到原因。
+            : { ok: false, message: errorMessage || `进程异常退出 (code: ${code})`, output });
         processQueue();
       };
 
@@ -1955,9 +2548,41 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     const now = Date.now();
     if (publishTimesCache && (now - publishTimesCacheTime) < PUBLISH_TIMES_TTL) return publishTimesCache;
     try {
+      const latest = latestPublishByEnv(DATA_DIR);
+
+      /**
+       * 2026-12-06 老板真机踩到：删掉 TK01 再新建一个 TK01，账号页「最后发布」立刻显示
+       * 上一任 TK01 的 `12-04 07:04`，看起来像新号已经发过内容。
+       *
+       * 根因：账本是按**环境名**归档的（`publish-ledger.jsonl` 每行带 `env`），
+       * 环境名又被复用（`platforms:addAccount` 挑"当前没占用的最小编号"），
+       * 于是新号的同名历史全被算成自己的。
+       *
+       * 修法：`data/env-created.json` 记下每个环境"从哪一刻开始算"。
+       * 比这一早的账本行属于上一任，不返回。
+       * **老环境不在这个表里 → 完全不过滤，行为和以前一致**（不做目录时间推断：
+       * 实测 `camoufox_data` 下 20 个老环境目录的创建时间全是 2026-12-05 23:xx，
+       * 昨晚整批重建过，拿它当判据会把老号的正常记录全切掉）。
+       */
+      try {
+        const createdFile = path.join(DATA_DIR, 'data', 'env-created.json');
+        if (fs.existsSync(createdFile)) {
+          // 去 BOM：Windows 下用 PowerShell 的 Set-Content -Encoding UTF8 写出的文件带 \uFEFF，
+          // 直接 JSON.parse 会抛 Unexpected token，被下面的 catch 吞掉 → 过滤静默失效（2026-12-06 实测踩到）。
+          const createdRaw = fs.readFileSync(createdFile, 'utf-8').replace(/^\uFEFF/, '');
+          const created = JSON.parse(createdRaw) || {};
+          for (const env of Object.keys(latest)) {
+            const since = Date.parse(created[env] || '');
+            if (!Number.isFinite(since)) continue;
+            const at = Date.parse((latest[env] || {}).at || '');
+            if (Number.isFinite(at) && at < since) delete latest[env];
+          }
+        }
+      } catch (_) { /* 台账坏了就当没有：宁可显示旧值，也不能让账号页崩掉 */ }
+
       publishTimesCache = {
         ok: true,
-        latest: latestPublishByEnv(DATA_DIR),
+        latest,
         scannedAt: new Date().toISOString(),
       };
     } catch (e) {
@@ -2200,6 +2825,18 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       if (!imgFile) return null;
       const full = path.join(sessionDir, imgFile);
       if (fs.statSync(full).size > 8 * 1024 * 1024) return null;
+      // 这是列表里的一张缩略图，屏幕上只有几十像素。
+      // 旧实现把原图（上限 8 MB）整个转成 ~10.7 MB base64 回传；
+      // 历史页对每个会话都发一次请求，几千个会话同时要图，
+      // 主进程待写数据堆到 268 MB，撞穿 Chromium 256 MB 上限
+      // （Too large write data is pending: size=268480873, max_buffer_size=268435456），
+      // 整个窗口被关闭。
+      // 现在先缩到 160px 宽（保持宽高比）再编码，单张约 5–15 KB。
+      const img = nativeImage.createFromPath(full);
+      if (!img.isEmpty()) {
+        return img.resize({ width: 160, quality: 'good' }).toDataURL();
+      }
+      // nativeImage 解不了的格式退回原图 base64
       const buf = fs.readFileSync(full);
       return `data:${mimeForImage(imgFile)};base64,${buf.toString('base64')}`;
     } catch (e) {
@@ -2348,6 +2985,32 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     } catch (_) {
       jobs = [];
     }
+
+    /**
+     * ③.5 懒人设定（任务组）的任务也进任务表（2026-12-13 老板报「设置好的任务，保存后任务表怎么没显示」）。
+     *
+     * 根因：组存在 `config/schedule-groups.json`，调度器在 `src/scheduler.js` 里用
+     * `expandGroups()` 现场展开成普通 job 再跑，从来不写回 `schedule.json`；
+     * 而这里原来只读 `schedule.json` → 组任务一条都进不了首页任务表。
+     *
+     * 现在把「今天要跑的组任务」一起并进 jobs：
+     *   · id 来自 `synthJobId()` = **900000** + 组号*1000 + 槽序号*10 + 任务序号（`src/lazy-groups.js:24`；
+     *     老闹钟 id 是 1~999，撞不上），实际值从 901000 起（组 1·槽 0·任务 0）；
+     *   · time 是今天这一趟的具体时刻，下面的 done / 执行中 / 明天 算法原样通用；
+     *   · 组任务自带 warmupMinutesMin/Max、_group，`durationText` 那套也认。
+     * 读不到组配置就当没有组，绝不影响老闹钟那部分。
+     */
+    try {
+      const gf = path.join(DATA_DIR, 'config', 'schedule-groups.json');
+      if (fs.existsSync(gf)) {
+        const graw = fs.readJsonSync(gf);
+        const glist = Array.isArray(graw?.groups) ? graw.groups : (Array.isArray(graw) ? graw : []);
+        const gex = expandGroups(glist, { day: today });
+        if (gex.jobs.length) jobs = (Array.isArray(jobs) ? jobs : []).concat(gex.jobs);
+      }
+    } catch (_) {
+      /* 组配置坏了 = 任务表少几行，不影响整张表 */
+    }
     const MODE_TEXT = { auto: '视频+图文', video: '仅视频', text: '仅图文', batch: '批量生成+发布', warmup: '养号', collect: '数据采集', post: '发布' };
     const str = (v) => (v === undefined || v === null ? '' : String(v));
 
@@ -2443,6 +3106,16 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       // 养号 / 批量 = 一个闹钟一串账号；其它模式只有一个「发到哪个号」
       const multi = mode === 'warmup' || mode === 'batch';
       const accs = multi ? warm : (str(j.account) ? [str(j.account)] : []);
+      // 显示名带平台前缀（2026-12-06 老板口径「TK02 都这样带前缀」）。
+      // 只影响计划表里显示的文字 —— accounts 数组和闹钟里存的仍是原值 `02`，
+      // 采集器 / 调度器靠原值匹配，动了就是全盘错位。
+      const accPrefix = { tiktok: 'TK', instagram: 'INS', youtube: 'YT', facebook: 'FB', x: 'X', xiaohongshu: 'XHS' }[
+        str(j.platform).toLowerCase() || 'tiktok'
+      ] || '';
+      const shownAccs = accs.map((n) => {
+        const s = str(n);
+        return accPrefix && !s.toLowerCase().startsWith(accPrefix.toLowerCase()) ? accPrefix + s : s;
+      });
       const base = {
         id: Number(j.id) || 0,
         time: str(j.time),
@@ -2450,13 +3123,39 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         modeText: MODE_TEXT[mode] || mode,
         accounts: accs,
         accountsText: multi
-          ? (accs.length ? accs.length + ' 个号：' + accs.join(',') : '没勾账号')
-          : (accs[0] ? '账号 ' + accs[0] : '仅生成'),
-        durationText: mode === 'warmup' && Number(j.warmupMinutesMax) > 0
-          ? '每号随机 ' + (Number(j.warmupMinutesMin) || Number(j.warmupMinutesMax)) + '~' + Number(j.warmupMinutesMax) + ' 分钟'
-          : '',
+          ? (shownAccs.length ? shownAccs.length + ' 个号：' + shownAccs.join(',') : '没勾账号')
+          : (shownAccs[0] ? '账号 ' + shownAccs[0] : '仅生成'),
+        durationText: mode !== 'warmup'
+          ? ''
+          : (() => {
+const warmRaw = Number(j.warmupMinutes) > 0 ? Math.round(Number(j.warmupMinutes)) : 0;
+let lo = Number(j.warmupMinutesMin) > 0 ? Math.round(Number(j.warmupMinutesMin)) : (warmRaw || 8);
+// 只有下限时 hi 用下限；脏数据 hi<lo 交换 —— 与调度器 src/scheduler.js:833-837 完全同口径
+let hi = Number(j.warmupMinutesMax) > 0
+? Math.round(Number(j.warmupMinutesMax))
+: (warmRaw ? Math.max(15, Math.round(warmRaw * 1.5)) : (Number(j.warmupMinutesMin) > 0 ? lo : 15));
+if (hi < lo) [lo, hi] = [hi, lo];
+return '每号随机 ' + lo + '~' + hi + ' 分钟';
+          })(),
         // 连续失败（≥2 轮）才给：任务名旁边打标，页首状态条也会跟着降级
         streak: streak[Number(j.id) || 0] || null,
+        platform: str(j.platform).toLowerCase(),
+        // 前缀化后的账号名单：界面 title 用它列全号，合并成一行后仍然是完整名单
+        shownAccounts: shownAccs,
+        /**
+         * 组任务才带（id 900000+）。任务表要按「组 + 槽 + 天」把多平台批次合成一行 ——
+         * 一个组 = 多平台 × 多任务，`expandGroups()` 展开成多个 job，逐 job 一行会让老板
+         * 以为发了多个任务（2026-12-23 截图：一个「通宵养号 1221」显示成 3 行）。
+         * 合并判据在 electron/lib/schedule-plan-group.js（12 条单测），这里只负责把身份传下去。
+         */
+        group: j._group && Number(j._group.id) > 0
+          ? {
+            id: Number(j._group.id),
+            slotIdx: Number(j._group.slotIdx) || 0,
+            taskIdx: Number(j._group.taskIdx) || 0,
+            tasks: Number(j._group.tasks) || 0,
+          }
+          : null,
       };
 
       const rec = byJob.get(base.id);
@@ -2509,6 +3208,9 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       }
     }
 
+    // 先把同一个组同一个槽的多平台批次合成一行，再排序（合并行的时间与原批次一致，不影响顺序）
+    out.upcoming = mergeGroupRows(out.upcoming);
+    out.done = mergeGroupRows(out.done);
     out.upcoming.sort((a, b) => a.minsFromNow - b.minsFromNow || a.time.localeCompare(b.time));
     out.done.sort((a, b) => b.time.localeCompare(a.time));
     return out;
@@ -2564,6 +3266,9 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         durationMs: Number(rec.durationMs) || 0,
         accounts,
         planned,
+        // 2026-12-13：预检跳过的号（未登录/封禁/要验证）。这一层只挑白名单字段转发给界面，
+        // 漏掉这个键 → 前端拿不到 dropped，跳过名单又变回"看不见"（改在别处等于白做）。
+        dropped: Array.isArray(rec.dropped) ? rec.dropped : [],
       });
     }
     // 连续失败：已完成表里每一轮都带上"它所属任务现在连着失败几轮"（2026-11-18）。
@@ -2626,8 +3331,334 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
   });
 
+  /**
+   * ===== 懒人设定（任务组）=====
+   *
+   * 老板原话（2026-12-12）：「一个闹钟设定作品、发布、养号，一个平台或者多个平台一起，
+   * 可以跑一次，可以循环跑，这样就不需要人值守全天 24 小时运行了」。
+   *
+   * 数据落在 `config/schedule-groups.json`，和 `schedule.json` **并存不替换**：
+   * 老闹钟继续由老界面管，组由这里的三个 handler 管。调度器（`src/scheduler.js`）
+   * 在 `loadSchedule()` 里把组展开成普通闹钟，执行端一行都不用改。
+   *
+   * 这里只做三件事：读（附带「展开后长什么样」的摘要）、存（保存前校验，能提前拦的
+   * 绝不留到第二天早上）、迁移（老闹钟一键包成组，默认不动手，用户点按钮才走）。
+   */
+  const groupsFile = () => path.join(DATA_DIR, 'config', 'schedule-groups.json');
+
+  const readGroupsDb = () => {
+    try {
+      if (!fs.existsSync(groupsFile())) return { v: 1, groups: [] };
+      const raw = fs.readJsonSync(groupsFile());
+      if (Array.isArray(raw)) return { v: 1, groups: raw };
+      if (raw && Array.isArray(raw.groups)) return { v: 1, groups: raw.groups };
+      addLog('warning', '懒人设定配置格式不对（要 {"groups":[ ... ]}），按空处理但**不覆盖文件**');
+      return { v: 1, groups: [] };
+    } catch (e) {
+      addLog('error', `懒人设定配置读取失败: ${e.message}`);
+      return { v: 1, groups: [] };
+    }
+  };
+
+  /** 环境名 → 平台（复用已有的 platformOfEnvName，取不到就返回空，校验时会退化成不查平台） */
+  const platformOfEnvSafe = (env) => {
+    try { return platformOfEnvName(env) || ''; } catch (_) { return ''; }
+  };
+
+  handle('schedule:groups', async () => {
+    const db = readGroupsDb();
+    const groups = db.groups || [];
+    const today = new Date().toLocaleDateString('sv-SE');
+    let expanded = [];
+    let warnings = [];
+    try {
+      const r = expandGroups(groups, { day: today });
+      expanded = r.jobs;
+      warnings = r.warnings;
+    } catch (e) {
+      warnings = [`展开失败：${e.message}`];
+    }
+    return {
+      ok: true,
+      v: db.v || 1,
+      groups,
+      summary: groups.map((g) => describeGroup(g)),
+      /** 展开后今天实际会跑几条（界面拿它显示「这条组今天一共 X 趟」） */
+      expandedCount: expanded.length,
+      expanded: expanded.map((j) => ({ id: j.id, time: j.time, mode: j.mode, platform: j.platform, label: j.label, slotTime: j._group.slotTime, slotIdx: j._group.slotIdx })),
+      warnings,
+    };
+  });
+
+  /**
+   * 「现在在跑什么」——读调度器写的 data/current-run.json。
+   * 调度器是独立子进程，主进程拿不到它的变量，只能靠这份文件交换状态。
+   * 顺手判断 PID 是否还活着：进程被硬杀时文件会残留，不校验的话界面会一直显示
+   * 「正在跑」而其实早没了（比没有更误导）。
+   */
+  handle('schedule:running', async () => {
+    try {
+      const f = path.join(DATA_DIR, 'data', 'current-run.json');
+      // 没有在跑的任务却留着停止信号 = 上一轮残留（应用被硬杀过），留着会让下一次采集一开跑就收尾
+      const sig = path.join(DATA_DIR, 'data', 'stop-request.json');
+      if (!fs.existsSync(f) && fs.existsSync(sig)) {
+        try { fs.unlinkSync(sig); } catch (_) { /* 删不掉下次覆盖 */ }
+      }
+      if (!fs.existsSync(f)) return { ok: true, running: null };
+      const raw = JSON.parse(fs.readFileSync(f, 'utf-8'));
+      if (!raw || !raw.pid) return { ok: true, running: null };
+      let alive = true;
+      try { process.kill(Number(raw.pid), 0); } catch (_) { alive = false; }
+      if (!alive) {
+        try { fs.unlinkSync(f); } catch (_) { /* 删不掉也无所谓 */ }
+        return { ok: true, running: null, stale: true };
+      }
+      const startedMs = Date.parse(raw.startedAt) || Date.now();
+      // 超过 6 小时的残留当无效：PID 会被系统复用，照着旧 PID 判活等于看错人
+      if (Date.now() - startedMs > 6 * 60 * 60 * 1000) {
+        try { fs.unlinkSync(f); } catch (_) { /* 删不掉也无所谓 */ }
+        return { ok: true, running: null, stale: true };
+      }
+      return {
+        ok: true,
+        running: {
+          pid: Number(raw.pid),
+          jobId: raw.jobId ?? null,
+          label: raw.label || '',
+          mode: raw.mode || '',
+          startedAt: raw.startedAt || '',
+          forMin: Math.max(0, Math.round((Date.now() - startedMs) / 60000)),
+          stopRequested: !!raw.stopRequested,
+        },
+      };
+    } catch (e) {
+      return { ok: false, message: `读不到当前运行状态：${e.message}` };
+    }
+  });
+
+  /**
+   * 「停止这一轮」：**默认温和停** —— 当前这个号做完自己的事才收尾，不再开下一个。
+   *
+   * 为什么不再一按就杀：一次发布是「生成 → 上传 → 等公开」，杀在中途会留下发了一半的作品，
+   * 已经花掉的额度和已经生成好的素材全白扔。所以第一下只是「排队停止」。
+   * `{ force: true }`（界面上再点一次「立刻停止」）才是硬停，给卡死不动的场景留后路。
+   *
+   * 通知分两条路，缺一不可：
+   *  - stdin 那一行 → 调度器记日志、刷新 current-run.json 的 stopRequested；
+   *  - data/stop-request.json → engine 是孙进程，它只认这个文件（采集循环每号开始前看一眼）。
+   * 为什么不让主进程直接杀 —— 浏览器/ffmpeg 是调度器的孙进程，从主进程按父 PID 杀会漏，
+   * 留下一堆占着 cookies 的 chrome.exe（老代码超时只杀直接子进程就是这么留的）。
+   */
+  handle('schedule:stopCurrent', async (_e, payload) => {
+    const force = !!(payload && payload.force);
+    const cur = await (async () => {
+      try {
+        const f = path.join(DATA_DIR, 'data', 'current-run.json');
+        if (!fs.existsSync(f)) return null;
+        return JSON.parse(fs.readFileSync(f, 'utf-8'));
+      } catch (_) { return null; }
+    })();
+    if (!cur || !cur.pid) return { ok: false, message: '现在没有正在跑的任务' };
+    // 养号打断没损失（不产半成品、不重复计费），养号脚本也不认停止信号 → 一律按硬停走
+    const isWarmup = String(cur.mode || '') === 'warmup';
+    const hard = force || isWarmup;
+
+    // 停止信号文件：engine 侧收尾用。force 时也写，它一看到就尽快退出，双保险
+    try {
+      fs.mkdirSync(path.join(DATA_DIR, 'data'), { recursive: true });
+      fs.writeFileSync(
+        path.join(DATA_DIR, 'data', 'stop-request.json'),
+        JSON.stringify({ at: new Date().toISOString(), jobId: cur.jobId ?? null, label: cur.label || '', force }),
+      );
+    } catch (_) { /* 写不了还有 stdin 那条路 */ }
+
+    let sent = false;
+    try {
+      if (schedulerProcess && schedulerProcess.stdin && schedulerProcess.stdin.writable) {
+        schedulerProcess.stdin.write(JSON.stringify({ cmd: 'stopCurrent', force: hard }) + '\n');
+        sent = true;
+      }
+    } catch (_) { sent = false; }
+
+    if (sent && !hard) {
+      addLog('warning', `⏸️ 已请求停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）—— 当前这个号跑完就停，剩下的号不开了`);
+      return { ok: true, soft: true, message: '当前号跑完就停（想立刻断再点一次）' };
+    }
+    if (sent && hard) {
+      addLog('warning', `🛑 已请求立刻停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）${isWarmup ? ' —— 养号打断没损失，不等当前号' : ''}`);
+      return { ok: true, message: isWarmup ? '已停止（养号打断没有损失）' : '已强制停止' };
+    }
+    // 调度器不在（或 stdin 已关）：温和停没人执行，只能直接杀树 —— 否则这一轮会一直跑下去
+    try {
+      killProcessTree({
+        pid: Number(cur.pid),
+        kill() { try { process.kill(Number(cur.pid)); } catch (_) { /* 已经退出了 */ } },
+      });
+      addLog('warning', `🛑 调度器管道不可用，已按 PID ${cur.pid} 直接结束进程树`);
+      return { ok: true, message: `已直接结束（PID ${cur.pid}）` };
+    } catch (e) {
+      return { ok: false, message: `停止失败：${e.message}` };
+    }
+  });
+  handle('schedule:saveGroups', async (_e, payload) => {
+    try {
+      const incoming = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.groups) ? payload.groups : null);
+      if (!incoming) return { ok: false, message: '数据格式错误（要 {groups:[...]}）' };
+      if (incoming.length > 20) return { ok: false, message: `最多 20 个组（现在 ${incoming.length} 个）` };
+
+      /**
+       * 字段白名单：只收认识的东西。
+       * 前端是数据来源之一（还有手改文件、迁移、将来的导入），多余字段一旦落盘就会被
+       * 调度器原样带进 job，`_` 开头的内部字段更可能被覆盖 —— 这里一次性卡死。
+       */
+      const pick = (o, keys) => {
+        const out = {};
+        keys.forEach((k) => { if (o && o[k] !== undefined) out[k] = o[k]; });
+        return out;
+      };
+      const sanitize = (g) => ({
+        ...pick(g, ['id', 'label', 'enabled', 'paused']),
+        strategy: pick(g && g.strategy, ['type', 'startAt', 'endAt', 'everyHours', 'dailyRoundsMax', 'jitterMin', 'time']),
+        staggerMin: Math.max(0, Math.min(120, Number(g && g.staggerMin) || 0)),
+        tasks: (Array.isArray(g && g.tasks) ? g.tasks : []).map((t) => pick(t, [
+          'mode', 'platform', 'accounts', 'enabled',
+          'warmupMinutes', 'warmupMinutesMin', 'warmupMinutesMax',
+          // 2026-12-14：养号总截止时间（HH:MM）。不加进白名单的话，
+          // 界面保存一次闹钟就会把手填的这个字段抹掉 —— 等于这个功能一保存就失效。
+          'warmupEndBefore',
+          'gapMin', 'gapMax', 'autoPublish', 'publishMax',
+        ])),
+        policy: pick(g && g.policy, ['onFailure', 'deadlineMin', 'catchUp']),
+      });
+
+      // 校验：平台必填、账号同平台、TikTok 图文+指定账号、策略时间
+      const errors = [];
+      const warns = [];
+      for (const g of incoming) {
+        const r = validateGroup(g, { platformOfEnv: platformOfEnvSafe });
+        (r.errors || []).forEach((m) => errors.push(`组「${g.label || g.id || '未命名'}」：${m}`));
+        (r.warnings || []).forEach((m) => warns.push(`组「${g.label || g.id || '未命名'}」：${m}`));
+      }
+      if (errors.length && !(payload && payload.force === true)) {
+        return { ok: false, message: errors.join('\n'), errors };
+      }
+
+      // id 分配：保持用户原来的 id（调度去重键依赖它），缺的/撞的/越界的补成最小可用正整数
+      const used = new Set();
+      const fixed = [];
+      const idChanges = [];
+      incoming.forEach((g) => {
+        const wanted = Math.round(Number(g && g.id) || 0);
+        let id = wanted;
+        if (id <= 0 || id > 999 || used.has(id)) {
+          id = 1;
+          while (used.has(id) && id <= 999) id += 1;
+        }
+        used.add(id);
+        if (wanted !== id) idChanges.push({ from: wanted, to: id, label: (g && g.label) || '' });
+        fixed.push({ ...sanitize(g), id });
+      });
+      if (used.size && Math.max(...used) > 999) {
+        return { ok: false, message: '组的编号最多到 999（超了会和调度去重键打架），请删掉一些组' };
+      }
+
+      const file = groupsFile();
+      fs.ensureDirSync(path.dirname(file));
+      writeJsonAtomicSync(file, { v: 1, groups: fixed, updatedAt: new Date().toISOString() }, 2);
+      if (idChanges.length) {
+        addLog('warning', `⚠️ 有 ${idChanges.length} 个组换了编号（重复/越界），已自动改成不撞的：${idChanges.map((c) => `${c.label || '未命名'} ${c.from}→${c.to}`).join('、')}`);
+      }
+      addLog('info', `🧩 懒人设定已保存：${fixed.length} 个组`);
+      // 注意：不再手动通知调度器，它自己 watchFile 1.5 秒内热重载
+      return {
+        ok: true,
+        groups: fixed,
+        warnings: warns,
+        idChanges,
+        expandedCount: expandGroups(fixed, { day: new Date().toLocaleDateString('sv-SE') }).jobs.length,
+      };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
+  /**
+   * 老闹钟 → 组。默认不动任何数据；老板点按钮才走。
+   * 迁移后老条目 `enabled:false` 但**不删除**：回滚只要重新启用 + 删掉组，行为完全复原。
+   */
+  handle('schedule:migrateGroups', async () => {
+    try {
+      const file = scheduleFile();
+      const legacy = fs.existsSync(file) ? fs.readJsonSync(file) : [];
+      if (!Array.isArray(legacy) || !legacy.length) return { ok: false, message: '没有老闹钟可迁' };
+      const db = readGroupsDb();
+      const startId = (db.groups || []).reduce((m, g) => Math.max(m, Number(g.id) || 0), 0) + 1;
+      const { groups, leftOver } = migrateLegacyJobs(legacy.filter((j) => j && j.enabled), startId);
+      if (!groups.length) return { ok: false, message: '没有能迁的老闹钟（缺时间或任务类型不认识）' };
+
+      const merged = (db.groups || []).concat(groups);
+      const gfile = groupsFile();
+      fs.ensureDirSync(path.dirname(gfile));
+      writeJsonAtomicSync(gfile, { v: 1, groups: merged, updatedAt: new Date().toISOString() }, 2);
+
+      // 老闹钟只置停用，不删、不改时间——回滚只要把它们重新启用
+      const migratedIds = new Set(groups.map((g) => g._from && g._from.legacyId));
+      const nextJobs = legacy.map((j) => (migratedIds.has(j.id) ? { ...j, enabled: false } : j));
+      writeJsonAtomicSync(file, nextJobs, 2);
+
+      addLog('info', `🧩 老闹钟迁移：${groups.length} 条 → 组（旧的已停用但没删，可回滚）`);
+      return {
+        ok: true,
+        migrated: groups.length,
+        leftOver: leftOver.length,
+        groups: merged,
+        // 回滚说明给界面直接显示
+        rollback: '把老闹钟重新启用 + 删掉这些组，就回到迁移前',
+      };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
+  /**
+   * 清掉闹钟名单里「账号表已经没有了」的号
+   * （2026-12-06 祥哥：「还需要我另外手动点保存吗，要是我忘了怎么办」）。
+   *
+   * 为什么必须放在主进程：界面算完还得点「保存全部」才落盘，忘一次就等于没做 ——
+   * 用户不该为这种事操心。这里直接读盘 → 跟账号表对账 → 有变化立刻写回，
+   * 界面只负责把结果说一句。
+   *
+   * 和 `accounts:remove` 里的 ④.5 分工：
+   *   · ④.5 管「刚删的号」—— 删的时候就知道是谁，精确摘掉；
+   *   · 这个管「历史遗留」—— 上个版本删的、配置被手改的、从别的机器拷来的，
+   *     打开页面时对一遍账。
+   *
+   * 平台一个账号都没有时 `findGhostAccounts` 会整体跳过，不会把名单清空。
+   */
+  handle('schedule:pruneGhosts', async () => {
+    try {
+      const file = scheduleFile();
+      if (!fs.existsSync(file)) return { ok: true, removed: 0, jobs: [], ghosts: [] };
+      const jobs = fs.readJsonSync(file);
+      if (!Array.isArray(jobs)) return { ok: true, removed: 0, jobs: [], ghosts: [] };
+      const cfgPath = path.join(DATA_DIR, 'config', 'user.json');
+      const accounts = fs.existsSync(cfgPath) ? (fs.readJsonSync(cfgPath).accounts || []) : [];
+      const r = findGhostAccounts(jobs, namesByPlatform(accounts));
+      if (r.changed) {
+        writeJsonAtomicSync(file, r.jobs, 2);
+        const who = r.ghosts
+          .map((g) => `${g.time || ''} ${g.ghosts.join('/')}`.trim())
+          .filter(Boolean)
+          .join('、');
+        addLog('info', `🧹 闹钟名单里 ${r.changed} 个账号已经删掉了，已自动移除：${who}`);
+      }
+      return { ok: true, removed: r.changed, jobs: r.jobs, ghosts: r.ghosts };
+    } catch (e) {
+      return { ok: false, removed: 0, jobs: [], ghosts: [], message: String((e && e.message) || e) };
+    }
+  });
+
   // 调度执行进度：给控制台看「现在在跑哪个闹钟、跑到哪一步、日志尾、接下来跑什么」
-  //
   // 为什么不直接流式拿引擎输出：调度器用 spawnSync 跑引擎/发布器，子进程的 stdout
   // 要等它退出才一次性回放，所以运行中看不到引擎的实时日志。这里改用两个可靠信号：
   //   ① 调度器日志文件（`%APPDATA%/logs/scheduler-<日期>.log`）——开始/结束是实时写的；
@@ -2835,11 +3866,14 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
    */
   async function deepSeekChatMain(apiKey, { model, maxTokens = 10, timeout = 30000, retries = 1 } = {}) {
     const axios = (await import('axios')).default;
+    // 端点跟着用户配置走（2026-12-22）：用户把供应商换成中转站 / 自建网关后，
+    // 「测试」和「查实际模型」必须打到同一处，否则测的是官方、跑的是别家。
+    const aiBase = (loadConfig().deepseekBaseUrl || process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
     let lastErr = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const r = await axios.post(
-          'https://api.deepseek.com/chat/completions',
+          `${aiBase}/chat/completions`,
           { model, max_tokens: maxTokens, messages: [{ role: 'user', content: 'hi' }] },
           {
             headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -2875,7 +3909,8 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     const out = { ok: false, message: '', models: [], requested, actual: '', elapsedMs: 0 };
     try {
       const axios = (await import('axios')).default;
-      const r = await axios.get('https://api.deepseek.com/models', {
+      const modelListBase = (config.deepseekBaseUrl || process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
+      const r = await axios.get(`${modelListBase}/models`, {
         headers: { Authorization: `Bearer ${apiKey}` },
         timeout: 15000,
       });
@@ -2940,8 +3975,11 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       try {
         // 测试生图 API
         const axios = (await import('axios')).default;
+        // 端点跟着配置走（2026-12-22）：换生图供应商后，「测试」必须打新地址，
+        // 否则用户看到的是硅基流动的连通性，跟真正出图用的端点不是一个东西。
+        const imgBase = (loadConfig().imageBaseUrl || 'https://api.siliconflow.cn/v1/images').replace(/\/+$/, '');
         const resp = await axios.post(
-          'https://api.siliconflow.cn/v1/images/generations',
+          `${imgBase}/generations`,
           { model: 'Kwai-Kolors/Kolors', prompt: 'test', image_size: '512x512', batch_size: 1, guidance_scale: 7.5 },
           { headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, timeout: 30000 }
         );
@@ -3923,6 +4961,13 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         }
         if (!pubPlatform) pubPlatform = 'tiktok';
 
+        /**
+         * #26 整号暂停要认「这一轮发的是哪个号」。
+         * 助手常常只传 account（`TK53`/`53`）不传 env，所以要从账号配置里反查出环境名，
+         * 否则这里扫出来的队列里不含被暂停的号 → 手动点名的那条照样能发出去。
+         */
+        let pubEnvId = wantEnv;
+
         // 指定了账号就校验存在性 —— 这条是 2026-10-19 发错号事故的直接护栏
         if (wantAccount) {
           // 账号名可能是 "02"（TikTok）或 "INS02"（Ins），两种都要认
@@ -3935,6 +4980,7 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
               || String(a.bitEnvId || a.browserEnv || '').toUpperCase() === want;
           });
           if (!acc) return { ok: false, error: `配置里没有账号 ${wantAccount}` };
+          if (!pubEnvId) pubEnvId = String(acc.bitEnvId || acc.browserEnv || '').trim().toUpperCase();
         }
 
         // 用户点名了具体哪一条 → 解析成 date/session；解析不出来就**报错**，
@@ -3945,7 +4991,7 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         let pickMatched = [];
         if (wantPick.length) {
           // 队列也要按平台取，否则序号对不上（Ins 的第 2 条不是 TikTok 的第 2 条）
-          const queue = scanUnpublished({ outputDir: outDir, today, onlyToday: false, maxCount: 0, platform: pubPlatform }).pending || [];
+          const queue = scanUnpublished({ outputDir: outDir, today, onlyToday: false, maxCount: 0, platform: pubPlatform, env: pubEnvId }).pending || [];
           const res = resolvePublishSelectors(wantPick, queue);
           if (!res.ok) {
             const cands = (res.candidates || []).map((c) => `第${c.n}条 ${c.key}《${c.title}》`).join('；');
@@ -4047,7 +5093,11 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
           const collectorW = createAccountCollector();
           const child = spawn(NODE_EXE, [scriptPath, '--only', envName, '--minutes', String(minutes)], {
             windowsHide: true,
-            env: { ...process.env, XNOWPOST_DATA_DIR: DATA_DIR },
+            // 主进程在这轮结束时自己写「已完成任务」记录（下面 child.on('exit') 里的
+            // writeManualRunRecord），所以告诉脚本别再写第二条 —— tk-warmup.mjs 会看这个
+            // 标记（src/scheduled-run.js#shouldWriteOwnRunRecord）。没有它时助手叫的
+            // TikTok 养号会双写：一条「助手养号 · tiktok」+ 一条「养号 TK 1 个号（命令行）」。
+            env: { ...process.env, XNOWPOST_DATA_DIR: DATA_DIR, XNOWPOST_PARENT_RECORDS_RUN: '1' },
           });
           const pump = (stream, level) => {
             stream?.setEncoding?.('utf8');
@@ -4104,8 +5154,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       : Number(config.deepseekMaxTokens) || 4096;
     const axios = (await import('axios')).default;
     const started = Date.now();
+    // AI 助手也走用户配的端点：否则换了供应商，助手还在打官方（2026-12-22）
+    const assistBase = (config.deepseekBaseUrl || process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
     const r = await axios.post(
-      'https://api.deepseek.com/chat/completions',
+      `${assistBase}/chat/completions`,
       {
         model,
         messages,
@@ -4151,7 +5203,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       if (snap && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('assistant:update', withUndo(snap));
       }
-      addLog('info', `🤖 AI 助手自动回报：${body.slice(0, 60)}`);
+      // 2026-12-21 实战：这里原来对整段 body 裸切 60 字，多行错误（如发布失败的原因）会被拦腰截断，
+      // 界面上只剩「失败：am_0153: publishOn」这种半句，事后根本查不出根因。只取首行、且标明截断。
+      const oneLine = body.split('\n')[0].trim();
+      addLog('info', `🤖 AI 助手自动回报：${oneLine.length > 60 ? `${oneLine.slice(0, 60)}…` : oneLine}`);
     } catch (e) {
       addLog('warning', `AI 助手自动回报失败：${e.message}`);
     }
@@ -4278,7 +5333,25 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
   /** 每个响应都捎上"现在能撤销什么"（界面据此显示「撤销」按钮） */
   const withUndo = (r) => ({ ...(r || {}), undo: listUndoable(undoStack) });
 
-  handle('assistant:send', async (_event, text) => withUndo(await ensureAssistantSession().send(text)));
+	handle('assistant:send', async (_event, text) => withUndo(await ensureAssistantSession().send(text)));
+
+	/**
+	 * AI 助手的可改配置（2026-12-17）：系统提示词 + 10 条示例提问。
+	 * 以前这两样写死在 electron/lib/assistant-tools.js 和 Assistant.vue 里，
+	 * 用户想调助手「怎么说话、按什么口径办事」只能找我改代码。
+	 */
+	handle('assistantConfig:get', () => readAssistantConfig());
+
+	handle('assistantConfig:save', (_event, raw) => {
+		try {
+			const saved = writeAssistantConfig(raw);
+			addLog('success', 'AI 助手配置已保存');
+			return { ok: true, saved };
+		} catch (e) {
+			addLog('error', '保存 AI 助手配置失败: ' + e.message);
+			return { ok: false, message: e.message };
+		}
+	});
   handle('assistant:answer', async (_event, approvals) => withUndo(await ensureAssistantSession().answer(approvals)));
   handle('assistant:state', () => withUndo(ensureAssistantSession().snapshot()));
   handle('assistant:undo', async (_event, id) => withUndo(await assistantUndo(id)));
@@ -4577,12 +5650,104 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       : path.join(ROOT, 'scripts', 'tk-profile-edit.mjs');
   const profilesFile = () => path.join(DATA_DIR, 'data', 'account-profiles.json');
   const avatarFile = (env) => path.join(DATA_DIR, 'data', 'avatars', `${env}.jpg`);
+  /**
+   * 头像实际路径（2026-12-07 修：5 个号没头像）。
+   *
+   * 病根：`account-profiles.json` 的 `avatarFile` 存的是**运行期绝对路径快照**。
+   * 数据目录从 `%APPDATA%\xnowpost` 搬到 `C:\XNOWPost-data` 之后，老记录还指着
+   * 旧目录（TK02/05/07/09/10/TK11），文件其实早在新的 `data/avatars/` 下。
+   *
+   * 原来两处都无条件信 `info.avatarFile`：
+   *   · `hasAvatar: !!info.avatarFile && fs.existsSync(...)` → false → 前端
+   *     `src/renderer/views/Accounts.vue:1341` 的 `if (!r.hasAvatar) continue`
+   *     直接跳过 → 显示字母占位（界面上就是「没头像」，且不报错）
+   *   · `accounts:avatar` 里 `(info && info.avatarFile) || avatarFile(env)`
+   *     → 记录有值就永远走旧路径
+   *
+   * 现在的口径（三层，按顺序）：
+   *   1. 记录是绝对路径且**真的存在** → 用它（兼容历史数据）
+   *   2. 记录是**纯文件名**（新写法，如 `TK02.jpg`）→ 拼当前数据目录
+   *   3. 其它（空/死路径）→ 回落当前数据目录的标准路径
+   *
+   * 新写入统一存纯文件名（见 `scripts/tk-profile-sync.mjs` 等三处），
+   * 这样数据目录再搬也不会断。
+   */
+  const resolveAvatarFile = (env, info) => {
+    const recorded = info && info.avatarFile;
+    if (recorded) {
+      if (path.isAbsolute(recorded)) {
+        if (fs.existsSync(recorded)) return recorded;
+      } else {
+        // 纯文件名：永远以「当前」数据目录为准
+        const byName = path.join(DATA_DIR, 'data', 'avatars', recorded);
+        if (fs.existsSync(byName)) return byName;
+      }
+    }
+    return avatarFile(env);
+  };
   const readProfiles = () => {
     try {
       return JSON.parse(fs.readFileSync(profilesFile(), 'utf8')) || {};
     } catch (_) {
       return {};
     }
+  };
+  /**
+   * 全库去重口径（2026-12-17）：生成资料要躲开的不是「本批这几个号」，
+   * 而是 `data/account-profiles.json` 里**所有**账号已经用过的名字 / 用户名 / 签名。
+   * 例外：本批自己的旧值不算 —— 否则自己的旧名字会把自己那格判成冲突，格子永远补不上。
+   *
+   * 字段名照抓资料脚本写的那份来：昵称是 `nickname`（`name` 只是历史别名，一起收）。
+   */
+  const collectProfileExclude = (slots = []) => {
+    const own = new Set(
+      (Array.isArray(slots) ? slots : [])
+        .map((s) => String(s?.env || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    // sentences：把全库签名的句子切出来一起排除。
+    // 只看整条指纹不够 —— 旧签名和新签名常常共用一句、其余不同，指纹算两条，人一眼就看穿。
+    const out = { names: [], usernames: [], bios: [], sentences: [] };
+    let all = {};
+    try {
+      all = readProfiles();
+    } catch (_) {
+      all = {};
+    }
+    for (const [env, info] of Object.entries(all || {})) {
+      if (!info || typeof info !== 'object') continue;
+      if (own.has(String(env).trim().toUpperCase())) continue;
+      for (const v of [info.nickname, info.name]) {
+        const t = String(v || '').trim();
+        if (t) out.names.push(t);
+      }
+      // usernameSuspect = 从别的环境抄来的脏名，同样不许在全库再出现一次
+      for (const v of [info.username, info.usernameSuspect]) {
+        const t = String(v || '').trim();
+        if (t) out.usernames.push(t);
+      }
+      const bio = String(info.bio || '').trim();
+      if (bio) {
+        out.bios.push(bio);
+        for (const s of bioSentences(bio)) out.sentences.push(s);
+      }
+    }
+    return out;
+  };
+  /** 头像内容哈希：本地出图时用来避开全库已经用过的那几张脸 */
+  const collectAvatarShas = () => {
+    const out = new Set();
+    let all = {};
+    try {
+      all = readProfiles();
+    } catch (_) {
+      all = {};
+    }
+    for (const info of Object.values(all || {})) {
+      const sha = String((info && info.avatarSha) || '').trim();
+      if (sha) out.add(sha);
+    }
+    return [...out];
   };
   // 收件箱 / 截图 / 备份 / 报告的位置。
   // **收件箱（账号 txt）放安装目录下**：`<安装目录>\import\accounts`
@@ -4655,6 +5820,188 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       return {};
     }
   };
+  __readAccountsStateForSelfcheck = readAccountsState;
+  __writeAccountsStateForSelfcheck = writeAccountsState;
+  /**
+   * 导入台账（2026-12-14，老板：「你也要对每次导入的或者粘贴的账号按时间做记录，方便溯源」）。
+   *
+   * 为什么另起一个文件而不是塞进 env-accounts.json：
+   *   env-accounts.json 是**当前状态**（一个号一个坑，重复导入只覆盖），
+   *   而老板要的是**历史流水**（哪天、从哪来、哪几个号、跳过了谁）。
+   *   两件事混在一个文件里，删号/改密码都会把历史冲掉。
+   *
+   * 只存指纹不存明文：密码已经在 env-accounts.json 里有一份，
+   * 台账再抄一份等于多一个泄漏面。`sha` 是整段原文的哈希前 12 位 ——
+   * 同一段文本粘两次能对上是同一次，但反推不出密码。
+   */
+  /**
+ * `account-meta.json` 一次性归一（启动时跑，幂等）。
+ * 详见调用处注释：短名键 → 全名键，串号的错误昵称丢掉。
+ */
+function migrateAccountMeta() {
+  const metaPath = path.join(DATA_DIR, 'data', 'account-meta.json');
+  if (!fs.existsSync(metaPath)) return;
+  const meta = fs.readJsonSync(metaPath);
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return;
+  const state = readAccountsState();
+  const out = {};
+  let renamed = 0;
+  let dropped = 0;
+  for (const [k, v] of Object.entries(meta)) {
+    const nk = /^[A-Za-z]/.test(String(k)) ? String(k).toUpperCase() : `TK${String(k).padStart(2, '0')}`;
+    if (nk !== k) renamed += 1;
+    const truth = String((state[nk] && state[nk].username) || '').replace(/^@/, '').trim();
+    const got = String((v && v.username) || '').replace(/^@/, '').trim();
+    // 账号库里有真名、meta 里记的却是另一个名字 → 这是串号的残留，丢掉让下次采集重写
+    if (truth && got && truth.toLowerCase() !== got.toLowerCase()) {
+      dropped += 1;
+      continue;
+    }
+    if (!out[nk]) out[nk] = v;
+  }
+  if (!renamed && !dropped) return;
+  fs.writeJsonSync(`${metaPath}.bak-${Date.now()}`, meta, { spaces: 2 });
+  fs.writeJsonSync(metaPath, out, { spaces: 2 });
+  console.log(`[account-meta] 归一完成：改键 ${renamed} 条、丢掉串号昵称 ${dropped} 条（原文件已备份 .bak-<时间戳>）`);
+}
+
+const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl');
+  const appendImportLog = (entry) => {
+    try {
+      const f = importLogFile();
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.appendFileSync(f, `${JSON.stringify(entry)}\n`, 'utf8');
+    } catch (e) {
+      // 台账写失败不能拖垮导入本身 —— 号已经进库了，少一行流水比丢号轻
+      console.warn('[导入台账] 写失败：', e && e.message);
+    }
+  };
+  const readImportLog = (limit = 200) => {
+    try {
+      const f = importLogFile();
+      if (!fs.existsSync(f)) return [];
+      const rows = fs
+        .readFileSync(f, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch (_) {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      return rows.slice(-Math.max(1, Math.min(2000, limit))).reverse();
+    } catch (_) {
+      return [];
+    }
+  };
+  /**
+   * 历史补录（2026-12-14）：台账是新加的，之前 51 个号的来龙去脉只在
+   * env-accounts.json 每个号的 `at` 字段里躺着。老板要「方便溯源」，
+   * 光有从今往后的流水不够 —— 第一次点「导入记录」时按 `at` 的日期分组反推一遍。
+   * 明确标 `source: 'backfill'`：这是推断出来的批次，不是当时的真实导入动作。
+   */
+  const backfillImportLog = () => {
+    const state = readAccountsState();
+    const byDay = new Map();
+    for (const [env, v] of Object.entries(state)) {
+      // 2026-12-14 自查补：Instagram 账号（INS01/INS02）的字段叫 `updatedAt` 不是 `at`，
+      // 只认 `at` 会把它们整条漏掉（49 个号只补出 47 个）。两个都认。
+      const at = String((v && (v.at || v.updatedAt)) || '').trim();
+      if (!at) continue;
+      /**
+       * 复审 C：按 **UTC+8 的日期**分组，不是按 UTC 日期。
+       * env-accounts 的 `at` 是 toISOString()（UTC），直接 slice(0,10) 会把本地
+       * 00:00–07:59 导入的号算到前一天（老板半夜 1 点那批会被记成「昨天」）。
+       * 台账的 atLocal 也是按 +8 写的，这里统一口径。
+       */
+      const ms = Date.parse(at);
+      const day = Number.isFinite(ms) ? new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10) : at.slice(0, 10);
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push({ env, username: (v && v.username) || '', at });
+    }
+    const out = [];
+    for (const [day, items] of [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1))) {
+      items.sort((a, b) => (a.at < b.at ? -1 : 1));
+      // 平台按环境名前缀推：TK=抖音/TikTok、INS=Instagram、YT=YouTube
+      const platOf = (e) => (/^INS/.test(e) ? 'instagram' : /^YT/.test(e) ? 'youtube' : 'tiktok');
+      for (const plat of ['tiktok', 'instagram', 'youtube']) {
+        const grp = items.filter((x) => platOf(x.env) === plat);
+        if (!grp.length) continue;
+        out.push({
+          at: grp[grp.length - 1].at,
+          atLocal: '',
+          source: 'backfill',
+          platform: plat,
+          count: grp.length,
+          rawLines: 0,
+          sha: '',
+          rows: grp.map((x) => ({ env: x.env, username: x.username, isNew: false })),
+          skipped: [],
+          backfill: true,
+          note: '从 env-accounts.json 的账号时间戳反推（这一批当时的导入动作没有记录）',
+        });
+      }
+    }
+    return out;
+  };
+  handle('accounts:importLog', async (_e, opts = {}) => {
+    try {
+      // 顺手做一次 account-meta 归一（幂等）。放在这里是因为 `migrateAccountMeta`
+      // 定义在本函数体内、和这个 handler 同一个作用域，调得到；放 whenReady 里会 not defined。
+      try { migrateAccountMeta(); } catch (_) {}
+      const limit = Number((opts && opts.limit) || 200);
+      let rows = readImportLog(limit);
+      let backfilled = false;
+      if (!rows.length) {
+        rows = backfillImportLog();
+        backfilled = rows.length > 0;
+        /**
+         * 复审 B+H：推断出来的历史必须落盘。
+         * 不落盘有三个后果：①每次点开都重算一遍 ②界面每次都弹「这是推断的」并抢开抽屉（骚扰）
+         * ③第一次真实导入之后台账里只剩新流水，51 个老号的来龙去脉再也看不到了。
+         * 写回时转成正序（内存里是「新→旧」给界面看的，文件里按时间顺序排才好翻）。
+         */
+        if (backfilled) {
+          try {
+            const f = importLogFile();
+            fs.mkdirSync(path.dirname(f), { recursive: true });
+            fs.appendFileSync(f, `${[...rows].reverse().map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+          } catch (e2) {
+            console.warn('[导入台账] 历史补录落盘失败：', e2 && e2.message);
+          }
+        }
+      }
+      /**
+       * 2026-12-14 老板要「导入记录里能看完整信息，账号密码这些单独点击复制」。
+       *
+       * 台账本身只留指纹不存明文（理由见 appendImportLog 注释），所以完整信息**每次现查**：
+       * 按 env 从 env-accounts.json 取当前的账号/密码/2FA/邮箱，挂在每一行的 rows 上。
+       * 这样台账是流水、账号库是当前值，两边不会互相污染 —— 老板改了密码，这里显示的也是新的。
+       */
+      try {
+        const state = readAccountsState();
+        for (const r of rows) {
+          for (const one of (r.rows || [])) {
+            const v = (state && state[one.env]) || {};
+            one.platform = String(v.platform || r.platform || '');
+            one.account = String(v.username || '');       // 账号库现在的用户名
+            one.password = String(v.password || '');
+            one.totpSecret = String(v.totpSecret || '');
+            one.email = String(v.email || '');
+            one.alive = !!v.username;                      // 号还在不在库里（删了就是 false）
+          }
+        }
+      } catch (e3) {
+        console.warn('[导入台账] 补全账号明细失败：', e3 && e3.message);
+      }
+      return { ok: true, rows, file: importLogFile(), backfilled };
+    } catch (e) {
+      return { ok: false, message: String((e && e.message) || e), rows: [] };
+    }
+  });
   let loginChild = null;
   let syncChild = null;
   let editChild = null;
@@ -4683,27 +6030,196 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
   });
 
+  /**
+   * 把「只在内核里、还没进配置」的环境补进 `user.json.accounts`。
+   *
+   * 2026-12-09：定时页的账号选择器只读 `user.json.accounts`，而 `accounts:list`
+   * 返回的是「配置 ∪ 内核环境」—— 界面账号页能看到 22 个号，定时页只能选 16 个，
+   * 另外 6 个（TK01/TK03/TK04/TK06/TK08/TK15）根本没有勾选框。
+   * 老板手动补配置才把 22 个发出去，这是软件该自己做的事。
+   *
+   * 名字 → 环境号的约定（和现有配置一致）：`01` → `TK01`，`INS01`/`YT01` 原样。
+   * username 从 `data/account-profiles.json` 取（那是抓资料时存下的），取不到就留空 ——
+   * 发布链路按 `name` 找条目（`src/index.js:872`），只要求 `bitEnvId` 非空。
+   */
+  handle('accounts:ensure', async (_e, payload = {}) => {
+    const wantNames = (Array.isArray(payload && payload.names) ? payload.names : [])
+      .map((s) => String(s == null ? '' : s).trim())
+      .filter(Boolean);
+    if (!wantNames.length) return { ok: true, added: [], existing: [] };
+    /** name → 环境号。`01` → `TK01`；字母开头的一律原样大写（INS01 / YT01 / 以后的新平台都走这条）。 */
+    const envOf = (name) => {
+      if (/^\d+$/.test(name)) return `TK${String(name).padStart(2, '0')}`;
+      if (/^[A-Za-z]/.test(name)) return name.toUpperCase();
+      return '';
+    };
+    try {
+      const cfg = loadConfig();
+      const list = Array.isArray(cfg.accounts) ? cfg.accounts.slice() : [];
+      const haveName = new Set(list.map((a) => String((a && a.name) || '')));
+      /**
+       * 环境维度也要判重：`01` 和 `TK01` 会推出同一个 env，只按 name 判重会造出两条
+       * 指向同一个浏览器的账号（一个号被排两次班 = 同一轮发两条）。
+       */
+      const haveEnv = new Set(
+        list.map((a) => String((a && (a.bitEnvId || a.browserEnv)) || '').toUpperCase()).filter(Boolean),
+      );
+      let profiles = {};
+      try { profiles = readProfiles() || {}; } catch (_) { profiles = {}; }
+      const added = [];
+      const existing = [];
+      for (const name of wantNames) {
+        if (haveName.has(name)) { existing.push(name); continue; }
+        const env = envOf(name);
+        if (!env) continue;
+        if (haveEnv.has(env)) { existing.push(name); continue; }
+        const platform = env.startsWith('INS') ? 'instagram' : (env.startsWith('YT') ? 'youtube' : 'tiktok');
+        const prof = profiles[env] || {};
+        list.push({
+          name,
+          platform,
+          bitEnvId: env,
+          username: String(prof.username || ''),
+          browserEnv: env,
+          // 不猜地区：profiles 里没有就留空，猜错地区会影响发布时段/语言
+          region: String(prof.region || '').toLowerCase(),
+          email: '',
+        });
+        haveName.add(name);
+        haveEnv.add(env);
+        added.push(name);
+      }
+      if (!added.length) return { ok: true, added, existing };
+      await saveConfig({ accounts: list });
+      return { ok: true, added, existing };
+    } catch (e) {
+      // 写盘失败要让界面看得见，不能静默当成功
+      return { ok: false, message: String((e && e.message) || e), added: [], existing: [] };
+    }
+  });
+
+  /**
+   * 孤儿槽位清理（2026-12-14）。
+   *
+   * ⚠️ 判据必须是「账号页的真实环境全集」，**不能**拿 `env-accounts.json` 的键当全集 ——
+   * 那个文件只是「凭据记录」，INS04/INS06/YT01 这类号本来就没有凭据行，
+   * 用它会把我方活号的 SK5 当孤儿删掉（2026-12-14 第一版就这么错了，生产数据删过一轮已还原）。
+   * 全集 = `cfg.accounts` + 内核 `/profiles` + 磁盘环境目录，即 `accounts:list` 里的 `envs`。
+   *
+   * 正常删除走 `accounts:remove` 第 ⑧ 步会自己摘 slot；这里兜历史遗留（手改过文件、老版本删号不摘台账）。
+   * 幂等：没孤儿一个字节都不写。全集为空时直接不删（读不到环境 ≠ 环境都没了）。
+   */
+  let lastProxyPruneAt = 0;
+  function pruneOrphanProxySlots(liveEnvs) {
+    try {
+      const live = new Set((liveEnvs || []).map((x) => String(x).toUpperCase()));
+      if (!live.size) return { removed: [] };
+      const ticket = proxyEngine.readAssign(DATA_DIR);
+      const slots = Array.isArray(ticket.slots) ? ticket.slots : [];
+      const dead = slots.filter((s) => s && s.env && !live.has(String(s.env).toUpperCase()));
+      if (!dead.length) return { removed: [] };
+      proxyEngine.saveAssign(DATA_DIR, {
+        slots: slots.filter((s) => s && s.env && live.has(String(s.env).toUpperCase())),
+      });
+      const names = dead.map((s) => String(s.env));
+      console.warn(`[代理台账] 清掉没有对应环境名的槽位 ${names.length} 条：${names.join('、')}（节点已回到闲置池）`);
+      return { removed: names };
+    } catch (e) {
+      console.warn('[代理台账] 清理孤儿槽位失败（不影响账号页）：', e && e.message);
+      return { removed: [] };
+    }
+  }
+
   handle('accounts:list', async () => {
     const cfg = loadConfig();
     const base = String(cfg.foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
     const state = readAccountsState();
     const profileMap2 = readProfiles();
+    /**
+     * 诊断快照节流写：这文件只在「界面显示 0 个环境」时人工看，
+     * 原来每轮轮询都同步写一次盘，白占主进程 UI 线程（点击卡顿的同一条线程）。
+     * 成功/失败状态一变就强制写，避免文件里留着过期结论。
+     */
+    const writeAccountsDebug = (payload) => {
+      const changed = accountsDebugLastOk !== payload.ok;
+      const now = Date.now();
+      if (!changed && accountsDebugLastAt && now - accountsDebugLastAt < ACCOUNTS_DEBUG_MIN_MS) return;
+      accountsDebugLastAt = now;
+      accountsDebugLastOk = payload.ok;
+      try {
+        fs.ensureDirSync(path.join(DATA_DIR, 'data'));
+        fs.writeFileSync(
+          path.join(DATA_DIR, 'data', '_accounts-debug.json'),
+          JSON.stringify(payload, null, 2),
+        );
+      } catch (_) {
+        /* 诊断文件写不进去不影响功能 */
+      }
+    };
     try {
       const axios = (await import('axios')).default;
-      const [p, b] = await Promise.all([
-        axios.get(`${base}/profiles`, { timeout: 10000 }),
-        axios.get(`${base}/browser`, { timeout: 8000 }).catch(() => ({ data: { running: [] } })),
-      ]);
-      const running = new Set((b.data && b.data.running) || []);
+      // 内核半死时 /profiles 能挂满整条 timeout；先 300ms 探活，
+      // 探不到就当内核不在，直接走下面的 catch 返回「浏览器内核未运行」，
+      // 不再让这条 IPC 把 UI 线程占住 10 秒。
+      let kernelAlive = true;
+      try {
+        await fetch(`${base}/browser`, { signal: AbortSignal.timeout(300) });
+      } catch (_) {
+        kernelAlive = false;
+      }
+      /**
+       * 内核没开**不再整页判失败**（2026-12-13）：
+       * 原来这里直接 throw → `{ok:false, list:[]}`，账号页一片空白，
+       * 连 `user.json.accounts` 里存着的号都看不见，更别说勾选和改资料。
+       * 老板只是没点「启动内核」，配置里的号是本地文件，本来就读得到。
+       * 现在退回「只看配置里的号」：资料三栏空着，界面标一句「内核没开」。
+       */
       const profileMap = new Map();
-      for (const x of p.data?.profiles || []) profileMap.set(x.name, x);
+      const running = new Set();
+      if (kernelAlive) {
+        const [p, b] = await Promise.all([
+          axios.get(`${base}/profiles`, { timeout: 1500 }),
+          axios.get(`${base}/browser`, { timeout: 1000 }).catch(() => ({ data: { running: [] } })),
+        ]);
+        for (const n of (b.data && b.data.running) || []) running.add(n);
+        for (const x of p.data?.profiles || []) profileMap.set(x.name, x);
+      }
 
       const cfgAccounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
       const envSet = new Set([
         ...cfgAccounts.map((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase()).filter(Boolean),
         ...profileMap.keys(),
       ]);
+      /**
+       * 内核没开时补扫磁盘（2026-12-13）：环境名原本只有两个来源 —— `user.json.accounts`
+       * 和内核 `/profiles`。可老板的号是 FoxApi 建在 `FOX_DATA_DIR()/<环境名>/` 下的，
+       * 多数根本没进 `user.json`；内核一关，这些号就全从界面上消失，看起来像「号丢了」。
+       * 这里把真正像环境目录的子目录也认成环境（判据：有 cookie 库或 Chromium 的 Local State），
+       * 其它子目录（logs / profiles / inbox）不会误进来。
+       */
+      if (!kernelAlive) {
+        try {
+          const foxRoot = FOX_DATA_DIR();
+          for (const name of fs.readdirSync(foxRoot)) {
+            const p = path.join(foxRoot, name);
+            try {
+              if (!fs.statSync(p).isDirectory()) continue;
+            } catch (_) { continue; }
+            if (
+              fs.existsSync(path.join(p, 'cookies.sqlite'))
+              || fs.existsSync(path.join(p, 'Local State'))
+            ) {
+              envSet.add(name.toUpperCase());
+            }
+          }
+        } catch (_) { /* 目录不存在就当这台机器没装过号 */ }
+      }
       const envs = [...envSet].sort();
+      // 顺手清一次孤儿槽位（5 分钟节流）。全集就是上面这个 envs —— 账号页看得见的环境名。
+      if (Date.now() - lastProxyPruneAt > 5 * 60 * 1000) {
+        lastProxyPruneAt = Date.now();
+        pruneOrphanProxySlots(envs);
+      }
       /**
        * 出口 IP（2026-11-30）：账号页原来显示 `本地 1103`，用户看不出「这个号从哪个 IP 出去」。
        * 台账一条 slot = { env, port, nodeIndex }，nodeIndex 指到 proxy-nodes.json 的某一条，
@@ -4719,15 +6235,7 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       // 诊断快照：界面显示「0 个环境」时先看这个文件，能立刻分清是主进程没拿到
       // 浏览器内核数据、还是渲染层没拿到 IPC 结果。
       const debug = { base, profiles: profileMap.size, cfgAccounts: cfgAccounts.length, envs: envs.length };
-      try {
-        fs.ensureDirSync(path.join(DATA_DIR, 'data'));
-        fs.writeFileSync(
-          path.join(DATA_DIR, 'data', '_accounts-debug.json'),
-          JSON.stringify({ at: new Date().toISOString(), ok: true, ...debug }, null, 2),
-        );
-      } catch (_) {
-        /* 诊断文件写不进去不影响功能 */
-      }
+      writeAccountsDebug({ at: new Date().toISOString(), ok: true, ...debug });
 
       // 登录态直接读环境的 cookie 库（毫秒级）。
       // 不要用 GET /profiles/{env}/cookies 来判断：那个接口每调用一次约 4 秒
@@ -4751,15 +6259,46 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         const dir = prof.data_dir || path.join(FOX_DATA_DIR(), env);
         const dbFile = path.join(dir, 'cookies.sqlite');
         const out = { cookies: 0, loggedIn: null, lastActive: '', note: '' };
+        /**
+         * 2026-12-09 老板口径「账号 上次在线时间需要显示」：
+         * 原来 lastActive 只取 cookies.sqlite 的 mtime —— 这个库只在**写 cookie**时才变
+         * （纯浏览、只看不发的那一轮，养号跑完了时间还停在几天前），而且没有库的环境直接空着。
+         * 环境目录本身的 mtime 在浏览器跑起来就会变（临时文件、缓存目录增删），
+         * 两个都取，谁晚算谁，才是「这个环境上次被打开」的时间。
+         */
+        let lastActiveMs = 0;
+        try {
+          const dstat = fs.statSync(dir);
+          lastActiveMs = Number(dstat.mtimeMs) || 0;
+        } catch (_) {
+          /* 目录都读不到就算了 */
+        }
+        let mtimeMs = 0;
+        if (fs.existsSync(dbFile)) {
+          try {
+            const stat = fs.statSync(dbFile);
+            const dbMs = Number(stat.mtimeMs) || 0;
+            if (dbMs > lastActiveMs) lastActiveMs = dbMs;
+            mtimeMs = dbMs;
+          } catch (_) {
+            /* 忽略 */
+          }
+        }
+        if (lastActiveMs > 0) out.lastActive = new Date(lastActiveMs).toISOString();
         if (!fs.existsSync(dbFile)) {
           out.note = '没有 cookie 库';
           return out;
         }
-        try {
-          const stat = fs.statSync(dbFile);
-          out.lastActive = stat.mtime.toISOString();
-        } catch (_) {
-          /* 忽略 */
+        /**
+         * mtime 未变就直接用上次结果，不再开库。
+         * 原来每轮轮询对 N 个环境各 `new DatabaseSync` + 同步查询一次，
+         * 全落在主进程 UI 线程上 —— 点击后要等的 chunk 就排在它后面。
+         * 缓存键带上平台：同一个库对不同平台判出的登录态不同。
+         */
+        const cacheKey = `${dbFile}|${String(platform).toLowerCase()}`;
+        const cached = cookieStateCache.get(cacheKey);
+        if (cached && mtimeMs > 0 && cached.mtimeMs === mtimeMs) {
+          return { ...cached.out, lastActive: out.lastActive || cached.out.lastActive };
         }
         if (!DatabaseSync) {
           out.note = 'cookie 库读不了';
@@ -4787,10 +6326,86 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
             db.close();
           }
         } catch (e) {
+          // 库被运行中的内核锁住：不写缓存，下一轮轮询要重试
           out.note = 'cookie 库被占用';
+          return out;
+        }
+        if (mtimeMs > 0) {
+          if (cookieStateCache.size > 512) cookieStateCache.clear(); // 环境目录换过时防止无限增长
+          cookieStateCache.set(cacheKey, { mtimeMs, out: { ...out } });
         }
         return out;
       };
+
+      /**
+       * 登录失败台账（2026-12-03 复审 C）。
+       *
+       * 背景：`scripts/tk-login-batch.mjs` 从 2026-12-02 起就在写 `data/login-failures.json`
+       * （密码错会明写「还剩 N 次机会」，所以按「失败几次 + 最后一次时间」做 24 小时冷却），
+       * 但**全仓没有任何地方读它** —— 界面和主进程 0 处引用。
+       * 结果：密码错、被判 challenge 的号，在账号页和「从没登过」长得一模一样，
+       * 用户第二天想问「昨天哪个号为什么没登上」只能翻日志。
+       *
+       * 这里只读一次文件挂到每条账号上，不新增 IPC 通道、不发网络请求。
+       */
+      const loginFailures = (() => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'data', 'login-failures.json'), 'utf8')) || {};
+        } catch (_) {
+          return {}; // 文件不存在 / JSON 坏了都当没有，不影响账号列表
+        }
+      })();
+      // 用户名为空就别拼 key：否则纯环境（platform 空）会和某个 TikTok 号重名，把别人的失败记录盖上来（独立复审 L1）
+      const failKeyOf = (platform, username) => {
+        const u = String(username || '').trim().toLowerCase();
+        if (!u) return null;
+        return String(platform || 'tiktok').toLowerCase() + ':' + u;
+      };
+
+      /**
+       * 同号重复绑定检测（2026-12-06，老板原话：「又是重复登陆了，会把我的账号全部有风险」）。
+       *
+       * 实测：@user-a 同时挂在 TK08（出口 198.51.100.206）和 TK17（出口 198.51.100.224），
+       * 两个环境各有一套 sessionid cookie、两条不同出口 IP。TikTok 把「同一账号在短时间内
+       * 从两个 IP / 两套设备登录」当异常信号：轻则强制重置密码（need-reset），重则封号。
+       * 这跟界面显示无关，是**会烧号**的。
+       *
+       * 这里只算「这个用户名还出现在哪些环境」，界面标红 + 拦住再次登录；
+       * **不自动删任何一个环境** —— 删环境不可逆（cookie / 资料 / 头像一起没），必须人来点头。
+       *
+       * ⚠️ 2026-12-09 修正（老板：「重复绑定 判断很有问题，明明没有重复」—— 查证属实）：
+       *   只看 username 会误报，因为 `scripts/tk-profile-sync.mjs` 在页面抓不到 @handle 时
+       *   会退回 config 里手填的用户名，而新建环境时 config 常常是从老环境复制过来的
+       *   （TK12/13/14 的 username 就是这么抄成了 TK04/01/03 的）。
+       *   判定键**必须带上注册时间**：同一个号无论在哪台环境登录，createTime 恒等；
+       *   真机数据 TK01=2024-06-12 / TK13=2024-07-07，脱敏邮箱一个 x***9 一个 i***1
+       *   —— 是两个不同的号。加了这个约束后误报消失，真重复照样报得出来。
+       *   createTime 缺失时按「同一批」处理（宁可提醒一句，也不放过真的烧号风险）。
+       */
+      const dupMap = buildDuplicateMap(
+        envs.map((e0) => {
+          const acc0 = cfgAccounts.find((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase() === e0) || {};
+          const st0 = state[e0] || {};
+          const info0 = profileMap2[e0] || {};
+          return {
+            env: e0,
+            username: String(info0.username || acc0.username || st0.username || '').trim(),
+            createTime: info0.createTime || '',
+            // 脱敏邮箱是第二判据：同号的脱敏结果必然完全一致（2026-12-10 复审要求补上）
+            email: info0.email || '',
+            // 平台是第三判据：跨平台撞名（TK49 / INS01 都是 demo_shared_handle）不是同号
+            platform: acc0.platform || st0.platform || info0.platform || '',
+          };
+        }),
+      );
+
+      /**
+       * 已登录却还挂着失败记录的键，收集起来统一清（2026-12-06）。
+       * 背景：老板截图里 @user-a 显示「运行中」+ 红色「need-reset ×1」同时存在。
+       * 根源是脚本成功时才会 `delete all[key]`，而**手动在窗口里登上的号**没人清 ——
+       * 台帐就永远是脏的，红字一直挂着，人会以为号还是坏的。
+       */
+      const staleFailKeys = [];
 
       const list = envs.map((env) => {
         const acc = cfgAccounts.find((a) => String(a.bitEnvId || a.browserEnv || '').toUpperCase() === env) || {};
@@ -4801,17 +6416,42 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
           env,
           // 平台：账号页 / 平台页都要按平台分组（2026-11-12 加 Ins 平台）
           // 老配置没有 platform 字段 → 按历史默认 tiktok；纯环境（没有对应账号配置）→ 空串 = 未绑定
-          platform: acc.platform || (acc.name ? 'tiktok' : ''),
+          platform: acc.platform || st.platform || (acc.name ? 'tiktok' : ''),
           accountName: acc.name || '',
           username: info.username || acc.username || st.username || '',
           nickname: info.nickname || '',
+          /**
+           * 简介（2026-12-20 修）：抓资料的脚本早就把它写进 `data/account-profiles.json`
+           * （`scripts/tk-profile-sync.mjs:406` 的 `bio`，空简介会归一成空串），
+           * 但列表这条一直没往外带 —— 「改资料」弹窗的简介框因此永远是空的，
+           * 看起来像这个号根本没写过简介（老板现场：TikTok 主页 4 行简介，弹窗一片空白）。
+           */
+          bio: info.bio || '',
+          /**
+           * 主页外链（2026-12-20）：Instagram 抓资料脚本写的是 `externalUrl`
+           * （`scripts/ins-profile-sync.mjs:541`），TikTok 侧暂时没有抓，这里一律兜空串。
+           * 只做「读出来给人看」，写入没做 —— Ins 网页端 Website 是灰的（只给手机 App），
+           * TikTok 要粉丝过千才有这一栏。
+           */
+          link: info.externalUrl || info.website || '',
           // 邮箱优先用本地导入的完整邮箱；TikTok 接口给的是 r***1@outlook.com 这种脱敏串
           email: st.email || acc.email || info.email || '',
           password: st.password || acc.password || '',
           emailPassword: st.emailPassword || acc.emailPassword || '',
           // 2FA 密钥也带上：凭据编辑弹窗要能读回（以前只有写没有读，弹窗一保存就会把它清空）
           totpSecret: st.totpSecret || '',
-          region: info.region || st.region || acc.region || '',
+          /**
+           * 地区（2026-12-06 修）：优先级必须是「凭据 > 抓资料 > 环境配置」。
+           *
+           * 原写法 info.region 打头 —— info 是 account-profiles.json（抓资料那张表），
+           * 里面的 region 是**抓资料那一刻把当时的填写值抄下来的快照**，不是权威。
+           * 老板 2026-12-06 的现场：凭据里已经是 gb（storeRegion 自动抓取 + 纠正，
+           * 还留了 regionCorrected=yy），但抓资料那张表是纠正之前抓的、记着 YY，
+           * 于是界面一直显示 YY，看起来像"没抓到/没纠正"。
+           * 凭据层 st.region 才是权威：它由 tiktok.com/setting 的 storeRegion 得到，
+           * 抓不到时保持手填值不动（不回退、不用出口 IP 覆盖）。
+           */
+          region: st.region || info.region || acc.region || '',
           followers: info.followers || '',
           following: info.following || '',
           likes: info.likes || '',
@@ -4825,23 +6465,61 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
           accountStateAt: info.accountStateAt || '',
           createTime: info.createTime || '',
           profileAt: info.fetchedAt || '',
+          // 改名冷却的起算时间（tk-profile-edit 成功后写进 account-profiles.json）：
+          // 界面靠它预判「这格写了也不会提交」（2026-12-19 复审 P1-9）
+          nameChangedAt: info.nameChangedAt || '',
+          usernameChangedAt: info.usernameChangedAt || '',
           // 头像缓存键用**内容哈希**优先：同名同 URL 但内容变了（或被平台换回）时界面必须重载
           avatarAt: info.avatarChangedAt || info.fetchedAt || '',
           avatarSha: info.avatarSha || '',
           avatarIntendedSha: info.avatarIntendedSha || '',
           avatarReverted: !!info.avatarReverted,
           avatarRevertedAt: info.avatarRevertedAt || '',
-          hasAvatar: !!info.avatarFile && fs.existsSync(info.avatarFile),
+          hasAvatar: fs.existsSync(resolveAvatarFile(env, info)),
           proxy: prof.proxy || '',
           // 台账里的出口 IP（没分配过是空串，界面退回显示本地端口）
           exitIp: accExitByEnv.get(env) || '',
-          exists: profileMap.has(env),
+          // 离线时 profileMap 是空的，直接用它判断会让**每个号**都标「环境不存在」——
+          // 号明明在磁盘上躺着，老板会以为环境被删了。这时按目录是否真的在来判断。
+          exists: profileMap.has(env) || (!kernelAlive && fs.existsSync(path.join(FOX_DATA_DIR(), env))),
           running: running.has(env),
           loggedIn: null,
           cookies: 0,
           lastActive: '',
           note: '',
+          /** 失败台账记录（2026-12-03 复审 C）：null = 没失败过；{n,at,last} = 失败次数/时间/最后卡在哪一步。 */
+          loginFail: null,
+          /**
+           * 同号重复绑定（2026-12-06）：这个用户名还挂在哪些**其它**环境上，空数组 = 没重复。
+           * 有值就必须拦登录 —— 一个号两套 cookie 两条出口 IP 是烧号的直接原因。
+           * 判定见 src/dup-account.js（键含注册时间，避免「配置里抄来的用户名」被当成真的同号）。
+           */
+          duplicateEnvs: dupMap.get(env) || [],
+          /** 凭据缺项（2026-12-03 复审 D）：['密码','2FA密钥','邮箱','邮箱密码'] 里缺哪几个。 */
+          missing: [],
         };
+        // 台账：banned 记满 999（脚本约定），其它按次数累加
+        const failKey = failKeyOf(item.platform, item.username);
+        const failRec = failKey ? loginFailures[failKey] : null;
+        if (failRec && failRec.n) {
+          item.loginFail = {
+            n: Number(failRec.n) || 1,
+            at: failRec.at || '',
+            last: String(failRec.last || ''),
+          };
+        }
+        // 凭据体检：导入时只校验了「有没有密码」，2FA / 邮箱密码 / 邮箱空着也一路绿灯，
+        // 等批量登录跑到一半才报「要验证 / 等邮箱码」，用户会以为是平台封号。
+        // 只对**有账号名**的环境做体检：纯环境（还没绑号）本来就什么都没有，
+        // 一律算 4 项缺会让「待处理」这个数全是空环境，用户点进去一个能修的都没有。
+        item.missing = !item.username
+          ? []
+          : [
+              !item.password ? '密码' : '',
+              !item.totpSecret ? '2FA密钥' : '',
+              !item.email ? '邮箱' : '',
+              !item.emailPassword ? '邮箱密码' : '',
+            ].filter(Boolean);
         if (!item.exists) {
           item.note = '环境不存在';
           return item;
@@ -4853,20 +6531,35 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         // 正在运行的环境 cookie 库被锁，但既然能跑就按已登录处理
         item.loggedIn = item.running ? true : ck.loggedIn;
         if (item.running && !item.cookies) item.note = '运行中';
+        /**
+         * 自愈：cookie 里已经有 sessionid（= 真的登上了），那条失败记录就是历史，不再挂着吓人。
+         * 不在这里清的话，老板会一直看到「运行中 + need-reset ×1」并存，
+         * 分不清号到底是好的还是坏的（2026-12-06 原话：「这个账号不是登陆成功了吗，怎么还有红色提示」）。
+         */
+        if (item.loggedIn === true && item.loginFail && failKey) {
+          item.loginFail = null;
+          staleFailKeys.push(failKey);
+        }
         return item;
       });
-      return { ok: true, base, list, inbox: accountDirs().inbox, debug };
+      // 把已登录号的陈旧失败记录真正从台账里删掉（只删这一批键，别动别人的）
+      if (staleFailKeys.length) {
+        try {
+          const failFile = path.join(DATA_DIR, 'data', 'login-failures.json');
+          if (fs.existsSync(failFile)) {
+            const all = JSON.parse(fs.readFileSync(failFile, 'utf8')) || {};
+            let changed = false;
+            for (const k of staleFailKeys) {
+              if (all[k]) { delete all[k]; changed = true; }
+            }
+            if (changed) fs.writeFileSync(failFile, JSON.stringify(all, null, 2), 'utf8');
+          }
+        } catch (_) { /* 台账写不进去不影响列表显示 */ }
+      }
+      return { ok: true, base, list, inbox: accountDirs().inbox, debug, offline: !kernelAlive };
     } catch (e) {
       const hint = e.code === 'ECONNREFUSED' ? '浏览器内核未运行' : e.message;
-      try {
-        fs.ensureDirSync(path.join(DATA_DIR, 'data'));
-        fs.writeFileSync(
-          path.join(DATA_DIR, 'data', '_accounts-debug.json'),
-          JSON.stringify({ at: new Date().toISOString(), ok: false, message: hint }, null, 2),
-        );
-      } catch (_) {
-        /* 忽略 */
-      }
+      writeAccountsDebug({ at: new Date().toISOString(), ok: false, message: hint });
       return { ok: false, message: hint, list: [] };
     }
   });
@@ -5052,6 +6745,31 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     return { ok: true, inbox: d.inbox };
   });
 
+  // 导出账号（2026-12-05）：视图层把编好的纯文本传上来，这里只负责选路径 + 落盘。
+  // 内容不在这边拼 —— 「哪些号、含不含密码」是视图层的口径，主进程再写一份迟早会不一致。
+  ipcMain.handle('accounts:exportText', async (_e, payload) => {
+    // 2026-12-05 修：main.js 里的 dialog 一直是函数内局部引入的（见 :1564 / :2232 / :5825），
+    // 顶层没有 dialog，这里直接用它 → ReferenceError: dialog is not defined（老板点保存报的错）。
+    const { dialog } = _require('electron');
+    try {
+      const text = String((payload && payload.text) || '');
+      if (!text.trim()) return { ok: false, message: '没有可导出的内容' };
+      const safe = String((payload && payload.defaultName) || 'xnow-账号').replace(/[\\/:*?"<>|\r\n]/g, '_');
+      const win = BrowserWindow.getFocusedWindow() || mainWindow;
+      const r = await dialog.showSaveDialog(win, {
+        title: '保存账号文件',
+        defaultPath: path.join(app.getPath('desktop'), `${safe}.txt`),
+        filters: [{ name: '文本文件', extensions: ['txt'] }],
+      });
+      if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+      fs.writeFileSync(r.filePath, text, 'utf8');
+      addLog('success', `📄 账号文件已导出：${r.filePath}`);
+      return { ok: true, file: r.filePath, bytes: Buffer.byteLength(text, 'utf8') };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
   // 备份账号文件：收件箱里的 txt/csv → 数据目录 + 一个 zip。
   // 收件箱按要求放在安装目录（好找），代价是**卸载/重装会跟着删掉**，所以给一个一键留底。
   ipcMain.handle('accounts:backupFiles', async () => {
@@ -5130,11 +6848,168 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       : path.join(ROOT, 'scripts', scriptName);
     if (!fs.existsSync(script)) return { ok: false, message: `找不到 ${loginPlat} 的登录脚本：${script}` };
     const args = [script];
+    let loginTargetsFile = '';   // 按勾选生成的临时账号文件（跑完删）
+    let skipNote = '';
+    let skippedEnvs = [];   // 勾选了但没凭据、被跳过的环境（要回传给界面，不能只写日志）
     // 扫码模式（opts.qr）：没有账号密码的号，靠手机 TikTok 扫二维码登录，不需要账号文件
     if (opts.qr) {
       args.push('--qr');
       if (opts.qrCount) args.push('--qr-count', String(opts.qrCount));
       if (opts.qrTimeout) args.push('--qr-timeout', String(opts.qrTimeout));
+    } else if (Array.isArray(opts.envs) && opts.envs.length) {
+      /**
+       * 2026-12-03 复审 F：批量登录终于能「只登勾选的号」。
+       *
+       * 以前：号源永远是「收件箱里最新那个 txt」（--auto），界面勾选框完全不参与，
+       * 已登录的还会被静默跳过 —— 这就是「界面 26 个环境、点批量登录只登了 22 个」的真相。
+       *
+       * 现在：界面勾了号 → 传 envs（环境名数组）→ 这里按环境从 env-accounts.json 取凭据，
+       * 写成一份临时账号文件交给脚本（脚本按用户名认回原环境，分配规则一个字没改）。
+       *
+       * 2026-12-03 复审（独立复审 H1）：**只对 TikTok 生效**。`ins-login-batch.mjs` 不按列位读，
+       * 而是「按内容猜字段、密码取剩余最长的一段」—— 实测把
+       * `user|pw|x@y.com|SuperLongEmailPass2026|SECRET|gb` 解析成 password=邮箱密码，
+       * 按那个脚本自己的注释「三次就把号锁了」。宁可拒绝，不拿号去试。
+       */
+      if (loginPlat !== 'tiktok') {
+        return {
+          ok: false,
+          message:
+            '按勾选批量登录目前只支持 TikTok：Instagram 的登录脚本是按内容猜字段的，' +
+            '用这份名单会把邮箱密码当成登录密码（可能锁号）。请把要登的号整理成账号文件，' +
+            '用「导入账号文件」之后再把顶部平台切到 Instagram 批量登录。',
+        };
+      }
+      const wantedEnvs = opts.envs.map((s) => String(s).trim().toUpperCase()).filter(Boolean);
+      const st = readAccountsState();
+      /**
+       * 环境名归一（独立复审 M2）：项目在 `src\account-env.js` 里早就写过
+       * 「配置里 TikTok 环境名是纯数字 01、状态文件里是 TK01」这个坑，这里必须复用同样的归一，
+       * 否则查询侧大写、文件键不变时取不到记录，用户会看到「界面明明有密码」却被跳过。
+       */
+      const recOf = (env) => {
+        if (st[env]) return st[env];
+        const mm = /^([A-Z]+)?(\d+)$/.exec(env);
+        if (!mm) return null;
+        const alt = `${mm[1] || 'TK'}${String(mm[2]).padStart(2, '0')}`;
+        return st[alt] || null;
+      };
+      /**
+       * 同号重复绑定拦截（2026-12-06，老板：「又是重复登陆了，会把我的账号全部有风险」）。
+       *
+       * 为什么必须在这一步拦：一个 TikTok 号同时挂在两个环境 = 两套 sessionid cookie、两条出口 IP，
+       * 平台看到的就是「同一账号在短时间内从两地登录」—— 这是风控最敏感的特征，
+       * 轻则强制重置密码（need-reset，TK08 就是这样），重则直接封号。
+       *
+       * 不提供强制绕过：这是账号安全问题，不是「确认一下就能过」的提示。
+       * 唯一出路是先删掉多余的那个环境，只保留一个。
+       *
+       * 2026-12-09 修：判定口径与账号页统一到 `src/dup-account.js`（键含注册时间）。
+       * 原来这里只看 `accounts-state.json` 的 username，跟账号页各算一套 ——
+       * 账号页显示正常、点登录却被拦，或者反过来，老板会以为是随机的。
+       */
+      {
+        let profAll = {};
+        try {
+          profAll = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'data', 'account-profiles.json'), 'utf8')) || {};
+        } catch (_) { /* 读不到就只按 state 判 */ }
+        /**
+         * 环境名归一化（2026-12-10 复审②）：state 里可能是 `01`、profiles 里是 `TK01`。
+         * 原来两边各用原样键建 map / 查 map，键形式不一致时**静默失效** ——
+         * 拦截等于不存在，而且不报错，比报错更难发现。
+         */
+        const normEnv = (e) => {
+          const s = String(e || '').trim().toUpperCase();
+          const m = /^([A-Z]+)?(\d+)$/.exec(s);
+          if (!m) return s;
+          return (m[1] || 'TK') + String(m[2]).padStart(2, '0');
+        };
+        const allEnvs = new Set([...Object.keys(st || {}), ...Object.keys(profAll || {})].map(normEnv));
+        const dupMap = buildDuplicateMap(
+          [...allEnvs].map((e) => {
+            const r = recOf(e) || {};
+            // profiles 的键可能是 `TK01` 也可能是 `01`，两种都试
+            const p = profAll[e] || profAll[e.replace(/^TK/, '')] || {};
+            return {
+              env: e,
+              username: String(p.username || r.username || '').trim(),
+              createTime: p.createTime || '',
+              email: p.email || '',
+              // 平台是第三判据：没有就由 dup-account.js 按环境名前缀推（TK→tiktok、INS→instagram）
+              platform: p.platform || '',
+            };
+          }),
+        );
+        const clashes = [];
+        for (const env of wantedEnvs) {
+          const key = normEnv(env);
+          const others = dupMap.get(key) || [];
+          if (!others.length) continue;
+          const r = recOf(key) || {};
+          const p = profAll[key] || profAll[key.replace(/^TK/, '')] || {};
+          const u = String(p.username || r.username || '').trim();
+          clashes.push(`${env} 的 @${u} 同时也绑在 ${others.join('、')}`);
+        }
+        if (clashes.length) {
+          return {
+            ok: false,
+            duplicate: clashes,
+            message:
+              '这几个号同时绑在两个环境上，登下去会变成「一个号两套 cookie、两条出口 IP」，' +
+              'TikTok 会判异常（轻则强制重置密码，重则封号）。先删掉多余的那个环境再登：\n  ' +
+              clashes.join('\n  '),
+          };
+        }
+      }
+      const lines = [];
+      const skipped = [];
+      for (const env of wantedEnvs) {
+        const rec = recOf(env) || {};
+        /**
+         * 2026-12-04 修：用户名空、只有邮箱+密码的号（「添加账号」时很多人只填邮箱）以前直接被跳过，
+         * 界面点了「登录」0 成功 0 失败，看着就像没反应。
+         * TikTok 登录页接受邮箱，所以用户名空时用邮箱当登录名 —— 脚本靠 byEmail 同样能认回这个环境。
+         */
+        const loginId = toHalfWidth(String(rec.username || rec.email || '').trim());
+        if (!loginId || !rec.password) { skipped.push(env); continue; }
+        // 列序必须是 `用户名|密码|邮箱|邮箱密码|2FA密钥|地区`：
+        // join 保留空段（空 2FA → `a|b|c|d||gb`），列位不会左移。
+        // ⚠️ 这里再归一一次全角：saveCredentials 只保证「以后存的」是半角，
+        // 文件里可能还留着 1.13.31 之前存进去的全角密码（TK13 就是这样），
+        // 不归一会一直拿错密码去撞，每撞一次都在消耗这个号的风控额度。
+        lines.push(
+          [
+            loginId,
+            toHalfWidth(rec.password),
+            toHalfWidth(rec.email || ''),
+            toHalfWidth(rec.emailPassword || ''),
+            toHalfWidth(rec.totpSecret || ''),
+            rec.region || '',
+          ].join('|'),
+        );
+      }
+      if (!lines.length) {
+        return {
+          ok: false,
+          message: `勾选的 ${wantedEnvs.length} 个环境里没有一个同时有账号和密码（没凭据：${skipped.join(' / ') || '无'}）`,
+        };
+      }
+      // 独立复审 H2：这份名单是**明文密码**，不能留在磁盘上。
+      // 跑前先清扫上次异常退出（spawn 失败 / 应用被杀）留下的残留，正常路径在下面 finally 里删。
+      try {
+        const ddir = path.join(DATA_DIR, 'data');
+        for (const f of fs.readdirSync(ddir)) {
+          if (/^_run-targets-.*\.txt$/.test(f)) {
+            try { fs.unlinkSync(path.join(ddir, f)); } catch (_) { /* 占用的留着下次清 */ }
+          }
+        }
+      } catch (_) { /* 目录读不了不影响主流程 */ }
+      loginTargetsFile = path.join(DATA_DIR, 'data', `_run-targets-${Date.now()}.txt`);
+      fs.ensureDirSync(path.dirname(loginTargetsFile));
+      fs.writeFileSync(loginTargetsFile, lines.join('\r\n'), 'utf8');
+      args.push('--file', loginTargetsFile);
+      skippedEnvs = skipped;
+      if (skipped.length) skipNote = `  跳过 ${skipped.length} 个没凭据的环境：${skipped.join(' / ')}`;
     } else if (opts.file) {
       args.push('--file', String(opts.file));
     } else {
@@ -5145,6 +7020,28 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     if (opts.only) args.push('--only', String(opts.only).toUpperCase());
     if (opts.gap) args.push('--gap', String(opts.gap));
     if (opts.captchaWait) args.push('--captcha-wait', String(opts.captchaWait));
+    /**
+     * 强制登录（2026-12-04 老板要求）。
+     * 脚本默认「同一个号连续失败 3 次 → 锁 24 小时」，界面上点「登录」会被静默跳过：
+     * 不打开浏览器、0 成功 0 失败，看着就像按钮没反应（TK18 2026-12-04 踩到）。
+     * 界面把按钮改成「强制登录」时才传 noCooldown → 这里加 --no-cooldown 绕过冷却。
+     * ⚠️ 只给 tk-login-batch.mjs 加：ins-login-batch.mjs 不认这个参数，传了会当成未知参数。
+     */
+    if (opts.noCooldown && loginPlat === 'tiktok') args.push('--no-cooldown');
+    /**
+     * 单号失败保留窗口（2026-12-06 老板确认的方案）：
+     * 「批量账号登陆时 超过次数就关闭，继续下一个，这个没问题。但是我单独启动 登陆 或者强制登陆时可以不用关，
+     *   说不定我可以手动密码找回，对不对」
+     *
+     * 对，按这个分：
+     *   · 只点了一个号（界面行尾「登录 / 强制登录」）→ 加 --keep-on-fail，
+     *     失败后浏览器窗口留在屏幕上，用户可以在里面点「Reset password」走邮箱验证码重置。
+     *   · 勾了多个号批量跑 → 不加，失败照旧关掉继续下一个，不留一堆窗口。
+     * ⚠️ 同 --no-cooldown，只给 tk-login-batch.mjs 加（ins-login-batch.mjs 不认）。
+     */
+    const wantCount = Array.isArray(opts.envs) ? opts.envs.filter(Boolean).length : 0;
+    const singleTarget = wantCount === 1 || (wantCount === 0 && !!opts.only);
+    if (singleTarget && loginPlat === 'tiktok') args.push('--keep-on-fail');
 
     const send = (type, text) => {
       try {
@@ -5153,7 +7050,15 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         /* 窗口已关 */
       }
     };
+    /**
+     * 2026-12-07 扫码加号不自动抓资料：
+     * 扫码模式下 `opts.envs` 是空的（环境由脚本自己新建），`opts.envs.length` 判据落空，
+     * 于是「✅ TK15 已登录」之后既不抓资料也不做后续动作。这里从子进程输出里认环境名。
+     */
+    const seenLoginEnvs = new Set();
+
     send('start', `启动登录：${args.slice(1).join(' ')}`);
+    if (skipNote) send('line', skipNote);
 
     const child = spawn(process.execPath, args, {
       cwd: app.isPackaged ? process.resourcesPath : ROOT,
@@ -5171,23 +7076,117 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         buf = lines.pop() || '';
         for (const line of lines) {
           const t = line.replace(/\r$/, '');
-          if (t.trim()) send('line', t);
+          if (t.trim()) {
+            send('line', t);
+            // 2026-12-07 扫码模式没有 opts.envs，从输出里认「✅ TK15 已登录：@xxx」攒名单
+            const m = /([A-Z]{2,6}\d+)\s+已登录/.exec(t);
+            if (m) seenLoginEnvs.add(m[1].toUpperCase());
+          }
         }
       });
     };
     pump(child.stdout);
     pump(child.stderr);
 
-    const code = await new Promise((resolve) => {
-      child.on('close', (c) => resolve(c ?? -1));
-      child.on('error', (e) => {
-        send('line', `进程启动失败：${e.message}`);
-        resolve(-1);
+    let code = -1;
+    try {
+      code = await new Promise((resolve) => {
+        child.on('close', (c) => resolve(c ?? -1));
+        child.on('error', (e) => {
+          send('line', `进程启动失败：${e.message}`);
+          resolve(-1);
+        });
       });
-    });
-    loginChild = null;
+    } finally {
+      // 独立复审 H2：不管正常结束、启动失败还是抛错，含**明文密码**的临时名单都必须删掉。
+      loginChild = null;
+      if (loginTargetsFile) {
+        try { fs.unlinkSync(loginTargetsFile); } catch (_) { /* 已删就忽略 */ }
+        loginTargetsFile = '';
+      }
+    }
+    /**
+     * 登录成功后**顺手把注册地对齐一次**（老板 2026-12-06：不要单独的「识别地区」按钮，一起抓就行；
+     * 后一句「如果用户预填的不对，以抓取的为准」—— 所以抓到就覆盖，不是只填空）。
+     * 真正干活的是 `backfillRegionForEnvs` —— 保存凭据、自检用的也是它，一处实现三处受益。
+     * 抓失败绝不影响「登录成功」这个结果。
+     */
+    /**
+     * 登录成功后**自动抓资料**（2026-12-06 老板：「账号登陆以后 第一时间抓全部数据，
+     * 然后养号一会 点赞 看视频什么的 是这样吗」）。
+     *
+     * 核对结果：养号那半是有的 —— 脚本内 `postLoginWarmup`，登录成功当场看视频 + 点赞 30 秒
+     * （`--post-warmup`，默认 30）。抓资料这半**没有**：以前只能手动点行尾「抓资料」，
+     * 所以老板看到的流程卡在「登录完就没动静了」。
+     *
+     * 这里补上，顺序和他说的一致：登录 → 抓资料 →（养号在脚本里已经做过了）。
+     * 放在「注册地对齐」之前：抓资料写的是 profile 快照，对齐写的是凭据，互不打架。
+     * 抓失败绝不影响「登录成功」这个结论，所以整段包在 try 里、逐个环境串行。
+     */
+    // 2026-12-07：扫码模式 opts.envs 为空 → 用 pump 里攒出来的「已登录」名单兜底
+    const autoSyncEnvs = (Array.isArray(opts.envs) && opts.envs.length)
+      ? opts.envs
+      : Array.from(seenLoginEnvs);
+    if (code === 0 && loginPlat === 'tiktok' && autoSyncEnvs.length) {
+      try {
+        const syncFile = syncScriptPath('tiktok');
+        if (fs.existsSync(syncFile)) {
+          send('line', `  📥 登录成功，接着自动抓资料（${autoSyncEnvs.length} 个，逐个跑）`);
+          for (const one of autoSyncEnvs) {
+            const target = String(one).toUpperCase();
+            send('line', `  ── 抓资料 ${target} ──`);
+            await new Promise((resolve) => {
+              let c;
+              try {
+                c = spawn(process.execPath, [syncFile, '--only', target, '--gap', '3'], {
+                  cwd: app.isPackaged ? process.resourcesPath : ROOT,
+                  env: envForLoginChild(),
+                  windowsHide: true,
+                });
+              } catch (e) {
+                send('line', `    ⚠️ 起不来：${String((e && e.message) || e)}`);
+                return resolve();
+              }
+              const pumpOut = (stream) => {
+                if (!stream) return;
+                stream.setEncoding('utf8');
+                stream.on('data', (d) => {
+                  for (const l of String(d).split('\n')) {
+                    const t = l.replace(/\r$/, '').trim();
+                    if (t) send('line', '    ' + t);
+                  }
+                });
+              };
+              pumpOut(c.stdout);
+              pumpOut(c.stderr);
+              c.on('close', () => resolve());
+              c.on('error', () => resolve());
+            });
+          }
+          send('line', '  ✅ 自动抓资料结束（抓不到的号不影响登录结果，可稍后手动点行尾「抓资料」补）');
+        }
+      } catch (e) {
+        send('line', `  （自动抓资料跳过：${String((e && e.message) || e)}）`);
+      }
+    }
+
+    if (code === 0 && loginPlat === 'tiktok') {
+      try {
+        const r = await backfillRegionForEnvs(opts.envs, (m) => send('line', m));
+        if (r.filled || r.corrected) {
+          send('line', `  ✅ 注册地已对齐：新填 ${r.filled} 个，纠正 ${r.corrected} 个`);
+        }
+      } catch (e) {
+        send('line', `  （注册地自动抓取跳过：${String((e && e.message) || e)}）`);
+      }
+    }
+
     send('done', String(code));
-    return { ok: code === 0, code };
+    // 独立复审 M1：有环境被跳过时必须让界面能说清「你勾的号没全登」，
+    // 不能只在抽屉日志里留一行，最后只显示「退出码 0」——
+    // 用户会以为全登上了（这是上一版最误导人的地方）。
+    if (skippedEnvs.length) send('line', `  本轮跳过 ${skippedEnvs.length} 个（没账号/没密码）：${skippedEnvs.join(' / ')}`);
+    return { ok: code === 0, code, skipped: skippedEnvs };
   });
 
   // 复制到系统剪贴板（渲染进程里 navigator.clipboard 在某些上下文不可靠，走主进程最稳）
@@ -5206,32 +7205,176 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
    * 只读文件、不登录 —— 界面上要显示并复制密码，就必须先把这些字段落盘。
    * 格式：用户名｜密码｜邮箱｜邮箱密码｜2FA密钥｜地区（兼容半角 | / 制表符 / 逗号）
    */
-  ipcMain.handle('accounts:import', async (_e, file) => {
-    try {
-      if (!file || !fs.existsSync(file)) return { ok: false, message: '找不到账号文件' };
-      const raw = fs.readFileSync(file, 'utf8');
-      const rows = [];
-      for (const line of raw.split(/\r?\n/)) {
-        const t = line.trim();
-        if (!t || /^[#/]|用户名|username|账号密码/i.test(t)) continue;
-        // ⚠️ 这里**不能**过滤空串：列是按位置读的，`tk.ins｜密码｜｜｜｜gb` 里的空列一旦被丢掉，
-        // 后面的 gb 就会跑到「邮箱」那一格（2026-10-24 用户要「密码+地区一起填」时发现）。
-        const parts = t.split(/[｜|,\t]/).map((s) => s.trim());
-        if (parts.length < 2) continue;
-        const [username, password, email, emailPassword, totpSecret, region] = parts;
-        if (!username || !password) continue;
-        rows.push({ username, password, email: email || '', emailPassword: emailPassword || '', totpSecret: totpSecret || '', region: region || '' });
-      }
-      if (!rows.length) return { ok: false, message: '文件里没解析出账号（第一列用户名、第二列密码）' };
+  /**
+   * 平台 → 环境名前缀。**全项目只有这一份**（`platforms:addAccount` 也用它）。
+   * 2026-12-03：原来这份表写在 `platforms:addAccount` 里面，导入那边写死 `TK` ——
+   * Instagram 号导进来会被塞进 TK 号段，平台只能事后去配置页手改。
+   */
+  const ENV_PREFIX = {
+    tiktok: 'TK',
+    instagram: 'INS',
+    youtube: 'YT',
+    facebook: 'FB',
+    x: 'X',
+    xiaohongshu: 'XHS',
+  };
 
-      const state = readAccountsState();
-      // 账号 → 环境：已登记的用户名留在原环境，新用户名自动拿空号（TK11、TK12…）。
-      // 规则只有一份，在 src/account-env.js（命令行批量登录走的是同一份）。
-      const alloc = allocateAccountEnvs(rows, state);
+  /**
+   * 内核里已有 + 状态文件里已登记的环境名 —— 分配空号时要避开它们。
+   * ⚠️ config 里 TikTok 的环境名是纯数字「01」（定时任务靠它点名），allocateAccountEnvs
+   * 内部会把纯数字按 TK 前缀归一化，所以这里原样传就行。
+   */
+  const knownEnvNames = (state) => {
+    const names = Object.keys(state || {});
+    try {
+      const cfgPath = path.join(DATA_DIR, 'config', 'user.json');
+      const c = fs.existsSync(cfgPath) ? fs.readJsonSync(cfgPath) : { accounts: [] };
+      for (const a of Array.isArray(c.accounts) ? c.accounts : []) {
+        for (const k of [a.name, a.bitEnvId, a.browserEnv]) if (k) names.push(String(k));
+      }
+    } catch (_) {
+      /* 配置读不出来不影响导入，只是少避开几个号 */
+    }
+    return [...new Set(names.map((x) => String(x).toUpperCase()))];
+  };
+
+  /**
+   * 解析 + 分配环境号，**只算不写盘** —— 预览和真导入共用这一段，
+   * 保证「弹窗里看到的」和「真导进去的」一模一样（两套逻辑迟早对不上）。
+   *
+   * 第三个参数 `text`（2026-12-13，老板：「能不能批量登陆除了上传文件，还可以直接复制粘贴」）：
+   * 传了文本就直接解析这段文本，**根本不碰磁盘**；没传才走读文件的老路。
+   * 这样粘贴和选文件共用同一套解析 / 分配 / 查重，不会出现「粘贴能进、文件不能进」的两套口径。
+   */
+  const planImport = (file, platform, text) => {
+    const prefix = ENV_PREFIX[platform];
+    if (!prefix) return { ok: false, message: `不支持的平台：${platform || '(空)'}`, parsed: null, plan: [] };
+    const pasted = typeof text === 'string' && text.trim() ? text : '';
+    if (!pasted && (!file || !fs.existsSync(file))) {
+      return { ok: false, message: pasted ? '粘贴的内容是空的' : '找不到账号文件', parsed: null, plan: [] };
+    }
+    const parsed = parseAccountText(pasted || fs.readFileSync(file, 'utf8'));
+    const state = readAccountsState();
+    const alloc = parsed.ok ? allocateAccountEnvs(parsed.rows, state, knownEnvNames(state), { prefix, platform }) : [];
+    const plan = alloc.map((a) => ({
+      index: a.index,
+      env: a.env,
+      username: a.username,
+      duplicate: a.duplicate,
+      isNew: !(a.env in state),
+    }));
+    return { ok: parsed.ok, parsed, state, alloc, plan, platform, prefix, message: parsed.message || '' };
+  };
+
+  /**
+   * 把导入的账号补进 config/user.json 的 accounts[]。
+   * 为什么不能省：界面上的平台标签、登录、采集都从 config 读平台；不补的话新号显示成「未绑定」，
+   * 只能等第一次登录让 ensureCfg 猜一个 —— 而它以前只会按名字猜，猜错过。
+   * TikTok 的 name 必须是纯序号：定时任务靠 name 点名环境（见 platforms:addAccount 的注释）。
+   * **已存在记录的平台不会被动** —— 导入时选错平台不该改坏老记录。
+   */
+  const syncAccountsConfig = (mapping) => {
+    try {
+      const cfgPath = path.join(DATA_DIR, 'config', 'user.json');
+      fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+      const c = fs.existsSync(cfgPath) ? fs.readJsonSync(cfgPath) : { accounts: [] };
+      c.accounts = Array.isArray(c.accounts) ? c.accounts : [];
+      const norm = (x, plat) => {
+        let s = String(x || '').toUpperCase();
+        if (plat === 'tiktok' && /^\d+$/.test(s)) s = `TK${s.padStart(2, '0')}`;
+        return s;
+      };
+      let changed = 0;
+      for (const m of mapping || []) {
+        const want = String(m.env).toUpperCase();
+        const hit = c.accounts.find((a) =>
+          [a.bitEnvId, a.browserEnv, a.name].filter(Boolean).some((x) => norm(x, m.platform) === want));
+        if (hit) {
+          if (!hit.platform) { hit.platform = m.platform; changed += 1; }
+          if (!hit.username) { hit.username = m.username; changed += 1; }
+          if (!hit.bitEnvId) { hit.bitEnvId = m.env; changed += 1; }
+          continue;
+        }
+        c.accounts.push({
+          name: m.platform === 'tiktok' ? String(Number(want.replace(/\D/g, ''))).padStart(2, '0') : m.env,
+          platform: m.platform,
+          bitEnvId: m.env,
+          username: m.username,
+        });
+        changed += 1;
+      }
+      if (changed) fs.writeJsonSync(cfgPath, c, { spaces: 2 });
+    } catch (e) {
+      addLog('warning', `⚠️ 导入后补账号配置失败（凭据已落盘，不影响使用）：${String(e.message || e)}`);
+    }
+  };
+
+  /**
+   * 导入预览（2026-12-03）：**一个字节都不写盘**。
+   * 界面靠它决定要不要弹窗 —— 全干净就直接导入，有疑问才把问题行摆出来给用户看。
+   */
+  ipcMain.handle('accounts:importPreview', async (_e, file, opts = {}) => {
+    try {
+      const platform = String((opts && opts.platform) || 'tiktok').toLowerCase();
+      // opts.text 有值 = 粘贴进来的内容，不读文件
+      const p = planImport(file, platform, opts && opts.text);
+      // 预览里**不带明文密码**：只是给人看一眼有没有错位，能少一个泄露面就少一个
+      const rows = (p.parsed?.rows || []).map((r) => ({
+        line: r.line,
+        username: r.username,
+        email: r.email,
+        region: r.region,
+        hasPassword: !!r.password,
+      }));
+      return {
+        ok: p.ok,
+        platform,
+        rows,
+        issues: p.parsed?.issues || [],
+        meta: p.parsed?.meta || null,
+        plan: p.plan || [],
+        message: p.message || '',
+      };
+    } catch (e) {
+      return { ok: false, message: String(e.message || e), issues: [], plan: [] };
+    }
+  });
+
+  /**
+   * 生成一份标准格式的模板文件（2026-12-03）。
+   * 为什么：格式五花八门是导入失败的头号原因，给一份「照着改就行」的样板最省事。
+   */
+  ipcMain.handle('accounts:importTemplate', async () => {
+    try {
+      const d = accountDirs();
+      fs.ensureDirSync(d.inbox);
+      const file = path.join(d.inbox, '模板-账号----密码----邮箱----邮箱密码----地区.txt');
+      const body = [
+        '# 每行一个账号；用 4 个减号 ---- 分隔（竖线 |、逗号、冒号、制表符都行）',
+        '# 列顺序：用户名 ---- 密码 ---- 邮箱 ---- 邮箱密码 ---- 地区（后两列可以留空）',
+        '# 井号开头的行是说明，导入时会自动跳过',
+        'yourname----yourpassword----yourname@outlook.com----mailpassword----gb',
+      ].join('\r\n') + '\r\n';
+      fs.writeFileSync(file, body, 'utf8');
+      shell.showItemInFolder(file);
+      return { ok: true, path: file };
+    } catch (e) {
+      return { ok: false, message: String(e.message || e) };
+    }
+  });
+
+  ipcMain.handle('accounts:import', async (_e, file, opts = {}) => {
+    try {
+      const platform = String((opts && opts.platform) || 'tiktok').toLowerCase();
+      // opts.text 有值 = 粘贴进来的内容，不读文件
+      const p = planImport(file, platform, opts && opts.text);
+      if (!p.ok) return { ok: false, message: p.message, issues: p.parsed?.issues || [], meta: p.parsed?.meta || null };
+      const { parsed, state, alloc } = p;
+      const planByIndex = new Map(p.plan.map((x) => [x.index, x]));
       const mapping = [];
       alloc.forEach((a) => {
         if (a.duplicate) return; // 同一份文件里重复的号，只登记一次
-        const row = rows[a.index - 1] || {};
+        const row = parsed.rows[a.index - 1] || {};
         const target = a.env;
         state[target] = {
           ...(state[target] || {}),
@@ -5248,17 +7391,176 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
           region: row.region || (state[target] || {}).region || '',
           at: new Date().toISOString(),
         };
-        mapping.push({ env: target, username: row.username });
+        mapping.push({
+          env: target,
+          username: row.username,
+          platform,
+          isNew: !!(planByIndex.get(a.index) || {}).isNew,
+        });
       });
+
+      /**
+       * 导入前先查「封禁档案」（2026-12-06）。
+       *
+       * 老板的原话：「经常会有账号被封然后我手动删掉，万一以后我又添加新账号
+       * 忘了这个账号之前登陆过并且被封过，那就是白费工夫。」
+       *
+       * 所以不让他自己去查 —— 导入这一步就拦住：只要文件里某行的用户名 / 邮箱 /
+       * 顺手分配到的环境名在档案里出现过，整批**不写盘**，把命中项带回界面弹红条。
+       * 老板确认「这个号我就是要再用」时传 `force: true` 照导。
+       */
+      /**
+       * 同号跨环境查重（2026-12-06，老板：「又是重复登陆了，会把我的账号全部有风险」）。
+       *
+       * 导入时同一个用户名已经绑在别的环境上，再导一次就变成两个环境共用一个号：
+       * 两套 cookie、两条出口 IP —— TikTok 判「异地重复登录」的直接证据。
+       * 整批不写盘，让老板先决定留哪个。`force: true` 才照导（他确认过要这么干）。
+       *
+       * 2026-12-06 补：邮箱同样查（老板：「已有相同的用户名或者邮箱都不能保存」）。
+       */
+      const dupHits = [];
+      {
+        const uOwners = new Map();
+        const mOwners = new Map();
+        const push2 = (map, k, e2) => {
+          if (!k) return;
+          if (!map.has(k)) map.set(k, []);
+          map.get(k).push(e2);
+        };
+        for (const [e2, v2] of Object.entries(state)) {
+          push2(uOwners, String((v2 && v2.username) || '').trim().toLowerCase(), e2);
+          push2(mOwners, String((v2 && v2.email) || '').trim().toLowerCase(), e2);
+        }
+        for (const m of mapping) {
+          const u2 = String(m.username || '').trim().toLowerCase();
+          const m2 = String((state[m.env] || {}).email || '').trim().toLowerCase();
+          /**
+           * 用户名撞了先别急，用邮箱反证（2026-12-10 复审③ + 老板 12-09 的「明明没有重复」）。
+           * 新建环境时配置常常是从老环境复制来的，用户名会是抄的；但邮箱是各账号自己的。
+           * 两边邮箱都有且不同 → 判定为不同的号，不算重复。
+           */
+          const othersByU = (u2 ? (uOwners.get(u2) || []).filter((x) => x !== m.env) : []).filter((otherEnv) => {
+            const otherMail = String((state[otherEnv] || {}).email || '').trim().toLowerCase();
+            if (m2 && otherMail && m2 !== otherMail) return false;
+            return true;
+          });
+          const othersByM = m2 ? (mOwners.get(m2) || []).filter((x) => x !== m.env) : [];
+          if (othersByU.length || othersByM.length) {
+            dupHits.push({
+              env: m.env,
+              username: u2,
+              email: m2,
+              others: [...new Set([...othersByU, ...othersByM])],
+              byUsername: othersByU,
+              byEmail: othersByM,
+            });
+          }
+        }
+      }
+      if (dupHits.length && !(opts && opts.force === true)) {
+        const detail = dupHits
+          .map((h) => {
+            const why = [];
+            if (h.byUsername.length) why.push(`用户名 @${h.username} 在 ${h.byUsername.join('、')}`);
+            if (h.byEmail.length) why.push(`邮箱 ${h.email} 在 ${h.byEmail.join('、')}`);
+            return `${h.env}：${why.join('；')}`;
+          })
+          .join('\n');
+        return {
+          ok: false,
+          blocked: true,
+          message:
+            `${dupHits.length} 个号已经绑在别的环境上了，这批没有导入\n${detail}` +
+            '\n（一个号两个环境 = 两套 cookie、两条出口 IP，会被 TikTok 判重复登录，轻则重置密码重则封号）',
+          hits: dupHits.map((h) => ({
+            env: h.env,
+            username: h.username,
+            email: h.email,
+            others: h.others,
+            byUsername: h.byUsername,
+            byEmail: h.byEmail,
+          })),
+        };
+      }
+      /**
+       * 2026-12-12 口径变更后必须过滤：删号一律留档，档案里混进了大量
+       * 「当时正常、自己删的」记录（state = deleted）。这些不是废号，
+       * 拿同一个号重新加回来是合法操作，不能整批拦下 —— 只拦真死号。
+       */
+      const archiveHits = checkArchiveBatch(
+        DATA_DIR,
+        mapping.map((m) => ({ env: m.env, username: m.username, email: (state[m.env] || {}).email })),
+      ).filter((h) => (h.hits || []).some((x) => x.record && x.record.state !== 'deleted'));
+      if (archiveHits.length && !(opts && opts.force === true)) {
+        return {
+          ok: false,
+          blocked: true,
+          message: `${archiveHits.length} 个号在「封禁档案」里（以前被平台停用 / 要验证 / 登录失败过），这批没有导入`,
+          hits: archiveHits.map((h) => {
+            const r = h.hits[0].record || {};
+            return {
+              env: h.env,
+              username: h.username,
+              email: h.email,
+              matchedBy: h.hits[0].matchedBy,
+              archivedEnv: r.env || '',
+              state: r.state || '',
+              accountName: r.accountName || '',
+              archivedAt: r.archivedAt || '',
+            };
+          }),
+          issues: parsed.issues || [],
+          meta: parsed.meta || null,
+          platform,
+        };
+      }
+
       fs.mkdirSync(path.dirname(accountsStateFile()), { recursive: true });
       writeAccountsState(state);
+      // 导入台账：成功写盘之后才记，失败/被拦的批次不进来（老板查的是「我什么时候导了哪些号」）
+      // 整块 try 包住：台账是「记录」，号已经进库了，少一行流水绝不能反过来把导入报成失败。
+      try {
+        const now = new Date();
+        // 2026-12-14 复审阻断项：这里原来写的裸 `require('crypto')` —— 本文件是 ESM
+        // （package.json "type": "module"），顶层只有 createRequire 出来的 `_require`，
+        // 裸 require 会抛 ReferenceError：号已写盘、却给界面返回失败，台账永远写不进去。
+        const fp = _require('crypto')
+          .createHash('sha256')
+          .update(mapping.map((m) => `${m.env}=${String(m.username || '').toLowerCase()}`).join('\n'), 'utf8')
+          .digest('hex')
+          .slice(0, 12);
+        appendImportLog({
+          at: now.toISOString(),
+          atLocal: new Date(now.getTime() + 8 * 3600 * 1000).toISOString().replace('Z', '+08:00'),
+          source: opts && opts.text ? 'paste' : `file:${file || ''}`,
+          platform,
+          count: mapping.length,
+          rawLines: Number(parsed.meta?.lines || parsed.meta?.parsed || 0),
+          splitter: parsed.meta?.splitter || '',
+          sha: fp,
+          rows: mapping.map((m) => ({ env: m.env, username: m.username, isNew: !!m.isNew })),
+          /**
+           * 复审 F：`import-parse.js:205` 的 reason 是
+           * 「第 3 格「${f.email.slice(0,24)}」既不像邮箱也不是地区码」——
+           * 那一格恰恰是**被分隔符切断的密码**，原样入账等于把密码片段抄进台账。
+           * 台账是明文文件，所以引号里的内容一律打码，只留「第几行、什么毛病」。
+           */
+          skipped: (parsed.issues || [])
+            .filter((i) => i.blocking)
+            .map((i) => ({ line: i.line, reason: String(i.reason || '').replace(/「[^」]*」/g, '「…」') })),
+        });
+      } catch (logErr) {
+        console.warn('[导入台账] 记录失败（不影响导入结果）：', logErr && logErr.message);
+      }
+      // 平台同步进 config：不补的话界面显示「未绑定」，得等首次登录让 ensureCfg 猜（它会猜错）
+      syncAccountsConfig(mapping);
       // 凭据一变就重写当天加密包，别等启动/备份 cookie 那个时机
       try {
         autoBackupSecrets();
       } catch (_) {
         /* 备份失败不影响导入 */
       }
-      return { ok: true, count: rows.length, mapping };
+      return { ok: true, count: parsed.meta.parsed, mapping, issues: parsed.issues, meta: parsed.meta, platform };
     } catch (e) {
       return { ok: false, message: String(e.message || e) };
     }
@@ -5275,19 +7577,134 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       if (!/^TK\d+$/.test(env)) return { ok: false, message: `环境名不对：${payload.env || '（空）'}` };
       const state = readAccountsState();
       const prev = state[env] || {};
+      /**
+       * 存凭据时先把全角转半角（2026-12-06 TK13：密码末尾全角 `！` 导致 TikTok 报
+       * `Invalid special character`，被误判成 need-reset）。改了什么要告诉前端，
+       * 不然老板看到自己填的和存的不一样会以为软件改了密码。
+       */
+      const fixedFields = [];
+      const half = (label, v) => {
+        const before = String(v ?? '');
+        const after = toHalfWidth(before);
+        if (before !== after) fixedFields.push(label);
+        return after;
+      };
       const next = {
         ...prev,
-        username: String(payload.username || '').trim() || prev.username || '',
-        password: String(payload.password ?? ''),
-        email: String(payload.email ?? '').trim(),
-        emailPassword: String(payload.emailPassword ?? ''),
-        totpSecret: String(payload.totpSecret ?? '').trim(),
+        username: half('用户名', payload.username || '').trim() || prev.username || '',
+        password: half('密码', payload.password ?? ''),
+        email: half('邮箱', payload.email ?? '').trim(),
+        emailPassword: half('邮箱密码', payload.emailPassword ?? ''),
+        totpSecret: half('2FA 密钥', payload.totpSecret ?? '').trim(),
         region: String(payload.region ?? '').trim().toLowerCase(),
         at: new Date().toISOString(),
       };
+      /**
+       * 同号查重（2026-12-06，老板：「又是重复登陆了，会把我的账号全部有风险」）。
+       *
+       * 现场：@user-a 挂在 TK08（198.51.100.206）和 TK17（198.51.100.224），
+       * 两个环境各有一套 sessionid、两条出口 IP —— 这正是 TikTok 风控最容易抓的特征。
+       * 所以在「存凭据」这一步就掐断：同一个用户名已经属于别的环境，就不许再绑。
+       *
+       * 2026-12-06 补：老板要求「用户名**或者邮箱**已有一样都不能保存」。
+       * 因为忘查的机会就在这一步 —— 他手上号多，同一个邮箱注册过两个号的也有。
+       */
+      const unameNew = String(next.username || '').trim().toLowerCase();
+      const mailNew = String(next.email || '').trim().toLowerCase();
+      const dupe = findCredDupe(state, env, next);
+      const byUsername = dupe.byUsername;
+      const byEmail = dupe.byEmail;
+      if (dupe.hit) {
+        const why = [];
+        if (byUsername.length) why.push(`@${unameNew} 已经绑在 ${byUsername.join('、')} 上`);
+        if (byEmail.length) why.push(`邮箱 ${mailNew} 已经绑在 ${byEmail.join('、')} 上`);
+        return {
+          ok: false,
+          duplicate: [...new Set([...byUsername, ...byEmail])],
+          dupeBy: { username: byUsername, email: byEmail },
+          message: `${why.join('；')}。一个号两套 cookie、两条出口 IP 会被 TikTok 判异常（轻则强制重置密码，重则封号），所以不能再绑到 ${env}。要挪环境请先在 ${[...new Set([...byUsername, ...byEmail])].join('、')} 里删掉那个环境。`,
+        };
+      }
+      /**
+       * 地区：**平台值优先**。
+       * 2026-12-06 老板定了口径：「如果用户预填的不对，以抓取的为准」——
+       * 所以这里不再「手填了就不动」，而是抓到了就覆盖。
+       *
+       * ① 抓**账号自己的注册地区**：登录态 `tiktok.com/setting` 里的 `storeRegion`
+       *    —— 手机端「账号信息」显示的就是这个，跟抓的人在哪无关，是权威值。
+       *    抓到就写，覆盖手填的；原来是另一个值的话，把原值留在 `regionCorrected` 里备查。
+       * ② 抓不到（这个环境还没登录）才退回出口 IP，而且**只在留空时**用：
+       *    出口 IP 回答的是「你现在从哪出去」，不是「号注册在哪」，
+       *    拿它覆盖手填值会把本来对的信息洗成错的。
+       */
+      if (/^tk/i.test(env)) {
+        try {
+          const own = await fetchAccountRegion(env);
+          if (own.region) {
+            const before = String(next.region || '').trim().toLowerCase();
+            const after = String(own.region).toLowerCase();
+            next.region = after;
+            next.regionAt = new Date().toISOString();
+            next.regionFrom = 'store-region';
+            if (before && before !== after) next.regionCorrected = before;
+            else delete next.regionCorrected;
+          }
+        } catch (_) { /* 抓不到就继续往下走出口 IP */ }
+      }
+      if (!next.region) {
+        try {
+          const a = proxyEngine.readAssign(DATA_DIR);
+          const nodes = proxyEngine.readNodes(DATA_DIR).nodes || [];
+          const slot = (a.slots || []).find((s) => String(s.env).toUpperCase() === env);
+          const host = slot ? String((nodes[Number(slot.nodeIndex)] || {}).host || '') : '';
+          if (host) {
+            const axios = (await import('axios')).default;
+            const r = await axios.get(`http://ip-api.com/json/${host}?fields=status,countryCode`, {
+              timeout: 5000,
+              validateStatus: () => true,
+            });
+            const cc = String(r.data?.countryCode || '').toUpperCase();
+            if (/^[A-Z]{2}$/.test(cc)) {
+              next.region = cc.toLowerCase();
+              next.regionAt = new Date().toISOString();
+              next.regionFrom = 'exit-ip';
+            }
+          }
+        } catch (_) { /* 查不到就留空 */ }
+      }
       state[env] = next;
       fs.mkdirSync(path.dirname(accountsStateFile()), { recursive: true });
       writeAccountsState(state);
+      /**
+       * 2026-12-06（老板：「密码重置后凭据不同步，你还没搞懂我的意思」的真相）：
+       *
+       * TK18 user-f 在 2026-12-06 连续失败 7 次 —— TikTok 提交密码后直接导向「重置密码」页，
+       * 老板在浏览器窗口里手动把密码改成了新的，但**这里存下来的还是旧密码**：
+       * 下次点登录又用旧的去撞 → 又失败 → 台账 n+1 → 按钮永远停「强制登录」，死循环出不来。
+       *
+       * 所以：密码**真的变了**就说明用户已经手动处理过（他在平台那边改了密码），
+       * 旧的失败台账当即作废 —— 不清的话他还得再点一次「强制登录」才能试新密码。
+       * 只清这一个号，只清 tiktok 前缀（脚本的 failKey 就是 `tiktok:${username小写}`）。
+       */
+      let failCleared = false;
+      const newPwd = String(payload.password ?? '');
+      if (newPwd && newPwd !== String(prev.password || '')) {
+        const uname = String(next.username || prev.username || '').trim().toLowerCase();
+        if (uname) {
+          const failFile = path.join(DATA_DIR, 'data', 'login-failures.json');
+          try {
+            if (fs.existsSync(failFile)) {
+              const all = JSON.parse(fs.readFileSync(failFile, 'utf8')) || {};
+              const key = `tiktok:${uname}`;
+              if (all[key]) {
+                delete all[key];
+                fs.writeFileSync(failFile, JSON.stringify(all, null, 2), 'utf8');
+                failCleared = true;
+              }
+            }
+          } catch (_) { /* 台账坏了不该拦住存凭据 */ }
+        }
+      }
       // 凭据改了立刻重写加密备份（这就是「一键更新备份」：不用再点一次备份按钮）
       let backup = null;
       try {
@@ -5295,9 +7712,161 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       } catch (_) {
         backup = { ok: false, reason: 'exception' };
       }
-      return { ok: true, env, backup };
+      // 全角字符被自动改成半角的字段，交给前端提示一次（不改密码本身，只是把中文标点还原成英文）
+      return { ok: true, env, backup, failCleared, fixedFields: fixedFields.length ? fixedFields : undefined };
     } catch (e) {
       return { ok: false, message: String(e.message || e) };
+    }
+  });
+
+  /**
+   * 批量对齐 TikTok 环境的注册地：**平台值优先**。
+   *
+   * 谁在调：
+   *   ① `accounts:run` —— 登录成功后顺手抓（老板口径：不要单独按钮，登录时一起抓）；
+   *   ② `accounts:saveCredentials` —— 保存凭据时抓来校验（那边是单独调的）；
+   *   ③ `--selfcheck` —— **同一份代码**，所以装机后能看到「它真跑通了」，
+   *      而不是只看到「代码里有这段」。
+   *
+   * 规则（2026-12-06 老板：「如果用户预填的不对，以抓取的为准」）：
+   *   抓到了 → **写进去**，跟手填的不一样就覆盖，原值留在 `regionCorrected` 里；
+   *   抓不到 → 什么都不动（没登录的环境本来就读不到 storeRegion，别拿瞎猜的值盖掉手填）。
+   *   值本来就一样的跳过，不写盘 —— 所以反复跑是幂等的。
+   *
+   * 并发抓、一次性写盘：逐个 read-modify-write 会互相覆盖。
+   */
+  const backfillRegionForEnvs = async (envs, log = () => {}) => {
+    const st0 = readAccountsState();
+    const targets = (Array.isArray(envs) && envs.length ? envs : Object.keys(st0)).filter((e) =>
+      /^tk/i.test(String(e)),
+    );
+    if (!targets.length) return { filled: 0, corrected: 0, checked: 0, failed: 0, notLoggedIn: 0 };
+    const all = await Promise.all(
+      targets.map(async (env) => {
+        try {
+          const r = await fetchAccountRegion(env);
+          return r.region
+            ? { env, region: String(r.region).toLowerCase(), via: r.via }
+            : { env, miss: true, via: r.via };
+        } catch (_) {
+          return { env, miss: true, via: 'error' };
+        }
+      }),
+    );
+    // 「没登录」和「登录了但抓不到」要分开数：前者是正常状态，后者才是真问题
+    const isNotLoggedIn = (x) => x.via === 'not-logged-in' || x.via === 'no-cookie-db';
+    const got = all.filter((x) => x && x.region);
+    const notLoggedIn = all.filter((x) => x && x.miss && isNotLoggedIn(x)).length;
+    const failed = all.filter((x) => x && x.miss && !isNotLoggedIn(x)).length;
+    if (!got.length) return { filled: 0, corrected: 0, checked: targets.length, failed, notLoggedIn };
+    const cur = readAccountsState();
+    const now = new Date().toISOString();
+    let filled = 0;
+    let corrected = 0;
+    for (const { env, region } of got) {
+      if (!cur[env]) continue;
+      const had = String(cur[env].region || '').trim().toLowerCase();
+      if (had === region) continue;
+      cur[env] = { ...cur[env], region, regionAt: now, regionFrom: 'store-region' };
+      if (had) {
+        cur[env].regionCorrected = had;
+        corrected += 1;
+        log(`  ${env} 注册地 ${had} → ${region}（手填与平台不符，以平台为准）`);
+      } else {
+        delete cur[env].regionCorrected;
+        filled += 1;
+        log(`  ${env} 注册地 ${region}（自动抓）`);
+      }
+    }
+    if (filled || corrected) writeAccountsState(cur);
+    return { filled, corrected, checked: targets.length, failed, notLoggedIn };
+  };
+  __backfillRegionForSelfcheck = backfillRegionForEnvs;
+
+  /**
+   * 地区自动识别（2026-12-06，老板：「这个地区我以后都不填，你自己抓取能抓到吗？」）
+   *
+   * 先说清楚为什么不能照他给的那个法子直接用：
+   * `tiktok.com/@用户名` 源码里的 `"region":"US"` 是
+   * `__DEFAULT_SCOPE__.webapp.app-context.region`，**跟着请求 IP 走**，不是账号注册国。
+   * 实测（从本机出口 198.51.100.221 / 洛杉矶）：@user-a、@tiktok 官方号、
+   * 以及库里标着 region=gb 的 @user-b / @user-c / @user-d / @user-e
+   * —— **全部返回 US**，而 `webapp.user-detail.userInfo.user` 的键里压根没有 region 字段。
+   * 所以那条路抓到的永远是「抓的人自己在哪个国家」。
+   *
+   * 能自动、而且和平台眼里的事实一致的是**出口 IP 归属国**：
+   * 这个号从哪条代理出去，TikTok 就认为它在哪个国家。
+   * 而且现实中老板的出口全是 US（198.51.100.206 / .224 都是洛杉矶 NTT），
+   * 表单里却填 gb —— 号在 US 出口上、地区写 GB，本身就是风控信号，
+   * TK08 被判 need-reset 很可能就有这一份。
+   */
+  handle('accounts:detectRegion', async (_e, payload = {}) => {
+    try {
+      const only = String(payload.env || '').toUpperCase();
+      const accAssign = proxyEngine.readAssign(DATA_DIR);
+      const accNodes = proxyEngine.readNodes(DATA_DIR).nodes || [];
+      const exitByEnv = new Map();
+      for (const s of accAssign.slots) {
+        const n = accNodes[Number(s.nodeIndex)];
+        if (n && n.host) exitByEnv.set(String(s.env).toUpperCase(), String(n.host));
+      }
+      const state = readAccountsState();
+      /**
+       * 目标 = 所有环境，**不再要求先分配出口 IP**（2026-12-06 改）。
+       * 抓 storeRegion 只依赖「这个环境登录过」，跟代理没关系；
+       * 以前这里 `filter((e) => exitByEnv.get(e))` 会把没分代理的号直接跳过，
+       * 结果老板点「识别地区」时那些号一声不响地没被抓。
+       */
+      const targets = (only ? [only] : Object.keys(state))
+        .map((e) => String(e).toUpperCase())
+        .filter((e) => state[e]);
+      if (!targets.length) return { ok: false, message: '还没有任何账号环境' };
+      const axios = (await import('axios')).default;
+      const cache = new Map(); // ip -> countryCode，同一条出口只查一次
+      const results = [];
+      let written = 0;
+      for (const env of targets) {
+        const ip = exitByEnv.get(env) || '';
+        /**
+         * 先抓**账号自己的注册地区**（登录态 setting 页的 storeRegion）——
+         * 这是平台口径的事实，比出口 IP 更准，也比老板手填的可靠。
+         * 抓不到（没登录/网络不通）才退回出口 IP 归属国。
+         */
+        const own = await fetchAccountRegion(env);
+        let region = own.region;
+        let from = own.region ? 'store-region' : '';
+        if (!region && ip) {
+          let cc = cache.get(ip);
+          if (cc === undefined) {
+            try {
+              const r = await axios.get(`http://ip-api.com/json/${ip}?fields=status,countryCode`, { timeout: 8000, validateStatus: () => true });
+              cc = String(r.data?.countryCode || '').toUpperCase();
+              if (!/^[A-Z]{2}$/.test(cc)) cc = '';
+            } catch (_) {
+              cc = '';
+            }
+            cache.set(ip, cc);
+            await new Promise((r) => setTimeout(r, 350)); // ip-api 免费档 45 次/分钟
+          }
+          if (cc) {
+            region = cc;
+            from = 'exit-ip';
+          }
+        }
+        results.push({ env, ip, region: region || '', from, via: own.via });
+        const prev = state[env] || {};
+        const prevRegion = String(prev.region || '').trim().toLowerCase();
+        // storeRegion 是权威值 → 与手填不一致就纠正；出口 IP 只填空，不覆盖手填
+        const shouldWrite = region && (from === 'store-region' ? prevRegion !== region.toLowerCase() : !prevRegion);
+        if (shouldWrite) {
+          state[env] = { ...prev, region: region.toLowerCase(), regionAt: new Date().toISOString(), regionFrom: from };
+          written++;
+        }
+      }
+      if (written) writeAccountsState(state);
+      return { ok: true, results, written };
+    } catch (e) {
+      return { ok: false, message: String((e && e.message) || e) };
     }
   });
 
@@ -5316,12 +7885,27 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
   ipcMain.handle('accounts:avatar', (_e, env) => {
     try {
       const info = readProfiles()[env];
-      const file = (info && info.avatarFile) || avatarFile(env);
+      // 2026-12-07：记录里的绝对路径可能是旧数据目录（搬过家），存在才用
+      const file = resolveAvatarFile(env, info);
       if (!fs.existsSync(file)) return null;
       const buf = fs.readFileSync(file);
       if (!buf.length) return null;
-      const ext = path.extname(file).toLowerCase() === '.png' ? 'png' : 'jpeg';
-      return `data:image/${ext};base64,${buf.toString('base64')}`;
+      /**
+       * MIME 按**文件头**判断，不按扩展名（2026-12-07）。
+       *
+       * 脚本下载后一律存成 `<env>.jpg`，但 TikTok 现在常返回 WebP
+       * （实测 TK01、TK16 的文件头是 `RIFF….WEBP`）。原来写死
+       * `extname === '.png' ? png : jpeg`，于是 WebP 数据被标成
+       * `image/jpeg` 发给渲染进程 —— 能不能显示全看浏览器容错，
+       * 属于「有的号有头像、有的号没有」的隐性来源。
+       */
+      const mime = (() => {
+        if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+        if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'gif';
+        if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) return 'webp';
+        return 'jpeg';
+      })();
+      return `data:image/${mime};base64,${buf.toString('base64')}`;
     } catch (_) {
       return null;
     }
@@ -5356,7 +7940,15 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         let hit = c.accounts.find((a) => [a.bitEnvId, a.browserEnv, a.name]
           .filter(Boolean).map((x) => String(x).toUpperCase()).includes(env));
         if (!hit) {
-          const guess = /^(INS|IG)/.test(env) ? 'instagram' : 'tiktok';
+          // 2026-12-03：先看状态文件里记的 platform（导入时就写进去了），没有才按环境名前缀猜。
+          // 以前只认 INS/IG 两个前缀 —— YouTube / Facebook 环境会被一律猜成 TikTok。
+          const stEntry = readAccountsState()[env] || {};
+          const stPlat = String(stEntry.platform || '').toLowerCase();
+          const guess = stPlat || (/^(INS|IG)/.test(env) ? 'instagram'
+            : /^YT/.test(env) ? 'youtube'
+              : /^FB/.test(env) ? 'facebook'
+                : /^XHS/.test(env) ? 'xiaohongshu'
+                  : /^X/.test(env) ? 'x' : 'tiktok');
           c.accounts.push({ name: env, platform: guess, bitEnvId: env, username: '' });
           fs.writeJsonSync(cfgPath, c, { spaces: 2 });
           addLog('info', `📝 ${env} 不在账号配置里，已按名字补一条（${guess}，用户名等抓资料识别）`);
@@ -5455,6 +8047,12 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         if (code !== 0 && code !== 3) lastCode = code;
       }
       send('done', String(lastCode));
+      // 只抓指定的号也要广播（2026-12-20 复审 P1-1：这条路径原来提前 return，别的页面永远收不到）
+      try {
+        mainWindow?.webContents.send('profiles:updated', { at: Date.now(), envs: targetEnvs });
+      } catch (_) {
+        /* 窗口已关 */
+      }
       return { ok: lastCode === 0 || lastCode === 3, code: lastCode, envs: targetEnvs };
     }
 
@@ -5491,6 +8089,23 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       }
     }
     send('done', String(lastCode));
+    /**
+     * 资料被改过 → 广播一次，让**所有**页面都重读（2026-12-20 第二轮）。
+     *
+     * 以前只有账号页自己监听 `accounts:progress` 的 done 在刷；账号库、平台页、日报
+     * 都是 `onMounted` 读一次就再也不看（accounts-library / platforms / daily-report），
+     * 老板从账号页切过去看到的就是改之前的头像和粉丝数，体感「软件没同步」。
+     * 广播带 envs，页面收到就重读；渲染层不需要知道是谁改的。
+     */
+    try {
+      mainWindow?.webContents.send('profiles:updated', {
+        at: Date.now(),
+        // 全量/按平台抓的时候没有具体 env 列表，给空数组表示"都该重读"（复审 P1-2）
+        envs: [],
+      });
+    } catch (_) {
+      /* 窗口已关 */
+    }
     return { ok: lastCode === 0 || lastCode === 3, code: lastCode };
   });
 
@@ -5531,6 +8146,211 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
    * 批量/单个修改账号资料（头像 / 名字 / 用户名 / 简介）。
    * 界面把每个环境要写的最终值算好传进来，这里只负责落成 job 文件并 spawn 脚本。
    */
+  /**
+   * 一键生成资料（2026-12-13）
+   *
+   * 铁规则：传进来的格子**非空就是用户定的，一个字都不许覆盖**，只补空着的。
+   * 前端把表格原样丢过来，这边补完原样返回，界面自己标哪些是新填的
+   * —— 老板要的「有的号名字头像早就备好了」就靠这条落地，不需要额外的锁定开关。
+   */
+  /**
+   * 账号资料生成器的可改配置（2026-12-17）：人设原型 / 禁用词 / prompt 措辞。
+   * 这三样以前写死在 src/profile-gen.js，用户界面上一个字都改不了。
+   */
+  handle('profileConfig:get', () => readProfileConfig());
+
+  handle('profileConfig:save', (_event, raw) => {
+    try {
+      const saved = writeProfileConfig(raw);
+      reloadProfileConfig();
+      addLog('success', '账号资料生成配置已保存');
+      return { ok: true, saved };
+    } catch (e) {
+      addLog('error', '保存账号资料生成配置失败: ' + e.message);
+      return { ok: false, message: e.message };
+    }
+  });
+
+  handle('profileConfig:reset', () => {
+    try {
+      const saved = writeProfileConfig(DEFAULT_PROFILE_CONFIG); // 等于出厂的字段不落盘 → 清空
+      reloadProfileConfig();
+      return { ok: true, saved };
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+  });
+
+  handle('accounts:genProfiles', async (_event, opts = {}) => {
+    const slots = Array.isArray(opts.slots) ? opts.slots : [];
+    if (!slots.length) return { ok: false, message: '没有要填的账号' };
+    // 用户在「账号 → 生成资料」改了原型池/禁用词/prompt 就立刻生效，不用重启软件
+    reloadProfileConfig();
+    const cfg = loadConfig();
+    /**
+     * 去重强度（2026-12-17）：界面上的「严格 / 标准 / 宽松」，默认严格。
+     * 认不出来的值一律按严格处理 —— 宁可多躲几个，也别悄悄放宽。
+     */
+    const wantLevel = String(opts.level || '').trim().toLowerCase();
+    const level = ['strict', 'standard', 'loose'].includes(wantLevel) ? wantLevel : 'strict';
+    try {
+      const r = await fillProfiles(slots, {
+        business: opts.business,
+        offer: opts.offer,
+        audience: opts.audience,
+        contact: opts.contact,
+        site: opts.site,
+        region: opts.region,
+        apiKey: String(cfg.deepseekApiKey || '').trim(),
+        // 全库口径：库里所有号的名字/用户名/签名都算占用，只有本批自己的旧值放过
+        exclude: collectProfileExclude(slots),
+        level,
+      });
+      return { ok: true, ...r };
+    } catch (e) {
+      return { ok: false, message: e.message || String(e) };
+    }
+  });
+
+  /**
+   * 批量出头像（2026-12-13）
+   * 已经有 avatar 的人跳过 —— 用户自己传的图不重出，除非显式 force。
+   * 串行出图（并发 4 路会排队，实测全超时），进度走 accounts:progress 推给界面。
+   */
+  handle('accounts:genAvatars', async (_event, opts = {}) => {
+    const personas = Array.isArray(opts.personas) ? opts.personas : [];
+    if (!personas.length) return { ok: false, message: '没有要出头像的人' };
+    /**
+     * 同时只跑一批（2026-12-19）：两批并行会共用 avatarAbort，
+     * 后点的「取消」掐掉的是先跑那批，界面上看起来就是取消没生效。
+     */
+    if (avatarAbort) return { ok: false, busy: true, message: '上一批头像还在出，等它跑完或先点取消' };
+    const cfg = loadConfig();
+    const send = (text) => {
+      try { mainWindow?.webContents.send('accounts:progress', { type: 'line', text }); } catch (_) { /* 窗口已关 */ }
+    };
+    // 两种出图方式推给界面的进度形状必须一样，界面只认一条通道
+    const sendAvatarLine = (i) => {
+      // sf-fail 是「这个图源失败了，换下一个源」，不是这张图失败 —— 用 ⚠️ 跟终态 ❌ 区分开
+      const tag = i.status === 'ok' ? '✅' : i.status === 'fail' ? '❌' : i.status === 'sf-fail' ? '⚠️' : i.status === 'skip' ? '⏭️' : '⏳';
+      const tail = i.status === 'ok'
+        ? `${Math.round(i.ms / 1000)}s → ${path.basename(i.file)}`
+        : (i.error || i.reason || '');
+      send(`${tag} [${i.index + 1}/${i.total}] ${i.name}${tail ? ` ${tail}` : ''}`);
+    };
+    /**
+     * 结构化进度（2026-12-19）：界面要显示「第 k/N 张」和失败张数，
+     * 光靠上面那条日志文本抠不出来。通道沿用本文件既有的 `accounts:progress`，
+     * 只是多一个 type —— 前端一个监听器就能同时收日志和进度。
+     */
+    const pushAvatarProgress = (info) => {
+      try {
+        mainWindow?.webContents.send('accounts:progress', {
+          type: 'avatar',
+          info: {
+            index: Number(info && info.index) || 0,
+            total: Number(info && info.total) || personas.length,
+            status: String((info && info.status) || ''),
+            name: String((info && info.name) || ''),
+          },
+        });
+      } catch (_) { /* 窗口已关 */ }
+    };
+    /**
+     * 新契约下 onProgress 每张图开始前、结束后各调一次。
+     * 开始那次只更新进度、不写日志行 —— 否则 20 张会刷出 40 行日志，重点全被淹掉。
+     */
+    const onAvatarProgress = (info) => {
+      if (info && info.status !== 'start') sendAvatarLine(info);
+      pushAvatarProgress(info);
+    };
+    /**
+     * 本地头像（2026-12-17）：纯 canvas 画，不联网、不花钱、不需要 SiliconFlow Key。
+     * 界面在没配 Key 时会自动走这条路 —— 头像缺一张不该把整条「一键改资料」卡死。
+     *
+     * 用动态 import：`src/avatar-local.js` 是后加的模块，静态 import 一旦文件没打进
+     * 包（旧安装目录/漏打包），整个主进程会起不来 —— 那样连账号页都打不开。
+     */
+    if (opts.local) {
+      let mod = null;
+      try {
+        mod = await import('../src/avatar-local.js');
+      } catch (e) {
+        return { ok: false, message: `本地头像模块加载失败：${e.message || e}`, files: [], failed: [], skipped: [] };
+      }
+      try {
+        const r = await mod.generateLocalAvatars(personas, {
+          existingShas: collectAvatarShas(),
+          onProgress: sendAvatarLine,
+        });
+        const files = Array.isArray(r?.files) ? r.files : [];
+        const failed = Array.isArray(r?.failed) ? r.failed : [];
+        const skipped = Array.isArray(r?.skipped) ? r.skipped : [];
+        /**
+         * 本地出图很快（毫秒级一张），没有中间进度可推，就在结果出来之后按**同一套行格式**
+         * 逐条补上 —— 界面只认 `accounts:progress` 一条通道，两种出图方式的日志不能长得不一样。
+         */
+        const total = personas.length;
+        const say = (tag, i, name, tail) => {
+          send(`${tag} [${Number(i) + 1}/${total}] ${name}${tail ? ` ${tail}` : ''}`);
+        };
+        for (const f of files) say('✅', f.index || 0, f.name || '', path.basename(String(f.file || '')));
+        for (const f of skipped) say('⏭️', f.index || 0, f.name || '', f.reason || '已有头像');
+        for (const f of failed) say('❌', f.index || 0, f.name || '', f.error || '');
+        return {
+          ok: !!r?.ok,
+          dir: String(r?.dir || ''),
+          files,
+          failed,
+          skipped,
+          message: r?.ok ? '' : (String(r?.reason || '') || failed[0]?.error || '一张都没出来'),
+        };
+      } catch (e) {
+        return { ok: false, message: e.message || String(e), files: [], failed: [], skipped: [] };
+      }
+    }
+    /**
+     * AI 出图这条路才需要 controller：一张一张 await 网络请求，只有 signal 能把它停住。
+     * 本地出图是毫秒级的，没有「正在等」的空档可打断，所以它不参与取消。
+     */
+    const controller = new AbortController();
+    avatarAbort = controller;
+    try {
+      const r = await generateAvatars(personas, {
+        apiKey: String(cfg.siliconflowApiKey || '').trim(),
+        baseUrl: String(cfg.imageBaseUrl || '').trim(),
+        // 空串不能直接传 —— generateAvatars 里 `opts.model || 默认` 对空串有效，
+        // 但显式 undefined 更明确，避免以后有人把判断改成 ?? 而误判
+        model: String(cfg.imageModel || '').trim() || undefined,
+        force: !!opts.force,
+        signal: controller.signal,
+        onProgress: onAvatarProgress,
+      });
+      // 取消是按契约 resolve 的（r.cancelled），已出完的图留在 r.files 里，不能当成报错
+      return { ok: r.ok, ...r, message: r.ok ? '' : (r.reason || (r.cancelled ? '已取消' : '')) };
+    } catch (e) {
+      // 兜底：万一 AbortSignal 以 reject 的方式穿出来，也按「取消」报，别让界面以为出图挂了
+      if (e && (e.name === 'AbortError' || controller.signal.aborted)) {
+        return { ok: false, cancelled: true, message: '已取消', files: [], failed: [], skipped: [] };
+      }
+      return { ok: false, message: e.message || String(e) };
+    } finally {
+      // 只清自己那把：理论上不会换手，但清之前对一下 id，别把下一批的把手抹掉
+      if (avatarAbort === controller) avatarAbort = null;
+    }
+  });
+
+  /**
+   * 取消批量出头像（2026-12-19）。
+   * 只 abort，不删已经出好的图 —— 用户要的是「停下来，出来的留着」。
+   * 没在跑的时候报 ok:false，界面按空闲态处理，不弹错。
+   */
+  handle('avatars:cancel', () => {
+    if (!avatarAbort) return { ok: false, message: '没有正在出的头像任务' };
+    try { avatarAbort.abort(); } catch (_) { /* 已经 abort 过 */ }
+    return { ok: true };
+  });
+
   handle('accounts:editProfiles', async (_event, opts = {}) => {
     if (editChild) return { ok: false, message: '资料修改任务正在进行中' };
     const jobs = Array.isArray(opts.jobs) ? opts.jobs.filter((j) => j && j.env) : [];
@@ -5654,10 +8474,28 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
 
     send('done', String(lastCode));
+    // 改资料跑完 → 广播给所有页面重读（2026-12-20 第二轮，同 accounts:syncProfiles）
+    try {
+      mainWindow?.webContents.send('profiles:updated', {
+        at: Date.now(),
+        envs: (Array.isArray(opts.jobs) ? opts.jobs : []).map((j) => j && j.env).filter(Boolean),
+      });
+    } catch (_) {
+      /* 窗口已关 */
+    }
     return { ok: lastCode === 0 || lastCode === 3, code: lastCode };
   });
 
   ipcMain.handle('accounts:cancel', async () => {
+    /**
+     * 2026-12-19：界面「取消」按钮走 preload 里已经暴露的 avatars:cancel 桥（cancelAccountAvatars），
+     * 主进程这里认出「正在出图」时先把它中止掉再返回 —— 下面那些 run-cancel.flag、杀子进程的操作
+     * 对纯 HTTP 出图没有意义，别顺带写脏一个 flag 文件。
+     */
+    if (avatarAbort) {
+      try { avatarAbort.abort(); } catch (_) { /* 已经 abort 过 */ }
+      return { ok: true, message: '已取消头像生成' };
+    }
     if (!loginChild && !syncChild && !editChild) return { ok: false, message: '没有正在进行的任务' };
     /**
      * 2026-12-02 改（上次判「做不了」的地方，这次换路子做成）：
@@ -5740,14 +8578,25 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     const dir = prof?.data_dir || path.join(FOX_DATA_DIR(), env);
     const dbFile = path.join(dir, 'cookies.sqlite');
     const out = { cookies: 0, loggedIn: null, lastActive: '', note: '' };
+    // 与 accounts:list 的 readCookieState 同一口径：环境目录 mtime 与 cookie 库 mtime 取更晚者
+    let lastActiveMs = 0;
+    try {
+      lastActiveMs = Number(fs.statSync(dir).mtimeMs) || 0;
+    } catch (_) {
+      /* 忽略 */
+    }
+    if (fs.existsSync(dbFile)) {
+      try {
+        const dbMs = Number(fs.statSync(dbFile).mtimeMs) || 0;
+        if (dbMs > lastActiveMs) lastActiveMs = dbMs;
+      } catch (_) {
+        /* 忽略 */
+      }
+    }
+    if (lastActiveMs > 0) out.lastActive = new Date(lastActiveMs).toISOString();
     if (!fs.existsSync(dbFile)) {
       out.note = '没有 cookie 库';
       return out;
-    }
-    try {
-      out.lastActive = fs.statSync(dbFile).mtime.toISOString();
-    } catch (_) {
-      /* 忽略 */
     }
     const mod = await loadSqlite();
     if (!mod) {
@@ -5800,6 +8649,70 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
     return out;
   };
+
+  /**
+   * 抓「账号自己的注册地区」（2026-12-06 实测出来的唯一可靠路子）。
+   *
+   * 老板给的法子（公开资料页源码里搜 `"region":`）抓到的是**访客 IP 地区**：
+   * 实测 @user-a、官方 @tiktok、以及库里标着 gb 的四个号，从洛杉矶出口抓全部返回 US。
+   *
+   * 真正的注册地区在**登录态**的 `https://www.tiktok.com/setting` 页面里：
+   *   `"storeRegion":"GB"` / `"ageGateRegion":"GB"`
+   * 这个值跟请求 IP 无关 —— 同一台机器出口是 US，storeRegion 照样是 GB。
+   * 实测（2026-12-06 19:5x，VM 内直连）：TK08=GB（账号文件里是空的，抓出来了）、
+   * TK01=GB、TK03=GB（与手填值一致）。
+   *
+   * 前提：这个环境**已经登录**（cookie 里有 sessionid）。没登录就拿不到，返回 via 说明原因。
+   */
+  const fetchAccountRegion = async (env) => {
+    // 环境可能被 FoxProfile 挪过目录（profiles.json 里有 data_dir），优先用真实路径
+    const profMap = (() => {
+      try { return readProfiles() || {}; } catch (_) { return {}; }
+    })();
+    const envKey = String(env).toUpperCase();
+    const dir = (profMap[envKey] && profMap[envKey].data_dir) || path.join(FOX_DATA_DIR(), envKey);
+    const dbFile = path.join(dir, 'cookies.sqlite');
+    if (!fs.existsSync(dbFile)) return { region: '', via: 'no-cookie-db' };
+    const mod = await loadSqlite();
+    if (!mod) return { region: '', via: 'no-sqlite' };
+    let cookieHeader = '';
+    try {
+      const db = new mod.DatabaseSync(dbFile, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT name,value FROM moz_cookies WHERE host LIKE '%tiktok%'").all() || [];
+        if (!rows.some((r) => r.name === 'sessionid')) return { region: '', via: 'not-logged-in' };
+        cookieHeader = rows.map((r) => `${r.name}=${r.value}`).join('; ');
+      } finally {
+        db.close();
+      }
+    } catch (_) {
+      return { region: '', via: 'db-busy' };
+    }
+    try {
+      const axios = (await import('axios')).default;
+      const r = await axios.get('https://www.tiktok.com/setting', {
+        timeout: 15000,
+        validateStatus: () => true,
+        maxRedirects: 3,
+        headers: {
+          cookie: cookieHeader,
+          'user-agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'accept-language': 'en-US,en;q=0.9',
+        },
+        responseType: 'text',
+      });
+      const html = typeof r.data === 'string' ? r.data : String(r.data || '');
+      // 优先 storeRegion（商店/内容地区 = 注册国），退一步 ageGateRegion
+      const m = html.match(/"storeRegion"\s*:\s*"([A-Za-z]{2})"/) || html.match(/"ageGateRegion"\s*:\s*"([A-Za-z]{2})"/);
+      const cc = m ? m[1].toUpperCase() : '';
+      return { region: /^[A-Z]{2}$/.test(cc) ? cc : '', via: cc ? 'storeRegion' : 'not-found' };
+    } catch (_) {
+      return { region: '', via: 'http-error' };
+    }
+  };
+  __fetchAccountRegionForSelfcheck = fetchAccountRegion;
 
   /** 内核没在跑时也要能说清"哪些端口其实是通的"（可能是别的进程占着/上次没退干净） */
   const listeningEnginePorts = async () => {
@@ -6112,7 +9025,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
      */
     let defaults = { screen: '', locale: '', changed: [] };
     try {
-      defaults = await applyEnvDefaultsHere(name);
+      // 用户自己填了时区 / 语言就按他填的来；没填才补出厂值（2026-12-17 C5 复审 P0：
+      // 原来这里什么都不传，紧接着的两次 applyEnvDefaultsHere 会把用户填的值无条件改回
+      // America/Los_Angeles + zh-CN，输入框等于白给）
+      defaults = await applyEnvDefaultsHere(name, { timezone: timezone || '', locale: locale || '' });
     } catch (_) { /* 设默认值失败不该拦着环境创建 */ }
 
     /**
@@ -6134,13 +9050,15 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       const ipc = await foxReq({ url: `/profiles/${encodeURIComponent(name)}/ip-check`, timeout: 25000 });
       geo = geoForCountry(ipc.data?.country);
       if (geo) {
-        const wantLocale = loadConfig().geoMatchLocale === true ? geo.locale : '';
-        const fixed = await applyEnvDefaultsHere(name, { timezone: geo.timezone, locale: wantLocale });
+        // 用户手填的时区 / 语言是明确意图，出口校准只补他没填的那一项（2026-12-17 C5 复审 P0）
+        const wantLocale = locale || (loadConfig().geoMatchLocale === true ? geo.locale : '');
+        const fixed = await applyEnvDefaultsHere(name, { timezone: timezone || geo.timezone, locale: wantLocale });
         defaults = { ...defaults, ...(fixed || {}) };
         addLog(
           'info',
-          `🌍 ${name} 出口在 ${geo.country} → 时区设成 ${geo.timezone}`
-            + `${wantLocale ? ` / 语言 ${wantLocale}` : '（语言保持中文；想跟着出口改就在配置里开 geoMatchLocale）'}`,
+          `🌍 ${name} 出口在 ${geo.country} → 时区设成 ${timezone || geo.timezone}`
+            + `${timezone ? '（你填的，没改）' : ''}`
+            + `${wantLocale ? ` / 语言 ${wantLocale}${locale ? '（你填的，没改）' : ''}` : '（语言保持中文；想跟着出口改就在配置里开 geoMatchLocale）'}`,
         );
       }
     } catch (_) { /* 出口查不到就保持默认，不拦创建 */ }
@@ -6257,7 +9175,8 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       await ensureFoxProfileHeaded().catch(() => false);
       // 启动前统一窗口尺寸（同上：Camoufox 会重写 fingerprint，不补一次就会变成 1920×1032）
       // 启动前把「窗口尺寸 + 界面语言」都设好（新建环境时已设过，这里复核防被改）
-      try { await applyEnvDefaultsHere(name); } catch (_) { /* 不拦启动 */ }
+      // 启动前把「窗口尺寸 + 界面语言」都设好；只补空值，已有值（用户手填的时区/语言）不动
+      try { await applyEnvDefaultsHere(name, { onlyIfEmpty: true }); } catch (_) { /* 不拦启动 */ }
       const res = await foxReq({
         method: 'POST',
         url: `/browser/${encodeURIComponent(name)}/launch?wait=true&focus=true`,
@@ -6413,8 +9332,122 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       }
     } catch (_) { /* 浏览器内核没起也要能删配置 */ }
 
-    // ② （2026-11-30 用户口径：「删了就彻底删除，不需要留该账号备份」）
-    //     这里原来会把 config/user.json 备份一份到 data/backups/ —— 已移除，删除不留痕。
+    /**
+     * ② 留指纹再删（2026-12-06 祥哥要求：「删掉的账号做个库，以后加新号前先查一下」）。
+     *
+     * 2026-11-30 的口径是「删了就彻底删除，不需要留该账号备份」，今天补了后半句：
+     * **账号本身不要了**（密码 / 2FA / cookie 这几步照旧删干净，一个字节不留），
+     * 但「这个号已经废了」这件事要留案底 —— 否则过几天忘了，又拿同一个用户名 / 邮箱
+     * 去注册或加号，白忙一场。
+     *
+     * 所以只往 `data/account-archive.json` 写**身份 + 判死结论**，不写任何凭据
+     * （见 `src/account-archive.js` 顶部说明）。状态是 ok 的号删掉不留档 ——
+     * 那是「不想用了」，不是「废了」，留了会让以后的查询全是假警报。
+     */
+    let archived = null;
+    let snapRec = null;
+    try {
+      const preState = readAccountsState()[env] || {};
+      let profPre = {};
+      try {
+        const p = path.join(DATA_DIR, 'data', 'account-profiles.json');
+        const all = fs.existsSync(p) ? fs.readJsonSync(p) : {};
+        profPre = (all && all[env]) || {};
+      } catch (_) { profPre = {}; }
+      let exitIp = '';
+      try {
+        const tk = proxyEngine.readAssign(DATA_DIR);
+        const slot = (tk.slots || []).find((s) => String(s.env).toUpperCase() === env);
+        exitIp = slot ? String(slot.exitIp || slot.ip || '') : '';
+      } catch (_) { exitIp = ''; }
+
+      /**
+       * 删之前把账号凭据备份一份（2026-12-06 补）。
+       *
+       * 上面注释一直写着「动手前备份一份」，但代码里从来没实现过这一段 ——
+       * 老板 18:1x 删掉 TK18 之后，`env-accounts.json` 和 `account-profiles.json`
+       * 里的邮箱、密码全没了，只有 `output/retry-*.txt` 碰巧还留着才算捞回来。
+       *
+       * 备份落 `data/backups/remove-<env>-<时间戳>.json`，不加密：
+       * 它跟 `env-accounts.json` 同源，本来就在这台机器上明文躺着，
+       * 这里只是多留一份快照，删错了能照着抄回去。
+       */
+      try {
+        const accFile = path.join(DATA_DIR, 'data', 'env-accounts.json');
+        if (fs.existsSync(accFile)) {
+          const bdir = path.join(DATA_DIR, 'data', 'backups');
+          fs.mkdirSync(bdir, { recursive: true });
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          const bfile = path.join(bdir, `remove-${env}-${stamp}.json`);
+          fs.copyFileSync(accFile, bfile);
+          steps.push(`已备份账号凭据：backups/${path.basename(bfile)}`);
+          /**
+           * 顺手把快照里这个 env 的身份捞出来（2026-12-06 补）。
+           *
+           * `readAccountsState()` 走的是 `readSecureJson`，开了加密时未必读得出来；
+           * 而留档最要紧的就是「用户名 + 邮箱」，缺了它就只剩一条空壳。
+           * 这份快照是刚从磁盘上拷的、不经任何解析层，拿来兜底最稳。
+           */
+          try {
+            const snap = JSON.parse(fs.readFileSync(accFile, 'utf8'));
+            snapRec = (snap && snap[env]) || null;
+          } catch (_) { snapRec = null; }
+        }
+      } catch (e) {
+        steps.push(`凭据备份失败（继续删除）：${String(e.message || e)}`);
+      }
+
+      /**
+       * 登录反复失败的号也要留档（2026-12-06 补，老板删 TK18 暴露的漏洞）。
+       *
+       * 这种号从没登上过，`accountState` 永远是空，原来会被判「不算废号」直接跳过 ——
+       * 于是最该记下来的那类废号反而一条都不记。但它跟被停用是一回事：
+       * 台账里还有 ≥3 次失败，说明已经进了 24 小时冷却、他放弃了。
+       *
+       * 2026-12-06 19:3x 再修：门槛 `>=3` 太高。老板新建 TK08、登 1 次被判
+       * 「重置密码」、当场删号，`failN=1` 照样被跳过 —— 档案里一条都没有。
+       * **删号这个动作本身就是判死**：他是在「登不上、不要了」的前提下才删的。
+       * 所以只要台账里有失败记录（≥1）就记 `login-failed`；只有明确 `ok`
+       * 且从未失败过的号（纯粹不想用了）才不留。
+       */
+      const accUser = String(preState.username || (snapRec && snapRec.username) || '');
+      const accMail = String(preState.email || (snapRec && snapRec.email) || '');
+      let failN = 0;
+      let failAt = '';
+      let failLast = '';
+      try {
+        const lf = path.join(DATA_DIR, 'data', 'login-failures.json');
+        const allFails = fs.existsSync(lf) ? fs.readJsonSync(lf) : {};
+        const failKey = `tiktok:${accUser.trim().toLowerCase()}`;
+        const fr = (allFails && allFails[failKey]) || null;
+        failN = Number((fr && fr.n) || 0);
+        failAt = String((fr && fr.at) || '');
+        failLast = String((fr && fr.last) || '');
+      } catch (_) { failN = 0; }
+      const preSt = String(profPre.accountState || '').trim().toLowerCase();
+      const deadState = preSt || (failN >= 1 ? 'login-failed' : '');
+
+      archived = archiveAccount(DATA_DIR, {
+        env,
+        platform: preState.platform || '',
+        username: accUser,
+        email: accMail,
+        accountName: profPre.name || profPre.nickname || '',
+        followers: profPre.followers,
+        exitIp,
+        state: deadState,
+        stateReason: profPre.accountStateReason
+          || (deadState === 'login-failed' ? `login-failed-x${failN}${failLast ? `-${failLast}` : ''}` : ''),
+        stateAt: profPre.accountStateAt || failAt || '',
+      });
+      if (archived.added) {
+        steps.push(archived.dead
+          ? '已留档：这个号记进「封禁档案」，以后拿它加号会先提醒'
+          : '已留档：当时状态正常也记进「封禁档案」（完整信息留着，以后能查）');
+      } else if (archived.reason) steps.push(`没有留档：${archived.reason}`);
+    } catch (e) {
+      steps.push(`留档失败（不影响删除）：${String(e.message || e)}`);
+    }
 
     // ③ 删浏览器内核环境
     let envDeleted = false;
@@ -6429,6 +9462,29 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     } catch (e) {
       steps.push(`环境删除失败（继续清配置）：${String(e.message || e)}`);
     }
+
+    /**
+     * ④ 之前先记下这个号在账号表里叫什么。
+     *
+     * 为什么必须赶在 ④ 之前：④ 一执行，账号就从 `user.json` 里消失了，之后再也查不到
+     * `name`（`02` / `INS01` 这种）—— 而闹钟名单（`warmupAccounts`）存的正是这个名字，
+     * 不是 `TK02` 这种环境名。漏了这步，下面 ④.5 就成了「拿 TK02 去名单里找 02」，
+     * 一个都摘不掉。
+     */
+    let victimNames = [];
+    try {
+      const cfgPath = path.join(DATA_DIR, 'config', 'user.json');
+      if (fs.existsSync(cfgPath)) {
+        const cfg = fs.readJsonSync(cfgPath);
+        victimNames = (cfg.accounts || [])
+          .filter((a) => [a.bitEnvId, a.browserEnv, a.name]
+            .filter(Boolean)
+            .map((x) => String(x).toUpperCase())
+            .includes(env))
+          .map((a) => String(a.name == null ? '' : a.name).trim())
+          .filter(Boolean);
+      }
+    } catch (_) { victimNames = []; }
 
     // ④ 清 config/user.json 的 accounts 项
     let cfgRemoved = 0;
@@ -6447,6 +9503,40 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       }
     } catch (e) {
       return { ok: false, message: `清配置失败：${String(e.message || e)}`, steps };
+    }
+
+    /**
+     * ④.5 把这个号从所有闹钟的名单里摘掉
+     *      （2026-12-06 祥哥：「封禁的账号我已经手动删除了，但打开闹钟里面的之前
+     *        选择的账号信息状态怎么没变」—— 删号不该在闹钟里留残影）。
+     *
+     * `schedule.json` 的账号名单是逗号串（`warmupAccounts: "02,05,07"`），
+     * 前面七步从来没碰过它。不清理的后果：号名留在配置里成了幽灵 ——
+     * 选号器按账号表渲染所以看不到它，但「已选 N 个」还算着它，
+     * 任务真跑到那一格才发现号没了（`scheduler.js:664` 拿不到账号就跳过）。
+     *
+     * 只改三个名单字段，任务本身（时间 / 模式 / 分钟数 / 开关）一个字节不动；
+     * 名单被摘空的闹钟保留成"没选号"，不替用户删闹钟（删错了他要重建）。
+     */
+    let schedPruned = { count: 0, jobs: [] };
+    try {
+      if (victimNames.length) {
+        const sFile = path.join(DATA_DIR, 'config', 'schedule.json');
+        if (fs.existsSync(sFile)) {
+          const sJobs = fs.readJsonSync(sFile);
+          const pr = pruneAccountFromJobs(sJobs, victimNames);
+          if (pr.changed) {
+            writeJsonAtomicSync(sFile, pr.jobs, 2);
+            schedPruned = { count: pr.changed, jobs: pr.hits };
+            const who = pr.hits.map((h) => `${h.time}${h.mode ? '（' + h.mode + '）' : ''}`).join('、');
+            steps.push(`已从 ${pr.hits.length} 个闹钟里移除它：${who}`);
+          } else {
+            steps.push('闹钟名单里本来就没有它');
+          }
+        }
+      }
+    } catch (e) {
+      steps.push(`清理闹钟名单失败（不影响删除）：${String(e.message || e)}`);
     }
 
     // ⑤ 清资料缓存 / 头像 / 凭据
@@ -6553,7 +9643,7 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
 
     addLog('warning', `🗑️ 已删除账号 ${env}：${steps.join('；')}`);
-    return { ok: true, env, envDeleted, cfgRemoved, steps, released };
+    return { ok: true, env, envDeleted, cfgRemoved, steps, released, schedPruned };
   });
 
   handle('envs:delete', async (_e, payload = {}) => {
@@ -6756,6 +9846,30 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     };
   });
 
+  /**
+   * 导出已存清单（2026-12-10 老板：「配置的 SK5 能不能也做账号一样这种，方便复制或者导出」）。
+   *
+   * 界面上那张表是 publicNode 脱敏后的（只有 user、没有 pass），所以导出只能在这里
+   * 直接读 data/proxy-nodes.json 拼完整的 `host:port:user:pass` —— 与卖家给的 4 段式一致，
+   * 复制出去能直接交付，也能原样粘回上面的「粘贴区」重新导入（解析器认这个格式）。
+   * 到期日按需附在行尾：解析器把 `#` 之后当注释剥掉，所以带回去不脏。
+   */
+  handle('proxy:exportSk5', async (_e, payload = {}) => {
+    const withExpiry = payload.withExpiry === true;
+    const { nodes } = proxyEngine.readNodes(DATA_DIR);
+    if (!nodes.length) {
+      return { ok: false, count: 0, text: '', message: '清单是空的，先粘几条 SK5 再导出' };
+    }
+    const lines = nodes.map((n) => {
+      const base = n.user
+        ? `${n.host}:${n.port}:${n.user}:${n.pass || ''}`
+        : `${n.host}:${n.port}`;
+      const exp = withExpiry ? String(n.expiresAt || '').trim() : '';
+      return exp ? `${base} #${exp}` : base;
+    });
+    return { ok: true, count: lines.length, text: lines.join('\n') };
+  });
+
   /** 保存清单 + 按现有台账重建内核 */
   handle('proxy:saveSk5', async (_e, payload = {}) => {
     const text = String(payload.text || '');
@@ -6768,17 +9882,34 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     let finalNodes = [];
     let added = 0;
     let skipped = 0;
+    let pickedExpiry = '';
+    // 粘贴区「这批到期日」：格式不对外当场报，别默默存成空（初审：这段校验原来只在 merge 分支，replace 会静默丢弃）
+    const wantExpiry = String(payload.expiresAt || '').trim();
+    pickedExpiry = wantExpiry ? normalizeExpiry(wantExpiry) : '';
+    if (wantExpiry && !pickedExpiry) {
+      return { ok: false, message: `到期日看不懂（收到「${wantExpiry}」），要 2027-03-15 这种写法` };
+    }
     if (mode === 'merge') {
       const prev = proxyEngine.readNodes(DATA_DIR);
-      const m = proxyEngine.mergeNodes(prev.nodes, r.nodes);
+      const m = proxyEngine.mergeNodes(prev.nodes, r.nodes, { expiresAt: pickedExpiry });
       finalNodes = m.nodes;
       added = m.added;
       skipped = m.skipped;
-      const raw = [prev.raw, text].filter((x) => String(x || '').trim()).join('\n');
+      // raw 是「原始粘贴文本」存档：只在真有新增时追加，且按行去重（否则反复粘贴会让 raw 越长越脏）
+      let raw = prev.raw;
+      if (m.added) {
+        const lines = [...String(prev.raw || '').split('\n'), ...String(text || '').split('\n')]
+          .map((s) => s.trim())
+          .filter(Boolean);
+        raw = [...new Set(lines)].join('\n');
+      }
       proxyEngine.saveNodes(DATA_DIR, { nodes: finalNodes, raw });
     } else {
-      finalNodes = r.nodes;
-      proxyEngine.saveNodes(DATA_DIR, { nodes: r.nodes, raw: text });
+      // 替换全部时，整份清单都算「这批」，日期框填了就落到每一条（节点自己带到期日的优先）
+      finalNodes = pickedExpiry
+        ? r.nodes.map((n) => ({ ...n, expiresAt: n.expiresAt || pickedExpiry }))
+        : r.nodes;
+      proxyEngine.saveNodes(DATA_DIR, { nodes: finalNodes, raw: text });
     }
 
     // 台账：只保留 nodeIndex 仍在清单范围内的分配（merge 时节点只增不减，一般原样保留）
@@ -6803,11 +9934,15 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         : `🔌 SK5 清单已${howMany}，但内核没起来：${eng.message}`,
     );
     return {
-      ok: eng.ok,
+      // ok 只代表「清单已落盘」；内核没起来单独用 kernelError 报，别让前端把已保存的当成保存失败
+      // （否则老板会再点一次，又全重复——2026-12-13 复审发现）
+      ok: true,
+      kernelError: eng.ok ? '' : String(eng.message || '内核没起来'),
       count: totalCount,
       added,
       skipped,
       mode,
+      expiresAt: pickedExpiry,
       nodes: finalNodes.map(publicNode),
       rejected: r.rejected,
       assigned: keep.length,
@@ -6931,6 +10066,34 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
   });
 
   /**
+   * 清单体检（2026-12-12 老板：「已经存的所有 SK5，打开这个页面都要自动测试通不通，不通是什么问题」）。
+   *
+   * 不碰台账、不重建内核、不分配到任何环境 —— 只是逐条跟节点握手拿出口 IP（唯一副作用：日志里追加一行汇总）。
+   * 每条能回来的原因：通 / 认证失败 / 连不上 / 出口不通（详见 engine.probeNode 注释）。
+   */
+  handle('proxy:probeNodes', async (_e, payload = {}) => {
+    const wanted = Array.isArray(payload.indexes) ? payload.indexes.map((x) => Number(x)) : null;
+    const all = proxyEngine.readNodes(DATA_DIR).nodes || [];
+    const list = wanted ? all.filter((n) => wanted.includes(Number(n.index))) : all;
+    if (!list.length) return { ok: true, results: [], live: 0, dead: 0, at: Date.now() };
+
+    const results = await proxyEngine.probeNodes(list, { concurrency: 8, timeout: 9000 });
+    const live = results.filter((r) => r.ok).length;
+    const dead = results.length - live;
+    const why = new Map();
+    for (const r of results) {
+      if (r.ok) continue;
+      why.set(r.reason || '失败', (why.get(r.reason || '失败') || 0) + 1);
+    }
+    const summary = [...why.entries()].map(([k, v]) => `${k} ${v}`).join('、');
+    addLog(
+      dead ? 'warning' : 'info',
+      `🔌 SK5 体检 ${results.length} 条：通 ${live}，不通 ${dead}${dead ? `（${summary}）` : ''}`,
+    );
+    return { ok: true, results, live, dead, at: Date.now() };
+  });
+
+  /**
    * 单条删除（×）：被台账占用的**拒绝**（绝不静默删掉正在用的出口）；
    * 未占用时清单与台账同一笔事务（applyDeleteNode 里一起写或一起回滚），
    * 删除后后面所有节点 index 前移、台账 nodeIndex 同步前移，再重建内核。
@@ -6981,6 +10144,158 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     };
   });
 
+  /**
+   * 一键删掉不通的节点（2026-12-12 老板：「加个按钮，可以一键删除不通的 SK5，
+   * 并且一键解绑环境，不留痕迹」）。
+   *
+   * 前端传 targets = 体检结论为「不通」的那几条，带 host/port/账号指纹。
+   * 后端逐条核对指纹（三样全等才算同一条），对不上的跳过并报 stale ——
+   * 探测完到点按钮之间清单可能被改过，index 会漂，照 index 硬删就是删错出口。
+   *
+   * 「解绑」必须两手都做（2026-12-12 复审指出，只摘台账等于没解绑）：
+   *   ① `proxy-assign.json` 摘掉这些环境的 slot；
+   *   ② 浏览器内核里把该环境的 `proxy` 改回空串 —— 只摘台账的话档案还写着
+   *      `socks5://127.0.0.1:P`，而 P 已经不在内核里 → 判 block（不是直连），
+   *      更糟的是 P 会被下一个新环境重新分走，老环境启动就蹭上新环境的出口（两号同 IP）。
+   *
+   * 有环境正在跑就不重启内核（重启会把在跑的号瞬断 2~3 秒），只写盘 + 提示下次生效。
+   */
+  handle('proxy:purgeDead', async (_e, payload = {}) => {
+    const list = Array.isArray(payload.targets) ? payload.targets : [];
+    const { nodes } = proxyEngine.readNodes(DATA_DIR);
+    const wanted = [];
+    let stale = 0;
+    for (const t of list) {
+      const i = Number(t?.index);
+      const cur = nodes[i];
+      if (!Number.isInteger(i) || !cur) {
+        stale += 1;
+        continue;
+      }
+      // 地址 + 端口 + 账号三样全等才算"还是那一条"：同 IP:端口 挂多个账号时少比一样就删错
+      const same =
+        String(cur.host) === String(t?.host ?? '').trim() &&
+        Number(cur.port) === Number(t?.port) &&
+        String(cur.user || '') === String(t?.user || '');
+      if (!same) {
+        stale += 1;
+        continue;
+      }
+      wanted.push(i);
+    }
+    if (!wanted.length) {
+      return {
+        ok: false,
+        count: 0,
+        removed: 0,
+        unbound: [],
+        unboundFailed: [],
+        stale,
+        kept: nodes.length,
+        restart: 'none',
+        activeEnvs: [],
+        message: stale
+          ? '清单在这期间变过，那条已经不是原来那条了，等它重测完再点'
+          : '没有要删的条目',
+      };
+    }
+
+    const r = applyPurgeNodes({ dataDir: DATA_DIR, indexes: wanted });
+    if (!r.ok) {
+      addLog('warning', `🔌 批量删除没做成：${r.message}`);
+      return {
+        ok: false,
+        count: 0,
+        removed: 0,
+        unbound: [],
+        unboundFailed: [],
+        stale,
+        kept: nodes.length,
+        restart: 'none',
+        activeEnvs: [],
+        message: r.message,
+      };
+    }
+
+    const kept = r.nodes.length;
+    const unbound = Array.isArray(r.unbound) ? r.unbound : [];
+
+    // ① 解绑落到环境档案上（清 proxy 就是直连）；清不掉的点名报出来，绝不静默
+    const unboundOk = [];
+    const unboundFailed = [];
+    for (const env of unbound) {
+      try {
+        const res = await foxReq({
+          method: 'PATCH',
+          url: `/profiles/${encodeURIComponent(env)}`,
+          body: { proxy: '' },
+          timeout: 30000,
+        });
+        if (res.status >= 400) unboundFailed.push(`${env}（HTTP ${res.status}）`);
+        else unboundOk.push(env);
+      } catch (e) {
+        unboundFailed.push(`${env}（没连上浏览器内核）`);
+      }
+    }
+
+    // ② 内核重启：有号在跑就延后，别为了删几条节点把在跑的号掐断
+    let activeEnvs = [];
+    try {
+      const b = await foxReq({ url: '/browser', timeout: 8000 });
+      activeEnvs = (Array.isArray(b.data?.running) ? b.data.running : []).map((x) => String(x));
+    } catch (_) {
+      /* 读不到就当没有在跑的 */
+    }
+    let restart = 'none';
+    let engineMsg = '';
+    if (activeEnvs.length) {
+      restart = 'deferred';
+    } else if (kept) {
+      const eng = await proxyEngine.restartEngine({
+        dataDir: DATA_DIR,
+        bin: xrayBin(),
+        ports: proxyEngine.ENGINE_PORTS,
+        nodes: r.nodes,
+        slots: r.slots,
+      });
+      restart = eng.ok ? 'ok' : 'failed';
+      if (!eng.ok) engineMsg = eng.message;
+    } else {
+      await proxyEngine.stopEngine();
+      restart = 'stopped';
+    }
+
+    addLog(
+      restart === 'failed' || unboundFailed.length ? 'warning' : 'success',
+      `🔌 已删掉 ${r.removed} 条不通的 SK5，清单剩 ${kept} 条` +
+        `${unboundOk.length ? `；${unboundOk.length} 个环境已解绑（${unboundOk.join('、')}）` : ''}` +
+        `${unboundFailed.length ? `；${unboundFailed.length} 个环境没解绑成功：${unboundFailed.join('、')}` : ''}` +
+        `${
+          restart === 'ok'
+            ? '，内核已重建'
+            : restart === 'deferred'
+              ? `，有 ${activeEnvs.length} 个环境在跑，内核没重启（关掉它们或重启应用后生效）`
+              : restart === 'stopped'
+                ? '，清单已空，内核已停'
+                : restart === 'failed'
+                  ? `；内核没重建成功：${engineMsg}`
+                  : ''
+        }`,
+    );
+    return {
+      ok: true,
+      count: kept,
+      removed: r.removed,
+      unbound: unboundOk,
+      unboundFailed,
+      stale,
+      kept,
+      restart,
+      activeEnvs,
+      message: engineMsg ? `清单已存盘，但内核重启失败：${engineMsg}` : '',
+    };
+  });
+
   /** 分配：选中的环境按顺序拿第 1..N 条 SK5（一条环境一条出口，绝不共用） */
   handle('proxy:assignSk5', async (_e, payload = {}) => {
     const envs = Array.isArray(payload.envs)
@@ -7007,6 +10322,14 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     const keep = cur.slots.filter((s) => !envSet.has(String(s.env).toUpperCase()));
     // 本次勾选里「已经绑过节点」的环境：重排时保留原节点，避免账号 IP 无故变动
     const redo = cur.slots.filter((s) => envSet.has(String(s.env).toUpperCase()));
+    /**
+     * 2026-12-12 老板：「账号和环境没问题，是 SK5 不通，怎么解除环境和 SK5 的绑定」。
+     *
+     * 默认保留原节点（上面那条防 IP 漂移的规矩），于是节点死了也换不掉 ——
+     * 勾上环境点「确认分配」等于什么都没做。force=true 时把旧台账当没有，
+     * 让 planAssignments 从**闲置**里重挑一条（旧节点回到闲置池，可随后删）。
+     */
+    const force = payload.force === true;
     const plan = planAssignments({
       envs,
       profiles,
@@ -7014,7 +10337,13 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       ports: proxyEngine.ENGINE_PORTS,
       keep,
       usedNodeIndexes: keep.map((s) => s.nodeIndex),
-      currentSlots: redo,
+      currentSlots: force ? [] : redo,
+      /**
+       * force 时把勾选环境的**老节点**点名排除：它们刚退回闲置池，
+       * 不排除的话线性扫描第一个空位又是同一条（0–30 被占、31/32 刚空出来 → 又回去），
+       * 界面上表现为「勾了换一条闲置，点了还是原来那条死节点」（2026-12-12 老板实测）。
+       */
+      excludeNodeIndexes: force ? redo.map((s) => s.nodeIndex) : [],
     });
     if (!plan.ok) return { ok: false, message: plan.message, rejected: [] };
 
@@ -7295,6 +10624,76 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
     }
   };
 
+  /**
+   * 封禁档案（2026-12-06 祥哥要求）—— 被封禁 / 要验证的号删除时留下的指纹。
+   *
+   * 只读列表 + 手动删某条，**没有编辑**：档案是事实记录，改了就失去意义。
+   * 数据在 `data/account-archive.json`，只存身份不存凭据（见 src/account-archive.js）。
+   */
+  handle('archive:list', async () => {
+    const db = readArchive(DATA_DIR);
+    const list = (Array.isArray(db.records) ? db.records : []).map((r, i) => ({ ...r, index: i }));
+    // 新的在前：老板翻这个页面多半是看最近死的那几个
+    list.sort((a, b) => String(b.archivedAt || '').localeCompare(String(a.archivedAt || '')));
+    return { ok: true, list, updatedAt: db.updatedAt || '', total: list.length };
+  });
+
+  /** 加号前查一下：这个用户名 / 邮箱以前是不是废过。`usable:false` 就是别折腾了。 */
+  handle('archive:check', async (_e, q = {}) => {
+    const hits = checkArchive(DATA_DIR, {
+      username: q.username,
+      email: q.email,
+      env: q.env,
+    });
+    /**
+     * 2026-12-06 老板踩到的坑（严重）：
+     *   TK12 已经在用 `demo_handle_c@example.invalid` 登录着，他去「封禁档案」页查这个邮箱，
+     *   界面回「可以用 / 档案里没有这个号」—— 于是他照样建了 TK04，同一个 TikTok 号
+     *   在两个环境里各登录一次（TK04: 2026-12-06T08:02:59Z，TK12: 2026-12-03T16:50:04Z）。
+     *
+     * 根因：`account-archive.json` 只收**已经删掉的死号**，活着的号根本不在档案里，
+     * 所以查任何在用的号都返回「可以用」。查重必须同时查**活号台账** `env-accounts.json`。
+     *
+     * 这里只读不改：命中就把占用它的环境一起返回，界面说清「已经被 TK12 用着」。
+     * 不自动挡着不让建 —— 老板可能确实是想给同一个号换环境（比如 TK12 那个环境废了）。
+     */
+    const key = String(q.username || q.email || q.env || '').trim().toLowerCase();
+    const inUse = [];
+    if (key) {
+      try {
+        const state = readAccountsState();
+        for (const [env, rec] of Object.entries(state || {})) {
+          const u = String((rec && rec.username) || '').trim().toLowerCase();
+          const m = String((rec && rec.email) || '').trim().toLowerCase();
+          if ((u && u === key) || (m && m === key) || String(env).trim().toLowerCase() === key) {
+            inUse.push({
+              env,
+              username: (rec && rec.username) || '',
+              email: (rec && rec.email) || '',
+              at: (rec && rec.at) || '',
+            });
+          }
+        }
+      } catch (e) {
+        // 读不到台账就明说查不全，别让界面拿「可以用」糊弄过去
+        addLog('warning', `⚠️ 查重用台账读取失败：${String(e.message || e)}`);
+      }
+    }
+    return {
+      ok: true,
+      // usable 只看「真死号 + 正在被别的环境用」；自己以前删过（deleted）不算不能用。
+      usable: hits.filter((h) => h.record && h.record.state !== 'deleted').length === 0 && inUse.length === 0,
+      hits: hits.map((h) => ({ matchedBy: h.matchedBy, record: h.record })),
+      inUse,
+    };
+  });
+
+  /** 删档案里的一条（老板确认「这个号我真要再用」，不想以后再被提醒）。 */
+  handle('archive:remove', async (_e, index) => {
+    const r = removeArchiveAt(DATA_DIR, index);
+    return r.ok ? { ok: true, removed: r.removed } : { ok: false, message: r.message };
+  });
+
   handle('accounts:launch', async (_e, env, action = 'launch') => {
     const cfg = loadConfig();
     const base = String(cfg.foxApiBase || 'http://127.0.0.1:8000/api/v1').replace(/\/+$/, '');
@@ -7314,7 +10713,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       if (action !== 'stop') {
         try {
           const r = applyUniformScreen(env);
-          if (r && r.ok === false) addLog('warning', `⚠️ ${env} 窗口尺寸统一失败：${r.note || ''}`);
+          if (r && r.ok === false) {
+            if (r.note === '没有 fingerprint.json') addLog('info', `⏳ ${env} 是新环境，指纹文件要等它第一次启动后才生成，窗口尺寸下次启动再统一`);
+            else addLog('warning', `⚠️ ${env} 窗口尺寸统一失败：${r.note || ''}`);
+          }
         } catch (_) { /* 统一失败不该拦着启动 */ }
       }
 
@@ -7506,6 +10908,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         onlyToday: opts?.includeOld === true ? false : true,
         maxCount: 0,
         platform,
+        // #26 整号暂停必须带上本轮的号：未发布的会话没有 `.published`，也就没有 env，
+        // 只靠标记反推对「同号下一条」恒为假（2026-12-21 复审 P0）。这里是真实发布路径，
+        // 不传等于规则只活在 publisher/index.js 那条没人走的线上。
+        env: envId,
       });
       const unpublished = candidates;
       if (opts?.includeOld === true) {
@@ -7530,12 +10936,26 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         //   ② 只在 Ins 发过的条目（有 .published-instagram.json、无 .published）仍在列表里 →
         //      可能二次发 Ins，重复作品。
         // 口径与 6690 行同一份：勾选也按目标平台自己的标记扫。
-        const all = scanUnpublished({ outputDir: outDir, today: localDateStr(), onlyToday: false, maxCount: 0, platform }).pending;
+        // 勾选同样要带 env：否则被整号暂停的号还能通过手动勾选发出去（拦不住）
+        const all = scanUnpublished({ outputDir: outDir, today: localDateStr(), onlyToday: false, maxCount: 0, platform, env: envId }).pending;
         picked = all
           .filter((p) => pickKeys.some((k) => (k.startsWith('/') ? `/${p.session}` === k : `${p.date}/${p.session}` === k)))
           .sort((a, b) => (a.date === b.date ? (a.time < b.time ? -1 : 1) : (a.date < b.date ? -1 : 1)));
         const missing = pickKeys.length - picked.length;
         if (picked.length === 0) {
+          // 2026-12-17（复审 review-113113 P2）：勾到一条「文案填不准已停发」的条目时，
+          // 它本来就不在 pending 里 —— 老文案说「可能刚被发过」会让人以为内容已经发出去了。
+          // 必须和用户勾的那几条求交（2026-12-17 复审 review-113115 P2）：
+          // `skippedRows` 覆盖 output 下所有会话（含旧日期），不筛就会把「你勾的那条其实已发成功」
+          // 报成「文案填不准、内容没发出去…手动发一下」—— 那会诱发重复发布。
+          const stopped = skippedRows.filter((s) => s.reason === 'caption-fail'
+            && pickKeys.some((k) => (k.startsWith('/') ? `/${s.session}` === k : `${s.date}/${s.session}` === k)));
+          if (stopped.length) {
+            addLog('error', `❌ 勾选的条目今天文案连续填不准、已停发待人工（跳出 ${stopped.length} 条）：`
+              + stopped.slice(0, 3).map((s) => `${s.date}/${s.session}`).join('、')
+              + ' —— 内容没发出去，去掉这行重跑生成或手动发');
+            return { ok: false, message: '勾选的条目文案填不准已停发' };
+          }
           addLog('error', '❌ 勾选的条目已经不在待发列表里（可能刚被发过），本轮不动');
           return { ok: false, message: '勾选的条目不在待发列表里' };
         }
@@ -7547,7 +10967,12 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         // 积压几十条时会有一堆 old-date（旧日期）/published，按原因聚合成一行，
         // 只把"需要人管"的明细（未确认 / 合成失败 / 标记损坏）逐条打出来。
         addLog('info', `⏭️ 跳过 ${skippedRows.length} 条：${summarizeSkips(skippedRows)}`);
-        const needAttention = skippedRows.filter((s) => ['unconfirmed', 'failed-synthesize', 'failed-broken'].includes(s.reason));
+        // D12（2026-12-08）：「已发出但未确认」（failed-published）也必须进这一栏。
+        // 它和「合成失败」「标记损坏」一样是要人来判断的，不能跟着 old-date / published
+        // 一起被聚合成一行计数 —— 那样客户永远不知道有内容卡在半空中。
+        // 2026-12-17：'caption-fail'（文案填不准已停发）也必须进这一栏 ——
+        // 否则它跟着 published/old-date 被聚合成一行计数，客户以为内容凭空消失了。
+        const needAttention = skippedRows.filter((s) => ['unconfirmed', 'failed-published', 'pending-confirm', 'failed-synthesize', 'failed-broken', 'caption-fail'].includes(s.reason));
         for (const s of needAttention.slice(0, 8)) {
           addLog('warning', `   · ${s.date}/${s.session}: ${s.detail || s.reason}`);
         }
@@ -7837,12 +11262,26 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       const cdir = path.join(DATA_DIR, 'output', date);
       if (!fs.existsSync(cdir)) return null;
       // collect-HHMM.json = 全量轮次；collect-HHMM-single.json = 单号重采/部分采集（2026-11-07）
+      // collect-quick.json = 养号/发布/登录顺手采的累加证据（2026-12-10）
       const all = fs.readdirSync(cdir).filter(f => /^collect-\d{4}(-single)?\.json$/.test(f)).sort();
-      if (!all.length) return null;
-      const fullFiles = all.filter(f => !f.endsWith('-single.json'));
+      // ⚠️ readOne 必须先定义再用：`const` 不提升，放在下面会 TDZ（复审抓到的真 bug）
       const readOne = (f) => {
         try { return fs.readJsonSync(path.join(cdir, f)); } catch (_) { return null; }
       };
+      /**
+       * 即时采集的证据单独一份（`src/collector/quick.js` 写）。
+       *
+       * 为什么必须并进来（老板 2026-12-10 19:33 截图）：22 个号表格全绿，
+       * 页头却写「采集完成 1/22 个账号」—— 因为页头只读全量采集器的证据，
+       * 而当天真正抓数的是养号/发布顺手采的那一轮。数据在库里、页头看不见 = 看着像没同步。
+       *
+       * 它按「账号+平台」累加（不是一轮一个文件），所以放最后参与合并，
+       * 后采的覆盖先采的，与 perAcc 的合入顺序一致。
+       */
+      const quickFile = path.join(cdir, 'collect-quick.json');
+      const quickEv = fs.existsSync(quickFile) ? readOne('collect-quick.json') : null;
+      if (!all.length && !quickEv) return null;
+      const fullFiles = all.filter(f => !f.endsWith('-single.json'));
       // 页头（采集完成 N/M 个账号）要拿**覆盖账号最多的那一轮**，不能简单取"最后一个文件"：
       // 老版本的单号重采（v1.9.19 及以前）没有 scoped 标记、文件名也没 -single 后缀，
       // 直接排在最后会把页头从「10/11」改写成「1/1」（2026-11-07 实测踩到）。
@@ -7865,7 +11304,9 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       const perAcc = new Map();
       const failAcc = new Map();
       const keyOf = (name, platform) => `${name}|${String(platform || '')}`;
-      for (const f of all) {
+      // 即时采集证据排在最后：后采的覆盖先采的（同一天多次顺手采也能合并，不会只剩一个号）
+      const mergeList = [...all, ...(quickEv ? ['collect-quick.json'] : [])];
+      for (const f of mergeList) {
         const ev = readOne(f);
         if (!ev) continue;
         for (const a of (Array.isArray(ev.accounts) ? ev.accounts : [])) {
@@ -7878,7 +11319,9 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
             platform,
             metrics: Number(a.metrics) || 0,
             missing: Array.isArray(a.missing) ? a.missing.map(String) : [],
-            at: String(ev.atLocal || ''),
+            // atLocal 是新证据才有的字段；老证据（v1.13.4x 及以前）只有 at，
+            // 只认 atLocal 会让整张日报的「采集于」列全是空格（2026-12-10 实测）
+            at: String(ev.atLocal || ev.at || ''),
           });
           failAcc.delete(k);   // 这一轮它采到了，撤掉更早的失败记录
         }
@@ -7897,7 +11340,11 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
             platform,
             reason: String(fl.reason || ''),
             insufficient: !!fl.insufficient,
-            at: String(ev.atLocal || ''),
+            // 2026-12-05：分析页只出导航条（页面没加载完）与「账号没数据」分开，界面文案不同
+            unrendered: !!fl.unrendered,
+            // atLocal 是新证据才有的字段；老证据（v1.13.4x 及以前）只有 at，
+            // 只认 atLocal 会让整张日报的「采集于」列全是空格（2026-12-10 实测）
+            at: String(ev.atLocal || ev.at || ''),
           });
         }
       }
@@ -7913,20 +11360,25 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       );
       // 最近一次采集动作的时间（可能是某个号的重采），界面上"采集时间"用它更贴近现实
       let lastAt = String(headEv.atLocal || headEv.at || '');
-      for (const f of all) {
+      for (const f of mergeList) {
         const ev = readOne(f);
         const t = String((ev && (ev.atLocal || ev.at)) || '');
-        if (t) lastAt = t;
+        // 取「最大的时间」而不是「遍历到的最后一个」：mergeList 里 collect-quick.json
+        // 排在 collect-2221-single.json 之后，取最后一条会让蓝条永远停在上一轮全量采集
+        // （2026-12-10 实测：22:21 单号重采后，蓝条仍写 20:23:21）
+        if (t && t > lastAt) lastAt = t;
       }
 
       return {
-        at: headEv.atLocal || headEv.at || '',
+        at: headEv.atLocal || headEv.at || (quickEv && (quickEv.atLocal || quickEv.at)) || '',
         lastAt,
         ok: perAcc.size > 0,
         total: accTotal,
         totalEnabled: accTotal,
         collected: perAcc.size,
         insufficient: Number(headEv.insufficient) || 0,
+        // 分析页只出导航条（页面没加载完）的号数：跟"数据不足"分开，界面文案不同
+        unrendered: Number(headEv.unrendered) || 0,
         // notFull = 数据不足 + 只拿到主页数字的总数（老证据文件没有这个字段，退回 insufficient）
         notFull: Number(headEv.notFull ?? headEv.insufficient) || 0,
         partial: Number(headEv.partial) || 0,
@@ -8026,7 +11478,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         if (fs.existsSync(metaPath)) {
           const autoMeta = fs.readJsonSync(metaPath);
           for (const [k, v] of Object.entries(autoMeta)) {
-            if (!accountMeta[k]) accountMeta[k] = v;
+            // 2026-12-14：老文件里的键是 `12` 这种短名，这里的账号名是 `TK12` ——
+            // 不归一就永远对不上，界面昵称只能显示空。读的时候兼容两种写法。
+            const nk = /^[A-Za-z]/.test(String(k)) ? String(k).toUpperCase() : `TK${String(k).padStart(2, '0')}`;
+            if (!accountMeta[nk]) accountMeta[nk] = v;
           }
         }
       } catch (_) {}
@@ -8213,15 +11668,8 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
    */
   ipcMain.handle('platforms:addAccount', async (_event, payload = {}) => {
     const plat = String(payload.platform || '').toLowerCase();
-    // 各平台的环境名前缀（决定 YT01 / FB01 这种命名）
-    const PREFIX = {
-      tiktok: 'TK',
-      instagram: 'INS',
-      youtube: 'YT',
-      facebook: 'FB',
-      x: 'X',
-      xiaohongshu: 'XHS',
-    };
+    // 各平台的环境名前缀（决定 YT01 / FB01 这种命名）—— 和导入共用同一份，别再抄一遍
+    const PREFIX = ENV_PREFIX;
     const prefix = PREFIX[plat];
     if (!prefix) return { ok: false, message: `不支持的平台: ${plat || '(空)'}` };
 
@@ -8244,6 +11692,23 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         addLog('warn', `⚠️ ${envName} 没建成：${r.message || '未知原因'}`);
         return r;
       }
+
+      /**
+       * 2026-12-06：记下这个环境的"生日"。
+       * 环境名会被复用（删掉 TK01 再新建还是 TK01），而发布账本按 env 归档，
+       * 不记这一刻，新号的账号页会显示上一任 TK01 的最后发布时间（老板 12-06 亲自踩到）。
+       * 账号页读它来切掉更早的账本行，见 `getPublishTimes()`。
+       */
+      try {
+        const bornFile = path.join(DATA_DIR, 'data', 'env-created.json');
+        fs.mkdirSync(path.dirname(bornFile), { recursive: true });
+        const born = fs.existsSync(bornFile) ? (JSON.parse(fs.readFileSync(bornFile, 'utf-8')) || {}) : {};
+        born[envName] = new Date().toISOString();
+        fs.writeFileSync(bornFile, JSON.stringify(born, null, 2), 'utf-8');
+      } catch (e) {
+        addLog('warn', `环境生日台账写入失败（不影响使用）：${String(e.message || e)}`);
+      }
+
       const nodeLabel = r.exit && r.exit.host ? `${r.exit.host}:${r.exit.nodePort}` : '已分配';
       addLog('success', `✅ 已新建环境 ${envName} 并绑定到 ${plat}（出口 ${nodeLabel}），去「账号」页点登录`);
       return {
@@ -8515,7 +11980,9 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         if (fs.existsSync(metaPath)) {
           const autoMeta = fs.readJsonSync(metaPath);
           for (const [k, v] of Object.entries(autoMeta)) {
-            if (!pushMeta[k]) pushMeta[k] = v.username || '';
+            // 同 10684：短名 `12` 补成 `TK12` 再对，否则日报里这个号的昵称永远是空的
+            const nk = /^[A-Za-z]/.test(String(k)) ? String(k).toUpperCase() : `TK${String(k).padStart(2, '0')}`;
+            if (!pushMeta[nk]) pushMeta[nk] = v.username || '';
           }
         }
       } catch (_) {}
@@ -8529,39 +11996,18 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
         }
       } catch (_) {}
 
-      // 组装日报文本
-      const platformEmoji = { tiktok: '🎵', xiaohongshu: '📕', facebook: '📘', instagram: '📸', youtube: '▶️', x: '𝕏' };
-      const metricLabels = { followers: '粉', views: '播', likes: '赞', comments: '评', shares: '转', profile_views: '主页', reach: '触达', engagement: '互动' };
+      // 组装日报文本：文案模板不再是写死的常量，用户可以在「账号日报」页底部改
+      // （存储见 src/report-template.js，默认值就是原来那套 emoji/简称/分隔线）
       const platformNames = { tiktok: 'TikTok', xiaohongshu: '小红书', facebook: 'Facebook', instagram: 'Instagram', youtube: 'YouTube', x: 'X' };
-
-      const lines = [`━━━━━━━━━━━━━━━━━━━━━━━━`, `📊 XNOW 数据日报 · ${date}${pushTime ? ` 🕐${pushTime}` : ''}`, `━━━━━━━━━━━━━━━━━━━━━━━━`, ``];
-
-      for (const [account, platforms] of Object.entries(accounts)) {
-        if (Object.keys(accounts).length > 1) {
-          const user = pushMeta[account] || '';
-          lines.push(`👤 ${account}${user ? ` · ${user}` : ''}`);
-        }
-        for (const [platform, pd] of Object.entries(platforms)) {
-          const emoji = platformEmoji[platform] || '📡';
-          const name = platformNames[platform] || platform;
-          const parts = [`${emoji} ${name}`];
-          for (const [metric, value] of Object.entries(pd.stats)) {
-            const label = metricLabels[metric] || metric;
-            const val = value >= 10000 ? (value/10000).toFixed(1)+'万' : value >= 1000 ? (value/1000).toFixed(1)+'K' : String(value);
-            if (pd.yesterday[metric] !== undefined) {
-              const diff = value - pd.yesterday[metric];
-              const arrow = diff >= 0 ? '↑' : '↓';
-              const diffStr = Math.abs(diff) >= 10000 ? (Math.abs(diff)/10000).toFixed(1)+'万' : Math.abs(diff) >= 1000 ? (Math.abs(diff)/1000).toFixed(1)+'K' : String(Math.abs(diff));
-              parts.push(`${label} ${val} ${arrow}${diffStr}`);
-            } else {
-              parts.push(`${label} ${val}`);
-            }
-          }
-          lines.push(parts.join(' | '));
-        }
-      }
-      lines.push(``, `━━━━━━━━━━━━━━━━━━━━━━━━`);
-      const text = lines.join('\n');
+      const text = renderDailyReportText({
+        accounts,
+        meta: pushMeta,
+        brand: readProfileOverride().brand,
+        date,
+        time: pushTime,
+        template: readReportTemplate(),
+        platformNames,
+      });
 
       // 调用 TG 推送
       // ⚠️ sendMessage 在「没配 token」时返回 null 而**不抛错**，旧代码照样记 ✅ 已推送 ——
@@ -8667,13 +12113,25 @@ async function healthCheck() {
   // 避免「winget 装了但不在 PATH」被误报为未安装
   try {
     const { verifyMediaTools } = await import('../src/engine/tools.js');
-    const tools = verifyMediaTools();
+    // 短预算：这函数全是 spawnSync，跑在 UI 线程上。默认预算（20s ×3 + 60s + 重试 120s）
+    // 在 edge-tts 冷启动慢时会把主窗口冻住几分钟 —— 环境检查只值 5s/10s。
+    const tools = verifyMediaTools({ verifyTimeoutMs: 5000, probeTimeoutMs: 10000 });
     if (!tools.ffmpeg.ok) issues.push(`ffmpeg 不可用 (${tools.ffmpeg.path}): ${tools.ffmpeg.error}`);
     if (!tools.ffprobe.ok) issues.push(`ffprobe 不可用 (${tools.ffprobe.path}): ${tools.ffprobe.error}`);
-    if (!tools.edgeTts.ok) issues.push(`edge-tts 不可用 (${tools.edgeTts.path}): ${tools.edgeTts.error}`);
+    // edge-tts 超时只警告：这里是 5s 预算，冷启动本来就可能超过，
+    // 报成「不可用」会让用户去重装一个其实没坏的 Python 包（与引擎侧白名单口径一致）。
+    if (!tools.edgeTts.ok) {
+      if (tools.edgeTts.timedOut) addLog('warning', `⏱️ edge-tts 版本检查超时（未证明损坏）: ${tools.edgeTts.error || ''}`);
+      else issues.push(`edge-tts 不可用 (${tools.edgeTts.path}): ${tools.edgeTts.error}`);
+    }
     // 版本对 ≠ 能用：真去合成一次（免费），挡住"烧完生图钱才发现配音 403"
+    // 超时不算问题：探测超时只说明机器忙，不代表客户端过期（2026-12-09 误杀过一整轮）
     if (tools.edgeTts.ok && !tools.edgeTtsSpeech?.ok) {
-      issues.push(`edge-tts 语音合成失败: ${tools.edgeTtsSpeech?.error || '未知原因'} —— 多半是客户端过期，执行 pip install -U edge-tts`);
+      if (tools.edgeTtsSpeech?.timedOut) {
+        addLog('warning', `⏱️ edge-tts 合成探测超时（机器负载高，工具未必有问题）: ${tools.edgeTtsSpeech?.error || ''}`);
+      } else {
+        issues.push(`edge-tts 语音合成失败: ${tools.edgeTtsSpeech?.error || '未知原因'} —— 多半是客户端过期，执行 pip install -U edge-tts`);
+      }
     }
     if (tools.ffmpeg.ok) addLog('info', `🧰 ${tools.ffmpeg.version}`);
     if (tools.edgeTts.ok) addLog('info', `🧰 ${tools.edgeTts.version}`);
@@ -8928,9 +12386,47 @@ function restoreSecretsIfNeeded() {
 
 // === 单实例锁（防重复启动） ===
 const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
+/**
+ * `--selfcheck` 必须能**在软件正跑着的时候**执行（装机验收时它基本都在跑）。
+ * 单实例锁会把第二个进程直接 quit，自检就永远跑不起来 —— 所以这里放行。
+ * 代价：自检进程和主进程同时读一次数据文件，纯只读，没有竞争问题。
+ */
+const isSelfcheck = process.argv.includes('--selfcheck') || process.argv.includes('--selfcheck-region');
+if (!gotLock && !isSelfcheck) {
+  // 已有实例持锁 → 本进程静默退出。但如果持锁的实例是服务会话（session 0）起的，
+  // 它的窗口在用户桌面根本看不见，用户双击图标就是「完全没反应、也没报错」。
+  // 这里留一行痕迹（含双方会话名），下次不用再靠猜。
+  try {
+    // 注意：此刻还太早，DATA_DIR 仍是 ROOT（app.asar 内部，只读），写完必抛；
+    // userData（%APPDATA%\xnowpost）与单实例锁同目录，跨会话可写，才是这里该用的落点。
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(
+      path.join(dir, 'launch.log'),
+      `[${new Date().toISOString()}] 启动被已有实例拒绝：本进程 pid=${process.pid} session=${process.env.SESSIONNAME || '?'}（已有实例在跑，本进程退出）\n`,
+      'utf8'
+    );
+  } catch {
+    // 日志写不进去也不能挡住退出
+  }
   app.quit();
-} else {
+} else if (gotLock) {
+  // 服务会话（session 0）里抢到锁 = 用户桌面看不到窗口，双击会被这个实例挡掉，
+  // 先记一笔，省得下次再怀疑是崩溃。
+  if (process.env.SESSIONNAME === 'Services') {
+    try {
+      // 同上：此刻 DATA_DIR 还是 ROOT（asar 内只读），用 userData
+      const dir = app.getPath('userData');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(
+        path.join(dir, 'launch.log'),
+        `[${new Date().toISOString()}] ⚠️ 本实例跑在服务会话（session 0）：窗口不可见，且会挡住用户桌面双击启动。pid=${process.pid}\n`,
+        'utf8'
+      );
+    } catch {
+      // 同上
+    }
+  }
   // 第二次启动（用户双击桌面图标想找回窗口）→ 把已经藏到托盘的窗口显示出来。
   // 没有这个处理器时，第二个进程直接退出，用户会觉得"点了图标没反应"。
   app.on('second-instance', () => {
@@ -8976,8 +12472,19 @@ function startBackgroundWatchdog() {
       const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) : {};
       on = typeof cfg.backgroundMode === 'boolean' ? cfg.backgroundMode : true;
     } catch { on = true; }
-    if (!on) return;   // 后台模式关 = 一律不动窗口
-
+    /**
+     * 2026-12-10 老板：「我关了这个开关，应该是正常显示，但是窗口还是跑到左边去了，看不到」。
+     *
+     * 原来这一行是 `if (!on) return;` —— 开关一关，看门狗彻底撒手。
+     * 于是任何**之前被 park 过**的窗口再没人管，永远留在 (-32000,-32000)；
+     * 「关了开关要把窗口拉回来」这件事只写在 `openFoxPage` 里，
+     * 凡是不走那条路直接起 camoufox 的路径（部分采集/发布）全都漏掉。
+     *
+     * 现在反过来兜底：开关**关着**时也每 20 秒看一次，但只救**确实在屏幕外**的窗口
+     * （`-Restore -OnlyIfParked`）。已经在屏幕内的窗口脚本里直接跳过、连前台都不抢，
+     * 不会每 20 秒把老板正在用的窗口顶到最前面。
+     */
+    if (on) {
     /**
      * 发布/采集任务在跑时**绝不允许** park（2026-12-01 实测事故，代价一整轮失败）。
      *
@@ -8998,6 +12505,7 @@ function startBackgroundWatchdog() {
         if (!verdict.take) return;   // 有活任务占着锁且不是养号 → 窗口必须留在屏幕上
       }
     } catch { /* 锁读不到就按开关办事，不能因为读锁失败就不 park */ }
+    }   // ── end if (on)：写着"关"的时候不再 return，落到下面反向兜底
 
     bgWatchdogBusy = true;
     const script = app.isPackaged
@@ -9005,15 +12513,23 @@ function startBackgroundWatchdog() {
       : path.join(ROOT, 'scripts', 'park-env.ps1');
     if (!fs.existsSync(script)) { bgWatchdogBusy = false; return; }
 
-    const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-All'],
+    // 开关开 → park 所有窗口；开关关 → 只把**还在屏幕外**的窗口救回屏幕
+    const parkArgs = on ? ['-All'] : ['-All', '-Restore', '-OnlyIfParked'];
+    const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...parkArgs],
       { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
     child.stdout.on('data', (d) => { out += String(d); });
     const done = () => {
       bgWatchdogBusy = false;
-      // 只在真的挪了窗口时记日志，避免每 20 秒刷一行垃圾
-      const n = Number((out.match(/parked\s+(\d+)/) || [])[1] || 0);
-      if (n > 0) addLog('info', `🅿️ 后台模式看门狗：把 ${n} 个窗口停到屏幕外`);
+      // 只在真的动了窗口时记日志，避免每 20 秒刷一行垃圾
+      if (on) {
+        const n = Number((out.match(/parked\s+(\d+)/) || [])[1] || 0);
+        if (n > 0) addLog('info', `🅿️ 后台模式看门狗：把 ${n} 个窗口停到屏幕外`);
+      } else {
+        // restore 的输出格式：restored N window(s) (moved M, already on screen K)
+        const n = Number((out.match(/moved\s+(\d+)/) || [])[1] || 0);
+        if (n > 0) addLog('info', `🪟 后台模式已关：把 ${n} 个跑到屏幕外的窗口救回屏幕`);
+      }
     };
     child.on('exit', done);
     child.on('error', () => { bgWatchdogBusy = false; });
@@ -9115,6 +12631,12 @@ function startScheduler() {
   const DONE_RE = /(✅|❌|完成|失败|已取消|\bdone\b|\bfail(ed)?\b|\bcomplete(d)?\b|\bcancel(led)?\b)/i;
 
   /**
+   * 调度器自己的开始行：`🚀 <label> 任务开始（超时预算 Ns）`（src/scheduler.js:517）。
+   * 2026-12-16：单独拿出来捕获 label，收尾行靠它配对，见 handleLine 里的说明。
+   */
+  const LABEL_START_RE = /🚀\s*(.+?)\s*任务开始/;
+
+  /**
    * 失败行判据（2026-11-29 修）。
    *
    * 原来写 `/❌|⏱️|⚠️.*未确认/` —— **`⏱️` 单独出现就算失败**。
@@ -9125,6 +12647,22 @@ function startScheduler() {
    */
   const FAIL_LINE_RE = /❌|⏱️.*(超时|未确认|按失败处理)|⚠️.*未确认/;
 
+  /**
+   * 当前这一轮任务的名字，用来给开始行和收尾行配对。
+   *
+   * 2026-12-16 事故：原来只要行里出现 ✅ 就认为这一轮结束了（`DONE_RE` 里就含 ✅）。
+   * 可养号的活是**子进程**干的，它每打一条 `✅ 关注作者`、`✅ 指纹环境 TK06 已关闭`、
+   * `✅ TK06 看了 24 条`，父进程都跟着把 `schedulerRunning` 置 false → 首页状态灯
+   * （Dashboard.vue:7 读 schedulerActive）立刻翻回「引擎空闲」，而任务还在跑。
+   * 老板 22:09 的截图就是现场：顶部「引擎空闲 / 一切就绪」，同屏下方「现在在执行
+   * 22:07 那条」，内核 /api/v1/browser 返回 `running: ["TK01"]`。
+   *
+   * 调度器的开始行固定是 `🚀 <label> 任务开始（超时预算 Ns）`（scheduler.js:517），
+   * 收尾行固定带同一个 label（`:530` ✅ 完成 / `:538` ❌ 失败 / `:547` ⚠️ 未确认 /
+   * `:558` ⚠️ 部分完成 / `:574` ⏱️ 按失败处理 / `:525` ⏹️ 已被手动停止）。
+   * 所以「带同一个 label」才算这一轮结束，子进程的 ✅ 一概不理。
+   */
+  let activeLabel = '';
   const handleLine = (line) => {
     // 失败/超时/未确认的定时任务行按 error 记账（原来一律记 info，导致
     // 界面「错误 N 条」永远是 0，昨天的 115 条 ❌ 一条都没算进去）。
@@ -9132,12 +12670,15 @@ function startScheduler() {
     addLog(isFailure ? 'error' : 'info', `⏰ ${line}`);
     // 单行的意外异常不能让同一 chunk 里的其余日志一起丢失
     try {
-      if (START_RE.test(line)) {
+      const labelM = line.match(LABEL_START_RE);
+      if (labelM) {
+        activeLabel = labelM[1].trim();
         schedulerRunning = true;
         // 北京时间（UTC+8），不用 toISOString（那是 UTC）
         schedulerLastRun = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
         pushEngineStatus();
-      } else if (DONE_RE.test(line)) {
+      } else if (activeLabel && line.includes(activeLabel) && DONE_RE.test(line)) {
+        activeLabel = '';
         schedulerRunning = false;
         // 失败 / 超时未确认 / 被跳过 → 弹系统通知（TG 没配，这是唯一能主动找到人的通道）
         // 判据与上面同一条：⏱️ 只有跟「超时/未确认」一起才算失败，别把「闹钟触发」弹成人话警报
@@ -9373,9 +12914,21 @@ app.whenReady().then(async () => {
       DATA_DIR = cfg.dataDir;
       cfg = loadConfig();
     } else {
-      // 无效（路径非法 / 被更新覆盖 / 手动删除等）：清除 dataDir，回退默认目录
-      console.warn(`⚠️ 自定义数据目录 ${cfg.dataDir} 不可用，回退到默认目录`);
-      cfg.dataDir = '';
+      /**
+       * 2026-12-07 修（绝对路径体检第 3 条）：原来只 `console.warn` 就静默回退，
+       * 还把 `cfg.dataDir` **擦成空串**写回配置 —— 用户视角就是「账号全没了」，
+       * 而且想改回来都看不到原路径（配置里已经没了）。
+       *
+       * 现在：
+       *   · 进日志（`addLog('warning')` 在日志面板可见，不只是控制台）
+       *   · **不清空** `cfg.dataDir`，只标记 `dataDirInvalid`，原路径留着方便人工救回
+       *   · 记下回退原因，界面/自检能读到
+       */
+      const why = `自定义数据目录 ${cfg.dataDir} 不可用，已回退到默认目录`;
+      console.warn(`⚠️ ${why}`);
+      try { addLog('warning', `⚠️ ${why}（原路径已保留在配置里，修好盘/路径后重启即可恢复）`); } catch (_) {}
+      cfg.dataDirInvalid = cfg.dataDir;
+      cfg.dataDirInvalidAt = new Date().toISOString();
       try { fs.writeJsonSync(USER_CONFIG_PATH(), cfg, { spaces: 2 }); } catch (_) {}
     }
   }
@@ -9617,12 +13170,203 @@ app.whenReady().then(async () => {
     addLog('warning', `交付物清理跳过：${e.message}`);
   }
 
+  // account-meta 归一已移到 setupIPC() 开头（那里和 migrateAccountMeta 同一个作用域）
   setupIPC();
+
+  /**
+   * 装机自检：`XNOWPost.exe --selfcheck`
+   *
+   * 不开窗口、不建托盘、不拉内核 —— 跑一遍主进程的真实逻辑，逐项打印 PASS/FAIL，
+   * 同时写 `<数据目录>\selfcheck.txt`，然后按有没有 FAIL 退出（0/1）。
+   *
+   * 检查项：
+   *   ① 环境数
+   *   ② 每个环境的地区抓取（读 cookie → tiktok.com/setting → storeRegion）
+   *   ③ 用户名查重（同一份 findCredDupe）
+   *   ④ 邮箱查重（同上）
+   *   ⑤ 反向：全新用户名+邮箱不被误拦
+   *
+   * 存在理由：前端 e2e 跑在 Vite 页面上，没有 `window.xnowpost`，点按钮只走「没有 IPC」分支，
+   * 证明不了主进程链路通；宿主沙箱又起不了 Electron 进程（Playwright `_electron.launch` 报
+   * `Process failed to launch!`）。装机后要真验证，只能让主进程自己跑。
+   * 全程只读 + 纯计算，**不写账号库**。
+   */
+  if (process.argv.includes('--selfcheck') || process.argv.includes('--selfcheck-region')) {
+    const out = [];
+    const mark = (name, pass, extra = '') => {
+      out.push(`${pass ? 'PASS' : 'FAIL'}\t${name}\t${extra}`);
+    };
+    try {
+      const st = (__readAccountsStateForSelfcheck ? __readAccountsStateForSelfcheck() : null) || {};
+      const envs = Object.keys(st || {});
+      mark('环境数', envs.length > 0, `${envs.length} 个：${envs.join(',')}`);
+
+      // ① 地区抓取（真实链路：cookie → TikTok 设置页 → storeRegion）
+      for (const env of envs) {
+        /**
+         * Instagram / YouTube 环境没有 TikTok cookie，`not-logged-in` 是**正常**结果，
+         * 不能算失败 —— 这个抓取器本来就只认 TikTok（storeRegion 是 TikTok 的字段）。
+         */
+        if (/^(INS|YT)/i.test(env)) {
+          mark(`region/${env}`, true, 'SKIP 非 TikTok，不适用');
+          continue;
+        }
+        const own = __fetchAccountRegionForSelfcheck
+          ? await __fetchAccountRegionForSelfcheck(env)
+          : { region: '', via: 'not-wired' };
+        /**
+         * 2026-12-06：`not-logged-in` 不是失败，是**这个号本来就没登上**。
+         * 抓 storeRegion 必须有 sessionid，没登录的号必然抓不到 —— 判 FAIL 等于「没登录也报错」，
+         * 老板每加一个待登录的号，自检就多一条红的（TK12 就是），红的看多了就没人看了。
+         * 真该报错的是「有登录态却抓不到」（http-error / not-found / db-busy）。
+         */
+        const notLoggedIn = own.via === 'not-logged-in' || own.via === 'no-cookie-db';
+        mark(
+          `region/${env}`,
+          notLoggedIn || !!own.region,
+          notLoggedIn ? 'SKIP 未登录，抓不到（正常）' : `${own.region || '-'} via=${own.via}`,
+        );
+      }
+
+      /**
+       * ①b 注册地与平台对齐 —— 调的是 `accounts:run` / `saveCredentials` 用的**同一个函数**。
+       * 期望：新填 0、纠正 0（现在库里都对得上），但**读不到的数量必须为 0**
+       * —— 那说明 12 个号都真抓到了 storeRegion，函数不是空转。
+       * 下面「③c 预填错了以平台为准」那一项会故意把 TK02 改错再跑一次，验证覆盖逻辑。
+       */
+      if (__backfillRegionForSelfcheck) {
+        const bf = await __backfillRegionForSelfcheck([], () => {});
+        mark(
+          '注册地与平台对齐',
+          bf.failed === 0,
+          `扫 ${bf.checked} 个：新填 ${bf.filled}、纠正 ${bf.corrected}、未登录跳过 ${bf.notLoggedIn || 0}、抓失败 ${bf.failed}（平台值为准）`,
+        );
+      } else {
+        mark('注册地与平台对齐', false, 'not-wired');
+      }
+
+      /**
+       * ③c 预填错了会不会被纠正（老板 2026-12-06：「如果用户预填的不对，以抓取的为准」）。
+       *
+       * 光看 ①b 全是「纠正 0、新填 0」不能证明覆盖逻辑真的会生效 —— 那可能只是「值本来就对，
+       * 什么分支都没进去」。所以这里**故意把 TK02 的地区改成 `zz`**，再走同一个 backfill：
+       * 期望它被平台值盖回来。跑完无论成败都把原值写回去，不留脏数据。
+       */
+      if (__backfillRegionForSelfcheck && __readAccountsStateForSelfcheck && __writeAccountsStateForSelfcheck) {
+        const st = __readAccountsStateForSelfcheck();
+        const victim = Object.keys(st).find((k) => /^tk02$/i.test(k));
+        if (victim) {
+          const orig = JSON.parse(JSON.stringify(st[victim] || {}));
+          const restore = () => {
+            const s2 = __readAccountsStateForSelfcheck();
+            s2[victim] = orig;
+            __writeAccountsStateForSelfcheck(s2);
+          };
+          try {
+            st[victim] = { ...st[victim], region: 'zz' };
+            __writeAccountsStateForSelfcheck(st);
+            const bf2 = await __backfillRegionForSelfcheck([victim], () => {});
+            const after = (__readAccountsStateForSelfcheck()[victim] || {}).region || '';
+            const ok = bf2.corrected >= 1 && !/^zz$/i.test(after);
+            mark(
+              '预填错了以平台为准',
+              ok,
+              ok ? `${victim} 故意填 zz → 被改成 ${after}（原值已还原）` : `没纠正，仍是 ${after}`,
+            );
+            if (!ok) restore();
+          } catch (e) {
+            try { restore(); } catch (_) {}
+            mark('预填错了以平台为准', false, String((e && e.message) || e));
+          }
+        }
+      }
+
+      // ② 用户名 / 邮箱查重（调用生线上那份 findCredDupe，不落盘）
+      const uMap = new Map();
+      for (const [e, v] of Object.entries(st || {})) {
+        const u = String((v && v.username) || '').trim().toLowerCase();
+        if (!u) continue;
+        if (!uMap.has(u)) uMap.set(u, []);
+        uMap.get(u).push(e);
+      }
+      const dupes = [...uMap.entries()].filter(([, a]) => a.length > 1);
+      /**
+       * 「一組重复都没有」是**正常状态**（老板 2026-12-06 19:5x 已手动删掉 TK13/TK14/TK17），
+       * 不能判 FAIL —— 之前的写法把它当失败，等于「越健康越报错」。
+       */
+      mark(
+        '重复组检测',
+        true,
+        dupes.length ? `${dupes.length} 组待处理：${dupes.map(([u, a]) => `@${u}:${a.join('/')}`).join('  ')}` : '无重复（正常）',
+      );
+      /**
+       * 查重必须**自带测试数据**，不能依赖现场恰好有重复号。
+       * （2026-12-06：老板把 TK13/TK14/TK17 删掉后现场就干净了，如果只测真实数据，
+       *  查重逻辑坏没坏永远看不出来 —— 这是「越健康越测不出」的假通过。）
+       */
+      const fakeState = {
+        TK99: { username: 'zzdupe', email: 'zzdupe@example.invalid' },
+        TK98: { username: 'zz-other', email: '' },
+      };
+      const hitU = findCredDupe(fakeState, 'TK98', { username: 'ZZDUPE', email: '' });
+      mark(
+        '用户名查重（大写/构造数据）',
+        hitU.hit && hitU.byUsername.includes('TK99'),
+        `TK98 存 @zzdupe(大写) → 命中 ${hitU.byUsername.join(',') || '(空)'}`,
+      );
+      const hitM = findCredDupe(fakeState, 'TK98', { username: 'zz-fresh', email: 'ZZDUPE@Example.invalid' });
+      mark(
+        '邮箱查重（大小写/构造数据）',
+        hitM.hit && hitM.byEmail.includes('TK99'),
+        `TK98 存 ZZDUPE@Example.invalid → 命中 ${hitM.byEmail.join(',') || '(空)'}`,
+      );
+      // 真实数据若有重复组，也顺带验一遍（有就验，没有不判失败）
+      if (dupes.length) {
+        const [u, a] = dupes[0];
+        const hit = findCredDupe(st, a[0], { username: u, email: '' });
+        mark('用户名查重生效', hit.hit, `${a[0]} 存 @${u} → 命中 ${hit.byUsername.join(',') || '(空)'}`);
+        const mail = String((st[a[1]] || {}).email || '').trim();
+        if (mail) {
+          const hit2 = findCredDupe(st, a[0], { username: 'zz-selfcheck-' + Date.now(), email: mail });
+          mark('邮箱查重生效', hit2.hit && hit2.byEmail.length > 0, `${a[0]} 存 ${mail} → 命中 ${hit2.byEmail.join(',') || '(空)'}`);
+        } else {
+          mark('邮箱查重生效', false, '这组重复号没有邮箱，无法验证');
+        }
+      }
+
+      // ③ 反向：全新用户名 + 邮箱不该被拦（防误杀）
+      if (envs.length) {
+        const t = Date.now();
+        const free = findCredDupe(st, envs[0], { username: `zz-selfcheck-free-${t}`, email: `zz-selfcheck-free-${t}@example.invalid` });
+        mark('不重复的号不误拦', !free.hit, free.hit ? `误命中 ${[...free.byUsername, ...free.byEmail].join(',')}` : 'ok');
+      }
+    } catch (e) {
+      mark('自检异常', false, String((e && e.message) || e));
+    }
+    const txt = out.join('\n');
+    try {
+      fs.writeFileSync(path.join(DATA_DIR, 'selfcheck.txt'), txt, 'utf8');
+    } catch (_) { /* 写不进也该打印 */ }
+    console.log('=== selfcheck ===');
+    console.log(txt);
+    app.exit(out.some((l) => l.startsWith('FAIL')) ? 1 : 0);
+    return;
+  }
+
   createWindow();
   await createTray();
-  startFoxProfileGuard();
-  // 内核没开就拉一次（guard 只保活，不负责启动）；失败只记日志，不挡软件可用
-  ensureKernelUp('应用启动').catch((e) => addLog('warning', `内核自启动跳过：${e?.message || e}`));
+  // 内核只有一条启动路径：ensureKernelUp（探活 → 拉起 → 等就绪）。
+  // 原来这里还并行调了一次 startFoxProfileGuard()：两边各自 3 秒就下「没在跑」的结论、
+  // 各自拉起一套 Python —— 而冷启动要 3~15 秒，3 秒根本不够（B 上实测一次启动 4 个 pythonw）。
+  // guard 的职责是「保活 + 收窗口」，交给它在内核真起来之后做。
+  ensureKernelUp('应用启动')
+    .then((r) => {
+      if (r && r.ok) startFoxProfileGuard();
+    })
+    .catch((e) => addLog('warning', `内核自启动跳过：${e?.message || e}`));
+  // 3 分钟巡检必须常开：原来启动时守护一次就完事，而 startFoxProfileWatchdog 从来没被调用过
+  // （只在它自己的 setInterval 回调里自调，纯死代码）。内核崩了不会自己回来。
+  startFoxProfileWatchdog();
   initUpdater(mainWindow);
   autoBackup();
   autoBackupSecrets();
@@ -9678,7 +13422,3 @@ app.on('before-quit', () => {
   // 统一收掉调度器 / 引擎 / 采集器及其孙进程（FFmpeg、Chromium 等）
   killAllChildren();
 });
-
-
-
-

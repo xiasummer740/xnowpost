@@ -104,8 +104,12 @@ export function pickDeletableDeliverables(sessions, { today, days = DELIVERABLE_
  * 28 个 unconfirmed（244 MB）、120 个从没发过（1020 MB）。
  * ──────────────────────────────────────────────────────────────── */
 
-/** 确认发布后保留几天成片（0 = 当天就能删；改这个值前先想清楚，删了不可恢复） */
-export const PUBLISHED_GRACE_DAYS = 3;
+/** 确认发布后保留几天成片（0 = 当天就能删；改这个值前先想清楚，删了不可恢复）
+ *  2026-12-06 老板：虚拟机空间有限，「所有生成过的视频发布完都自动清除」
+ *  → 0 = 确认发布（confirmed:true）后当天就删成片和调试产物。
+ *  注意：只有真正确认发布的才删；unconfirmed 留 45 天、never 留 60 天，
+ *  今天 09:00 那批「点了发布但没确认」的 10 条就不会被误删。 */
+export const PUBLISHED_GRACE_DAYS = 0;
 /** 点了发布但未确认的成片留多久 */
 export const UNCONFIRMED_KEEP_DAYS = 45;
 /** 从没发布过的成片留多久 */

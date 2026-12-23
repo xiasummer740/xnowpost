@@ -19,10 +19,21 @@ export const WARMUP_DEFAULTS = {
   watchSec: [8, 25],
   // 每个账号「一次养号」的动作预算上限（硬上限，随机只在此基础上取）
   likes: [2, 4],
-  favorites: [0, 2],
-  follows: [0, 1],
+  // 2026-12-14：收藏/关注的默认下限从 0 提到 1。
+  // 12-14 16:28 那轮 6 个号 264 条视频只点了 10 个赞、2 个收藏、0 个关注 ——
+  // 因为 [0,N] 的区间有 1/(N+1) 概率抽到 0，一整轮下来好几个号一次都没关注，
+  // 行为画像看着就是「只看不互动」的机器号。真人刷 40 条至少会关注 1 个。
+  favorites: [1, 2],
+  follows: [1, 2],
   comments: 0,            // 默认不评论（用户 2026-10-22 定）
   accountGapSec: [45, 120],
+  // 刷几条视频回搜索页换词（只对带搜索的平台生效，目前是 TikTok）。
+  // 默认 [0,0] = 不搜词，纯刷推荐页（老板 2026-12-16 口径）。理由：
+  // 搜索是整页跳转（/search + 点开一条），一轮 4~6 次重载会把推荐页的连续会话打断，
+  // 完播率与连续停留归零重算 —— 这个成本是确定的；而「搜业务词能把兴趣画像带对」
+  // 一直没被证实（12-16 反馈：加了关键词搜索之后自家站流量反而更差）。
+  // 成本确定、收益未证实，所以默认不做。想开就填「刷 N~M 条搜一次」，N/M 任一 > 0 即生效。
+  searchEvery: [0, 0],
   videosMax: 40,          // 兜底：就算时长没到，看满这么多条也收工
 };
 
@@ -43,6 +54,18 @@ export function planWatchSeconds(rng, watchSec, remainingSec) {
   if (want <= remain) return want;
   // 剩余不够一个完整区间 → 看剩下的，但少于 3 秒就没意义
   return remain >= 3 ? remain : 0;
+}
+
+/**
+ * 搜索开着还是关着：区间任一端点 > 0 算开，`[0,0]`（两端都 ≤0）算关。
+ *
+ * 为什么单开一个判定函数：「0 = 关搜索」这个语义要同时穿过界面归一化、调度器、
+ * 养号脚本三处。散着写 `[0]||默认` 这类兜底，就会在某一层把 0 当成"没设"吃掉，
+ * 界面上填了 0 却照样每次跳搜索页。判定只留这一处，三边都调它。
+ */
+export function searchEnabled(range) {
+  const [lo, hi] = Array.isArray(range) ? range : [0, 0];
+  return Math.max(Number(lo) || 0, Number(hi) || 0) > 0;
 }
 
 /** 本次要做的动作预算（随机取，但都落在硬上限内） */
@@ -159,6 +182,31 @@ export function judgeWarmupRun(records = [], budgets = null, extra = {}) {
     }
   }
   const problems = [];
+  /**
+   * 2026-12-21：掉登录必须**单独成条、放在最前面**，不许混进「页面没打开」。
+   *
+   * 起因：tk-warmup 开场验到 `loginBlocked`（首页被重定向到 `/login?redirect_url=...`）时
+   * 只打一行日志、不进 problems，于是证据文件里只剩一句
+   * 「一条视频都没看（页面可能没打开）」。老板早上看到这句会去查页面/网络/内核，
+   * 而真正要做的是**重新登录这个环境**——两件事的处理方式完全不同。
+   * 本条判据只认调用方传进来的事实（`extra.loginBlocked`），不在判定里猜。
+   */
+  /**
+   * 2026-12-22：区分「URL 证明掉了登录」和「只是知道掉了登录」。
+   *
+   * 原来 `String(extra.loginBlocked)` 会把布尔 true 拼成字符串 "true"，
+   * 于是下面那个 `=== true` 分支永远走不到 —— 传 true 时输出变成
+   * 「首页被重定向到 true」。现在按类型分开：字符串才是真的带回了 URL，
+   * 布尔 true 表示「确认失效但拿不到 /login 地址」（比如弹层式登录墙，
+   * 地址栏还是 /foryou）。
+   */
+  const loginRaw = extra && extra.loginBlocked;
+  const loginUrl = typeof loginRaw === 'string' ? loginRaw.trim() : '';
+  if (loginUrl) {
+    problems.push(`掉登录：首页被重定向到 ${loginUrl}，要人工重新登录这个环境`);
+  } else if (loginRaw) {
+    problems.push('掉登录：这个环境的登录态已失效（页面出现登录墙），要人工重新登录');
+  }
   // 翻页失效的典型症状：看了 9 条，但内容指纹只有 1~2 种（用户 2026-10-22 一眼看出来
   // 「我没看到你滑动刷视频」——当时用的 window.scrollBy 在固定播放器页面上根本不换视频）
   const keys = new Set(list.map((r) => (r && r.key) || '').filter(Boolean));
@@ -174,6 +222,35 @@ export function judgeWarmupRun(records = [], budgets = null, extra = {}) {
     problems.push(`看了 ${played.length} 条但只出现 ${distinct} 种不同视频，翻页多半没生效`);
   }
   if (list.length && watchedSec < 5) problems.push(`总观看只有 ${watchedSec} 秒，基本等于没看`);
+  // 2026-12-14：按钮读不到的条数必须进问题列表。
+  // 原来只在日志里提示一次「页面结构可能变了」，台账里一个字都看不出来 ——
+  // 16:28 那轮 TK01 看了 38 条 / 557 秒、零动作，事后只能翻日志猜是"概率没中"还是"选择器瞎了"。
+  const noBtn = Math.max(0, Number(extra && extra.noBtn) || 0);
+  /**
+   * 2026-12-16：改成「过半才算故障」。
+   *
+   * 真机事故：TK04 有 3/31 条读不到按钮（9.7%），整号被判 `ok:false`，
+   * 于是 `okCount` 永远比实际完成数少 1（23:24:37 快照 5 对 6 个号、
+   * 23:38:13 快照 6 对 7 个号），老板看报表会以为少养了。
+   * TikTok 是 A/B 分流 + 懒加载，少数条目读不到属于正常波动；
+   * 真正该报警的是「大部分条都读不到」，那才是页面结构真的变了。
+   * 逐条明细仍由调用方（tk-warmup.mjs 收尾那行）打日志，不丢信息。
+   */
+  if (noBtn > 0 && list.length && noBtn / list.length >= 0.5) {
+    problems.push(`${noBtn}/${list.length} 条视频读不到动作按钮（页面结构可能变了），这些条一次动作都没做`);
+  }
+  // 2026-12-14：样本太少 = 白养。
+  // 12-14 01:54 那轮 45 个号 `{ok:45, videos:171}` —— 平均每号 3.8 条 / 42 秒，
+  // 却被当成「45 个号全部养成功」（正常一个号是 25~40 条 / 400~560 秒）。
+  // **只在计划 ≥5 分钟的轮次上判**：短轮次（验收、演练、--minutes 1）本来就只看几条，
+  // 拿它当「没养成」会误伤。
+  const planSec = Math.max(0, Number(extra && extra.planSec) || 0);
+  if (planSec >= 300 && watchedSec < planSec * 0.25) {
+    problems.push(`只养了 ${Math.round(watchedSec)} 秒（计划 ${Math.round(planSec / 60)} 分钟），提前退场`);
+  }
+  if (planSec >= 300 && list.length > 0 && list.length < 5) {
+    problems.push(`只看了 ${list.length} 条视频，样本太少（正常一轮 25~40 条），这轮等于没养`);
+  }
   if (budgets) {
     if (counts.like > budgets.likes) problems.push(`点赞 ${counts.like} 次，超过预算 ${budgets.likes}`);
     if (counts.favorite > budgets.favorites) problems.push(`收藏 ${counts.favorite} 次，超过预算 ${budgets.favorites}`);
@@ -182,6 +259,7 @@ export function judgeWarmupRun(records = [], budgets = null, extra = {}) {
   }
   return {
     ok: problems.length === 0,
+    loginBlocked: !!(extra && extra.loginBlocked),
     videos: list.length,
     playedCount: played.length,
     distinctVideos: distinct,

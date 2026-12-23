@@ -81,6 +81,17 @@ async function pausePage(page, ms) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
+// 环境根本没网时（代理/内核出问题），浏览器渲染的是 Chromium 自己的错误页，
+// 标题是 "Problem loading page"，正文 0 行。以前一律报「页面内容为空 / 结构可能变化」，
+// 看不出是网络的事（2026-12-05 实测：连 example.com 都打不开，日志却只说页面为空）。
+const NET_ERROR_TITLE_RE = /problem loading page|this site can.?t be reached|server not found|无法访问此网站|连接已重置|响应时间过长/i;
+
+function assertNetworkOk(raw, platform) {
+  const title = String((raw && raw.title) || '').trim();
+  if (!NET_ERROR_TITLE_RE.test(title)) return;
+  throw new Error(`${platform} 打不开：浏览器渲染的是「${title}」——这个环境没网（代理或浏览器内核出问题），不是账号问题`);
+}
+
 /**
  * 读取仪表盘页面并做登录/加载检查
  * @param {import('playwright').Page} page
@@ -125,6 +136,8 @@ export async function readDashboard(page, platform, opts = {}) {
   if (state.loggedOut) {
     throw new Error(`${platform} 未登录：${state.reason}。为避免编造数据，本次不返回任何指标，请先在该比特环境中登录账号`);
   }
+  // 登录判定之后、空页判定之前：先认出"环境没网"，别把它说成"页面结构变了"
+  assertNetworkOk(raw, platform);
   if (!raw.lines || raw.lines.length < 3) {
     throw new Error(`${platform} 页面内容为空（${raw.url}），可能未加载完成或页面结构已变化`);
   }

@@ -158,12 +158,52 @@ test('summarizeRuns：顶部那句「今天跑了几轮、几成几败」', () =
     { result: 'unknown' },
   ];
   assert.deepEqual(summarizeRuns(runs), {
-    total: 4, success: 2, error: 1, unknown: 1, misc: 1,
+    total: 4, success: 2, error: 1, unknown: 1, misc: 1, running: 0,
   });
   assert.deepEqual(summarizeRuns([]), {
-    total: 0, success: 0, error: 0, unknown: 0, misc: 0,
+    total: 0, success: 0, error: 0, unknown: 0, misc: 0, running: 0,
   });
   assert.deepEqual(summarizeRuns(null), {
-    total: 0, success: 0, error: 0, unknown: 0, misc: 0,
+    total: 0, success: 0, error: 0, unknown: 0, misc: 0, running: 0,
   });
+});
+
+test('正在进行的那一轮不能写成「用了 X」——那是「已跑 X」', () => {
+  // 2026-12-10 真机：13:00 养号轮跑到 13:01，界面写「用了 1 分钟」，
+  // 读起来像 16 个号已经养完了，其实才养到第 1 个。
+  const lines = [
+    { time: '2026-12-10 13:00:00', type: 'info', message: '🚀 养号 任务开始（超时预算 24180s）' },
+    { time: '2026-12-10 13:00:01', type: 'info', message: '🏃 TK01 开始养号（14 分钟）' },
+    { time: '2026-12-10 13:01:17', type: 'info', message: '▶️ 第 2 条：看 25 秒' },
+  ];
+  const [run] = groupLogRuns(lines);
+  assert.equal(run.open, true);
+  assert.equal(run.result, 'running');
+  assert.equal(run.durationMs, 77 * 1000);
+  assert.equal(summarizeRuns([run]).running, 1);
+});
+
+test('写了收尾行的那一轮 open=false，结果照旧按收尾行判', () => {
+  const lines = [
+    { time: '2026-12-10 08:30:00', type: 'info', message: '🚀 仅视频 任务开始' },
+    { time: '2026-12-10 08:32:00', type: 'info', message: '✅ 仅视频 完成' },
+  ];
+  const [run] = groupLogRuns(lines);
+  assert.equal(run.open, false);
+  assert.equal(run.result, 'success');
+});
+
+test('只有最后一轮可能是进行中，中间没写完的轮次仍判「没等到结果」', () => {
+  const lines = [
+    { time: '2026-12-10 08:30:00', type: 'info', message: '🚀 仅视频 任务开始' },
+    { time: '2026-12-10 08:31:00', type: 'info', message: '干到一半就没日志了' },
+    { time: '2026-12-10 13:00:00', type: 'info', message: '🚀 养号 任务开始' },
+    { time: '2026-12-10 13:01:00', type: 'info', message: '还在跑' },
+  ];
+  const runs = groupLogRuns(lines);
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].open, false);
+  assert.equal(runs[0].result, 'unknown');
+  assert.equal(runs[1].open, true);
+  assert.equal(runs[1].result, 'running');
 });

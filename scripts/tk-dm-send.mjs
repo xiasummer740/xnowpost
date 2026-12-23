@@ -27,7 +27,16 @@ import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const API = process.env.FOXPROFILE_API || 'http://127.0.0.1:8000/api/v1';
-const APP_DATA = process.env.APPDATA ? path.join(process.env.APPDATA, 'xnowpost') : path.join(ROOT, 'runtime');
+/**
+ * 2026-12-06 修（True bug，和 2026-12-02 在 tk-login-batch.mjs 修的是同一个坑，这里漏改了）：
+ * 数据目录由主进程用 XNOWPOST_DATA_DIR 传下来（生产是 C:\XNOWPost-data），
+ * 硬编码 %APPDATA%\xnowpost 会读到另一套**旧的空数据** ——
+ * 表现就是：点「抓资料」打印「目标 0 个环境」，登录也记不进账号库。
+ * 命令行手跑（没这个变量）时仍回退 %APPDATA%，方便临时调试。
+ */
+const APP_DATA = process.env.XNOWPOST_DATA_DIR
+  ? path.resolve(String(process.env.XNOWPOST_DATA_DIR || "").trim())
+  : (process.env.APPDATA ? path.join(process.env.APPDATA, 'xnowpost') : path.join(ROOT, 'runtime'));
 const OUT_DIR = path.join(APP_DATA, 'data', 'dm-probe');
 
 const argv = process.argv.slice(2);

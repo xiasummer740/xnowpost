@@ -15,11 +15,50 @@
  * 这样发布器的业务逻辑（等视频处理完、填标题、开 AIGC 开关、点发布…）一行都不用重写。
  */
 import axios from 'axios';
+import http from 'node:http';
+import { resolveDataDir } from '../paths.js';
 // 「页面通道没响应」判定（纯函数 + 单测 fox-errors.test.js）
 import { isUnresponsiveError, describeUnresponsive } from './fox-errors.js';
-import { foxBase, listFoxProfiles, foxLaunch, foxStop, foxStopOthers, launchAndWait, ensureFoxProfile } from './foxprofile.js';
+import { foxBase, listFoxProfiles, foxLaunch, foxStop, foxStopOthers, launchAndWait, ensureFoxProfile, closeFoxProfile } from './foxprofile.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+
+/**
+ * 连接层瞬时错误的重试（2026-12-10 新增）
+ *
+ * ⚠️ 事故：Ins 养号 5 个号全废，每个号 14 秒内死在 `read ECONNRESET`。
+ * 逐层实测定位到 playwright 动作通道 `POST /page/pw` ——
+ * 同一个 URL、同一个环境 INS01、同一个内核 8000 端口：
+ *   **fetch 发是 200，axios 发就是 `read ECONNRESET`**（栈指向 axios/lib/adapters/http.js:1161）。
+ *
+ * 机制：FoxProfile 是 uvicorn，空闲几秒就把 keep-alive 连接回收；Node 的
+ * http.globalAgent 仍把死 socket 留在池里，下一个请求一复用就被 reset。
+ * Ins 的空档（launch → park 复检几秒 → checkLogin 读本地 sqlite）正好撞上；
+ * TikTok 一进 foryou 就连续发请求、连接一直热着，所以从没暴露过。
+ *
+ * 这类是连接层瞬时故障，内核没毛病，换条新连接必然成功 → 重试一次，
+ * 且重试时带 `Connection: close`，从源头不再进连接池。
+ */
+/**
+ * 关掉 keep-alive 的 axios 实例（2026-12-10）
+ *
+ * 根治手段：换一个 httpAgent，每个请求建新连接、用完就关，永不进全局连接池。
+ * 本地回环建连成本 <1ms，换来的是**不会复用被 uvicorn 回收的死 socket**。
+ * 下面的 retryOnceOnSocketError 只是兜底 —— 有了这个实例，正常情况一次都不会触发。
+ */
+const hcAxios = axios.create({ httpAgent: new http.Agent({ keepAlive: false }) });
+
+const TRANSIENT_SOCKET = /ECONNRESET|socket hang up|EPIPE/i;
+
+async function retryOnceOnSocketError(runWithFreshConn) {
+  try {
+    return await runWithFreshConn(false);
+  } catch (e) {
+    if (!TRANSIENT_SOCKET.test(`${e?.code || ''} ${e?.message || ''}`)) throw e;
+    await sleep(300);
+    return await runWithFreshConn(true);
+  }
+}
 
 /** JS 选项名 → Python 关键字名（waitUntil → wait_until、hasText → has_text） */
 function toKw(opts) {
@@ -72,11 +111,11 @@ class FoxClient {
       if (!isUnresponsiveError(e)) throw e;
       // ① reload
       try {
-        await axios.post(
+        await retryOnceOnSocketError(() => hcAxios.post(
           `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}/page/pw`,
           { chain: [{ m: 'reload' }] },
           { timeout: 60_000, validateStatus: () => true, headers: { 'Content-Type': 'application/json' } },
-        );
+        ));
         await new Promise((r) => setTimeout(r, 1200));
         console.log(`  ♻️ ${this.name} 页面通道没响应 → 已 reload 再试一次（窗口位置不变）`);
         return await run();
@@ -112,13 +151,15 @@ class FoxClient {
     const doPost = async () => {
       let resp;
       try {
-        resp = await axios.post(url, { chain: steps }, {
+        resp = await retryOnceOnSocketError((fresh) => hcAxios.post(url, { chain: steps }, {
           // 45 秒就够判定"页面通道没响应"了：原来 180 秒 → 一次卡顿白耗 3 分钟
           // （2026-11-15：INS10 连续两次 `did not respond` 都等满 60 秒才进恢复分支）
           timeout: 45000,
           validateStatus: () => true,
-          headers: { 'Content-Type': 'application/json' },
-        });
+          headers: fresh
+            ? { 'Content-Type': 'application/json', Connection: 'close' }
+            : { 'Content-Type': 'application/json' },
+        }));
       } catch (e) {
         if (e.code === 'ECONNREFUSED') throw new Error('浏览器内核未运行（127.0.0.1:8000 连不上）');
         throw new Error(`浏览器调用失败: ${e.message}`);
@@ -136,11 +177,13 @@ class FoxClient {
     const url = `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}${path}`;
     // 截图/上传/对话框也走这里：同样享受"无响应就把窗口拉回屏幕再试一次"
     return this._withRevealRetry(async () => {
-      const resp = await axios.post(url, body || {}, {
+      const resp = await retryOnceOnSocketError((fresh) => hcAxios.post(url, body || {}, {
         timeout: 180000,
         validateStatus: () => true,
-        headers: { 'Content-Type': 'application/json' },
-      });
+        headers: fresh
+          ? { 'Content-Type': 'application/json', Connection: 'close' }
+          : { 'Content-Type': 'application/json' },
+      }));
       if (resp.status !== 200) {
         throw new Error(String(resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`));
       }
@@ -150,11 +193,12 @@ class FoxClient {
 
   async get(path, params) {
     const url = `${foxBase(this.base)}/browser/${encodeURIComponent(this.name)}${path}`;
-    const resp = await axios.get(url, {
+    const resp = await retryOnceOnSocketError((fresh) => hcAxios.get(url, {
       params: params || {},
       timeout: 180000,
       validateStatus: () => true,
-    });
+      headers: fresh ? { Connection: 'close' } : {},
+    }));
     if (resp.status !== 200) {
       throw new Error(String(resp.data?.detail || resp.data?.error || `HTTP ${resp.status}`));
     }
@@ -478,9 +522,12 @@ export async function openFoxPage(envName, base, opts = {}) {
      * **现在显式 restore 一次**：不管之前在哪，先把它拉回屏幕再交给用户。
      */
     try {
-      const { restoreEnvWindow } = await import('./fox-window.js');
-      if (restoreEnvWindow(name)) console.log(`  👁️ ${name} 的窗口已拉回屏幕（登录/需要你看着）`);
-      else console.log(`  👁️ ${name} 的窗口留在屏幕上（这个任务需要你看着）`);
+      // 2026-12-06：改成 ensureRestored —— 会重试到浏览器窗口真的建出来为止，并抢前台。
+      // 原来单次 restoreEnvWindow 在"进程刚起、窗口还没建好"时静默失败，
+      // 于是窗口只是回到原位、压在别的窗口后面（老板：「还是我手动点才到前面的」）。
+      const { ensureRestored } = await import('./fox-window.js');
+      if (await ensureRestored(name)) console.log(`  👁️ ${name} 的窗口已拉到最前面（登录/需要你看着）`);
+      else console.log(`  ⚠️ ${name} 的窗口没能拉到最前（可能已被关闭或权限不足），任务继续`);
     } catch (_) {
       console.log(`  👁️ ${name} 的窗口留在屏幕上（这个任务需要你看着）`);
     }
@@ -492,9 +539,10 @@ export async function openFoxPage(envName, base, opts = {}) {
      * （看门狗在关开关之前 park 的）。只喊一句"保持正常显示"是骗自己。
      */
     try {
-      const { restoreEnvWindow } = await import('./fox-window.js');
-      if (restoreEnvWindow(name)) console.log(`  🪟 ${name} 的窗口已拉回屏幕（后台模式已关闭）`);
-      else console.log(`  🪟 ${name} 的窗口保持正常显示（后台模式已关闭）`);
+      // 同上：改成 ensureRestored，重试到窗口出现并抢到前台（2026-12-06）
+      const { ensureRestored } = await import('./fox-window.js');
+      if (await ensureRestored(name)) console.log(`  🪟 ${name} 的窗口已拉到最前面（后台模式已关闭）`);
+      else console.log(`  ⚠️ ${name} 的窗口没能拉到最前（可能已被关闭或权限不足），任务继续`);
     } catch (_) {
       console.log(`  🪟 ${name} 的窗口保持正常显示（后台模式已关闭）`);
     }
@@ -514,12 +562,19 @@ export async function openFoxPage(envName, base, opts = {}) {
   return { page, name, context: null, browser: null };
 }
 
-/** 关闭环境 */
+/**
+ * 关闭环境
+ *
+ * ⚠️ 2026-12-09 老板：「为什么有时候我好像看到同时有两个浏览器呀」——
+ *   这里以前只调 `foxStop`（发个 stop 就返回），而 camoufox 主进程还要 0.5~3 秒才真退场。
+ *   养号脚本关掉一个号、立刻开下一个号，上一个窗口就还挂在屏幕上 → 两个并排。
+ *   改走 `closeFoxProfile`：stop → 等它从 `/browser` 消失 → 仍有残留就强杀 → 等进程数归零 → 清 parent.lock。
+ */
 export async function closeFoxPage(envName, base) {
   const name = String(envName || '').trim();
   if (!name) return;
   try {
-    await foxStop(name, base);
+    await closeFoxProfile(name, base);
   } catch (_) { /* 关闭失败不致命 */ }
 }
 

@@ -17,6 +17,8 @@ import path from 'node:path';
 import { markerFileFor } from '../publish-marker.js';
 import { runPublishPipeline } from './base.js';
 import { getAdapter, REGISTERED_ADAPTERS } from './adapters.js';
+import { captionFailToday, bumpCaptionFail, captionGiveUpMessage, CAPTION_FAIL_GIVEUP } from './caption-attempts.js';
+import { copyRiskLine } from './copy-guard.js';
 
 /** 默认依赖：懒加载老实现（TikTok/Ins 的 2200 行不想在只发 YouTube 时也加载） */
 const defaultDeps = {
@@ -42,6 +44,9 @@ export function listSessionFiles(dir, { exists = fs.existsSync, readdir = (d) =>
   return { videoFile, imageFiles };
 }
 
+/** 文案连续填不准的计数与刹车（实现见 caption-attempts.js，两条发布路径共用） */
+export { CAPTION_FAIL_GIVEUP, CAPTION_FAIL_FILE } from './caption-attempts.js';
+
 /**
  * 发布一条内容。
  *
@@ -66,6 +71,34 @@ export async function publishOneItem(opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : (level, msg) => console.log(`[${level}] ${msg}`);
 
   const sessionPath = item.path;
+
+  // 文案风险预检：只提示，不阻断（2026-12-21 实测：6 条里 4 条在 2 小时内被平台撤下，
+  // 被撤的标题通篇「曝光涨了 3 倍 / 账号涨了 2000 播放 / 播放翻倍」。发之前提一句，
+  // 让人有机会改文案 —— 改不改、发不发，仍然由人决定，这里不改任何控制流。）
+  {
+    let copyText = String(item.title || '');
+    if (item.txtFile && d.exists(item.txtFile)) {
+      try {
+        copyText += '\n' + d.readFile(item.txtFile);
+      } catch {
+        // 读不到就只按 title 判，别因为一个附属文件抛错
+      }
+    }
+    const riskLine = copyRiskLine(copyText);
+    if (riskLine) log('warn', `  ${riskLine}`);
+  }
+
+  // 文案连续填不准：当天已到上限就不再重开环境 + 重传视频（复审 P0，见 captionFailToday）
+  if (!dryRun) {
+    // 按平台算（2026-12-17 复审 P2）：TikTok 填不准 3 次不该把同一会话的 YouTube 也早退掉
+    const already = captionFailToday(sessionPath, { platform: plat });
+    if (already >= CAPTION_FAIL_GIVEUP) {
+      const msg = captionGiveUpMessage(already);
+      log('warn', `  ⏹️ ${msg}`);
+      return { ok: false, url: '', unconfirmed: false, message: msg };
+    }
+  }
+
   const { videoFile, imageFiles } = listSessionFiles(sessionPath, {
     exists: d.exists, readdir: (dir) => fs.readdirSync(dir),
   });
@@ -104,14 +137,45 @@ export async function publishOneItem(opts = {}) {
     });
     if (r.reason === 'dry-run') return { ok: true, dryRun: true, url: '' };
     if (r.confirmed) return { ok: true, url: r.url || '' };
+    if (r.code === 'CAPTION_INCOMPLETE') {
+      // 次数由 base.js 的 catch 记（同一段代码里判、记、早退，只记一次）；
+      // 这里只把当前累计读出来提示，重复 bump 会把「3 次机会」缩成 1 次多。
+      const n = captionFailToday(sessionPath);
+      log('warn', `  ⚠️ ${plat} 文案没填准（今天第 ${n} 次，上限 ${CAPTION_FAIL_GIVEUP}）`);
+      // 🔴 复审 P0-1：这里以前返回 `unconfirmed: true`，调用方（`src/index.js:967`）据此写
+      // PENDING_CONFIRM.json，`classifySession()` 判「已发出但未确认」**永久跳过** ——
+      // 可发布按钮一次都没点过，内容就这么从流水线上消失了。没点过就是没点过。
+      return { ok: false, url: r.url || '', unconfirmed: false, message: r.reason || '文案没填准，已停止发布' };
+    }
+    // 没走到点发布按钮这一步的其它失败，同样不许标成「已发布待核对」
+    if (r.clicked === false) {
+      return { ok: false, url: r.url || '', unconfirmed: false, message: r.reason || '发布失败（没走到点发布按钮那一步）' };
+    }
     return { ok: false, url: r.url || '', unconfirmed: true, message: r.reason || '已点击发布但结果未确认，请人工核对' };
   }
 
   // ② 老实现（TikTok / Ins）：行为保持不变，只是搬进这个函数
   let url = '';
+  /**
+   * 老实现抛 CAPTION_INCOMPLETE 时记一次失败次数（确定性的，同日到上限就停手）。
+   * 不吞异常：次数记完照样往上抛，调用方的失败语义一点不变。
+   */
+  const runLegacy = async (fn) => {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e?.code === 'CAPTION_INCOMPLETE') {
+        // 「第 N 次」按本平台算（2026-12-17 复审 P2）：不分平台会把别的平台的次数算进来，
+        // 用户按这句话判断「还剩几次」会算错。
+        const n = dryRun ? 0 : bumpCaptionFail(sessionPath, e, { platform: plat });
+        log('warn', `  ⚠️ ${plat} 文案没填准（第 ${n} 次，当天上限 ${CAPTION_FAIL_GIVEUP}）`);
+      }
+      throw e;
+    }
+  };
   if (plat === 'instagram') {
     const publishToInstagram = await d.loadInstagram();
-    url = await publishToInstagram({
+    url = await runLegacy(() => publishToInstagram({
       sessionPath,
       videoFile: videoFile ? path.join(sessionPath, videoFile) : null,
       imageFiles: imageFiles.map((f) => path.join(sessionPath, f)),
@@ -119,11 +183,11 @@ export async function publishOneItem(opts = {}) {
       envId,
       budgetMs,
       dryRun,
-    });
+    }));
     if (dryRun) return { ok: true, dryRun: true, url: '' };
   } else if (plat === 'tiktok') {
     const publishToTikTok = await d.loadTikTok();
-    url = await publishToTikTok({
+    url = await runLegacy(() => publishToTikTok({
       sessionPath,
       videoFile: videoFile ? path.join(sessionPath, videoFile) : null,
       imageFiles: [],
@@ -135,7 +199,7 @@ export async function publishOneItem(opts = {}) {
       // 才"只填不点"。界面点「演练」时是真发的（点 Post、写 .published），
       // 和 2026-11-15 两次 `--dry-run` 真发是同一类事故。
       dryRun,
-    });
+    }));
   } else {
     /**
      * 2026-11-29 审计（P0-2）：以前这里是 `else`，任何没注册适配器的平台都被兜底成
@@ -157,9 +221,12 @@ export async function publishOneItem(opts = {}) {
   const markerPath = path.join(sessionPath, markerFileFor(plat));
   if (!d.exists(markerPath)) {
     try {
+      // env 必写：`output-scan` 的「整号暂停」靠标记里的 env 认号，缺了等于没拦（复审 P1）
+      const envKey = String(envId || '').trim().toUpperCase();
       d.writeJson(markerPath, {
         publishedAt: d.now(),
         platform: plat,
+        ...(envKey ? { env: envKey } : {}),
         url: url || '',
         confirmed: false,
         note: 'post-clicked-unconfirmed',

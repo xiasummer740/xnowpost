@@ -287,7 +287,22 @@ function pythonBases(ctx) {
   ];
 }
 
-/** pip 的 Scripts 目录：<根>/Scripts 与 <根>/Python311/Scripts（本机 edge-tts 就在后者） */
+/**
+ * 官方安装器（默认「用户级安装」）把版本目录直接放在 `%LOCALAPPDATA%\Python3xx`，
+ * **没有** Programs 这一层。
+ *
+ * 2026-12-16 在 VM B 上实测：edge-tts 在 `C:\Users\yg\AppData\Local\Python311\Scripts\edge-tts.exe`，
+ * 而这里原先只认 `<LOCALAPPDATA>\Programs\Python\Python311` → `probeMediaTools` 报「edge-tts 没有找到」，
+ * 首页红着一条假警告；同一台机器启动日志里却写着「✅ 环境检查通过 / 🧰 edge-tts 7.4.2」——
+ * 两套口径打架，因为 `src/engine/tools.js:108-125` 早就认这个形态了。
+ */
+function loosePythonDirs(ctx) {
+  return ctx.probe.readdir(ctx.localAppData)
+    .filter((dir) => typeof dir === 'string' && PYTHON_DIR_RE.test(dir))
+    .map((dir) => path.join(ctx.localAppData, dir));
+}
+
+/** pip 的 Scripts 目录：<根>/Scripts、<根>/Python311/Scripts、%LOCALAPPDATA%\Python311\Scripts */
 function pythonScriptsDirs(ctx) {
   const out = [];
   for (const base of pythonBases(ctx)) {
@@ -297,6 +312,7 @@ function pythonScriptsDirs(ctx) {
       out.push(path.join(base, dir, 'Scripts'));
     }
   }
+  for (const dir of loosePythonDirs(ctx)) out.push(path.join(dir, 'Scripts'));
   return out;
 }
 
@@ -310,6 +326,7 @@ function pythonRootDirs(ctx) {
       out.push(path.join(base, dir));
     }
   }
+  out.push(...loosePythonDirs(ctx));
   return out;
 }
 

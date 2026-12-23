@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 
-import { resolveFoxApiBase, resolveFoxDataDir, resolveFoxHome } from './paths.js';
+import { resolveFoxApiBase, resolveFoxDataDir, resolveFoxHome, resolveKernelDataRoot } from './paths.js';
 
 /** 内核健康接口的默认根地址；装了别处或改了端口由 FOXPROFILE_API 覆盖 */
 const DEFAULT_BASE = 'http://127.0.0.1:8000/api/v1';
@@ -146,12 +146,68 @@ function findVenvPython(home) {
   const dir = text(home);
   if (!dir) return null;
   const candidates = [
+    // 自带内核（A' 方案）：embeddable Python 装在 kernel\python\ 下，自带 dll 与标准库，
+    // 不依赖用户机器上的任何 Python（venv 做不到这点 —— 断基座实测退出码 103）
+    path.join(dir, 'python', 'pythonw.exe'),
+    path.join(dir, 'python', 'python.exe'),
     path.join(dir, '.venv', 'Scripts', 'pythonw.exe'),
     path.join(dir, '.venv', 'Scripts', 'python.exe'),
     path.join(dir, '.venv', 'bin', 'python3'),
     path.join(dir, '.venv', 'bin', 'python'),
   ];
   return candidates.find((p) => exists(p)) || null;
+}
+
+/**
+ * 安装包自带的内核目录（`<resources>\kernel`）。
+ *
+ * 只认「有 src/main 入口」的目录：`resources` 下还挂着别的 extraResources
+ * （xray、node-runtime），误把一个空目录当内核会让启动报一个看不懂的错。
+ *
+ * 只在生产环境（有 `process.resourcesPath`）自动生效；开发/自测要改用仓库里的
+ * `build\kernel` 时，设 `XNOWPOST_KERNEL_BUNDLED=1` 显式打开 —— 否则单测在项目根
+ * 跑一遍就会因为磁盘上碰巧有个 build\kernel 而整体改变 resolveKernel 的结果。
+ */
+/**
+ * 包内内核的 Python 入口（`<kernel>\python\pythonw.exe`，退python.exe）。
+ *
+ * 只验 src/main.py 是不够的：杀软删掉 pythonw、或者解压到一半断了，目录还在、
+ * 入口没了，bundled 仍然排第一候选 → resolveKernel 返回 pythonExe:null →
+ * 明明机器上还有一份能跑的老内核也不会往下试（2026-12-22 复审 P1-1）。
+ */
+function bundledPythonExe(dir) {
+  const base = text(dir);
+  if (!base) return null;
+  for (const name of ['pythonw.exe', 'python.exe']) {
+    const p = path.join(base, 'python', name);
+    if (exists(p)) return p;
+  }
+  return null;
+}
+
+function bundledKernelHome() {
+  const resPath = text(process.resourcesPath);
+  if (resPath) {
+    const prod = path.join(resPath, 'kernel');
+    if (isDir(prod) && hasKernelSrc(prod) && bundledPythonExe(prod)) return prod;
+  }
+  if (text(process.env.XNOWPOST_KERNEL_BUNDLED) === '1') {
+    try {
+      const dev = path.join(process.cwd(), 'build', 'kernel');
+      if (isDir(dev) && hasKernelSrc(dev) && bundledPythonExe(dev)) return dev;
+    } catch (_) { /* cwd 都没了就算了 */ }
+  }
+  return null;
+}
+
+/** 自带内核的数据落点：内核目录只读，三个可写路径全部用绝对路径指到 AppData */
+function kernelDataEnv() {
+  const root = resolveKernelDataRoot();
+  return {
+    FOXPROFILE_DATA_DIR: path.join(root, 'camoufox_data'),
+    FOXPROFILE_PROFILES_FILE: path.join(root, 'profiles.json'),
+    FOXPROFILE_LOG_DIR: path.join(root, 'logs'),
+  };
 }
 
 /**
@@ -181,6 +237,10 @@ function candidateHomes(explicitHome) {
     seen.add(key);
     list.push({ home: abs, source });
   };
+
+  // 自带内核排第一：安装包里带着，开箱就能起，不需要用户另装 FoxProfile。
+  // 它跑起来之后 probe 通过，后面的候选都不会被用到。
+  push(bundledKernelHome(), 'bundled');
 
   // resolveFoxHome() 在环境变量没设时会自己回落到 LOCALAPPDATA，那样就分不清
   // 「用户指定」和「猜的路径」，所以先确认环境变量真的设了才用它。
@@ -217,16 +277,19 @@ export function resolveKernel(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   try {
     const found = candidateHomes(opts.explicitHome).find((c) => isDir(c.home));
-    if (!found) return { home: null, pythonExe: null, source: 'missing', hasSrc: false };
+    if (!found) return { home: null, pythonExe: null, source: 'missing', hasSrc: false, bundled: false, env: null };
+    const bundled = found.source === 'bundled';
     return {
       home: found.home,
       pythonExe: findVenvPython(found.home),
       source: found.source,
       hasSrc: hasKernelSrc(found.home),
+      bundled,
+      env: bundled ? kernelDataEnv() : null,
     };
   } catch (_) {
     // 任何意外（权限、坏盘符、非法字符）都收敛成「没找到」，由界面给提示
-    return { home: null, pythonExe: null, source: 'missing', hasSrc: false };
+    return { home: null, pythonExe: null, source: 'missing', hasSrc: false, bundled: false, env: null };
   }
 }
 
@@ -251,6 +314,9 @@ export async function startKernel(options = {}, injected = {}) {
   const sleep = typeof deps.sleep === 'function' ? deps.sleep : realSleep;
   const probe = typeof deps.probe === 'function' ? deps.probe : probeKernel;
   const spawn = typeof deps.spawn === 'function' ? deps.spawn : nodeSpawn;
+  // 自带内核要把数据目录指到 AppData；显式合并 process.env，否则连 PATH 都丢了，
+  // 内核再去调 camoufox 找浏览器时会找不到东西。
+  const extraEnv = opts.env && typeof opts.env === 'object' ? opts.env : null;
 
   const homeText = text(opts.home);
   const exeText = text(opts.pythonExe);
@@ -273,6 +339,7 @@ export async function startKernel(options = {}, injected = {}) {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     });
   } catch (e) {
     return { ok: false, pid: null, waitedMs: 0, error: `拉起内核失败：${errText(e)}` };
@@ -321,6 +388,87 @@ export async function startKernel(options = {}, injected = {}) {
     waitedMs: elapsed(),
     error: lastError || `等了 ${Math.round(budget / 1000)} 秒内核还没响应（${resolveFoxApiBase()}）`,
   };
+}
+
+/**
+ * 老用户升级不丢环境：把 `%LOCALAPPDATA%\FoxProfile` 的历史数据接入 kernel-data。
+ *
+ * 包内内核上线后，数据目录从 `%LOCALAPPDATA%\FoxProfile` 变成 `<DATA_DIR>\kernel-data`
+ * （`resources` 是只读的，内核自己也写不进去）。老用户机器上那套环境还在原地，
+ * 不迁移的话升级完界面就是「还没有账号」—— 等于让每个人重配一遍。
+ *
+ * 做法：
+ *   - `profiles.json` 直接拷（几 KB）；
+ *   - `camoufox_data` 用 **junction** 指回原处（秒级，不复制可能几 GB 的浏览器用户数据；
+ *     Windows junction 不需要管理员权限）。
+ * 目标已存在就一律不动 —— 用户在新版里新建的环境不能被老的顶掉。
+ */
+export function migrateKernelData(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const actions = [];
+  if (!opts.bundled) return { ok: false, migrated: false, actions: ['不是包内内核，无需迁移'] };
+
+  const localApp = text(process.env.LOCALAPPDATA);
+  if (!localApp) return { ok: false, migrated: false, actions: ['没有 LOCALAPPDATA，跳过迁移'] };
+
+  const legacy = path.join(localApp, 'FoxProfile');
+  if (!isDir(legacy)) return { ok: true, migrated: false, actions: ['老内核目录不存在，无需迁移'] };
+
+  const target = text(opts.dataRoot) || resolveKernelDataRoot();
+  const srcData = path.join(legacy, 'camoufox_data');
+  const dstData = path.join(target, 'camoufox_data');
+
+  // 先办 camoufox_data：它是 resolveFoxDataDir() 的唯一判据，这一步办不成就不许动
+  // profiles.json —— 否则 node 侧切到一个不存在的目录，界面变成「账号环境全没了」，
+  // 而日志写着「已接入」。2026-12-22 复审 P0-1 实测复现过（junction 抛 EPERM）。
+  let dataReady = false;
+  let dstExists = false;
+  try { dstExists = isDir(dstData); } catch (_) { dstExists = false; }
+  if (dstExists) {
+    // 内核它自己建过目录 = 还没初始化（里面有东西才算用户在新位置真用过，一律不动）。
+    // 只判「存在」会让老数据永远接不进来（复审 P1-2）。
+    let empty = false;
+    try { empty = fs.readdirSync(dstData).length === 0; } catch (_) { empty = false; }
+    if (empty) {
+      try { fs.rmdirSync(dstData); dstExists = false; actions.push('清掉 kernel-data 下未初始化的空 camoufox_data'); } catch (_) { /* 删不掉就当它有内容 */ }
+    }
+  }
+  if (dstExists) {
+    dataReady = true;
+  } else if (isDir(srcData)) {
+    try {
+      fs.mkdirSync(target, { recursive: true });
+      fs.symlinkSync(srcData, dstData, 'junction');
+      dataReady = true;
+      actions.push(`camoufox_data 已链接到 ${srcData}`);
+    } catch (e) {
+      actions.push(`camoufox_data 链接失败（${errText(e)}），本次不切换数据目录，仍用 ${legacy}`);
+    }
+  } else {
+    // 老机器上压根没有浏览器数据（新装/清过）：没有要接的东西，等于迁移完成
+    dataReady = true;
+  }
+
+  if (!dataReady) {
+    return { ok: false, migrated: actions.length > 0, actions };
+  }
+
+  const srcProfiles = path.join(legacy, 'profiles.json');
+  const dstProfiles = path.join(target, 'profiles.json');
+  if (!exists(dstProfiles) && exists(srcProfiles)) {
+    try {
+      fs.mkdirSync(target, { recursive: true });
+      fs.copyFileSync(srcProfiles, dstProfiles);
+      const size = (() => {
+        try { return fs.statSync(dstProfiles).size; } catch (_) { return 0; }
+      })();
+      actions.push(`profiles.json 已迁移（${size} B）`);
+    } catch (e) {
+      actions.push(`profiles.json 迁移失败：${errText(e)}`);
+    }
+  }
+
+  return { ok: true, migrated: actions.length > 0, actions };
 }
 
 /** 计数归一化：界面上不可能显示「-3 个」或「NaN 个」 */
@@ -373,7 +521,7 @@ export function buildHealthItems(options = {}) {
     : [
       home ? `内核目录 ${home}` : '没找到内核目录',
       hasSrc ? '' : '缺少 src/main 启动入口',
-      pythonExe ? '' : '缺少 .venv\\Scripts\\pythonw.exe',
+      pythonExe ? '' : '缺少 python\\pythonw.exe（包内内核）或 .venv\\Scripts\\pythonw.exe（老方案）',
     ].filter(Boolean).join('；');
 
   const sk5 = count(opts.sk5Count);
@@ -399,7 +547,10 @@ export function buildHealthItems(options = {}) {
       label: '内核的 Python 环境',
       ok: pythonOk,
       detail: pythonDetail,
-      hint: pythonOk ? '' : '重装一遍 FoxProfile（默认装在 %LOCALAPPDATA%\\FoxProfile），装好后重开本软件',
+      // 包内内核的修法是「重装本软件」，不是「去装 FoxProfile」—— 后者对新用户根本不存在
+      hint: pythonOk ? '' : (k.bundled
+        ? '安装包自带的内核不完整（缺 python 入口或 src/main 入口），重装一遍本软件即可修复'
+        : '重装一遍 FoxProfile（默认装在 %LOCALAPPDATA%\\FoxProfile），装好后重开本软件'),
     },
     toolItem('ffmpeg', '视频转码 ffmpeg', m.ffmpeg, '在命令行执行 winget install Gyan.FFmpeg，装完重开本软件'),
     toolItem('ffprobe', '视频信息 ffprobe', m.ffprobe, 'ffprobe 跟 ffmpeg 一起装：winget install Gyan.FFmpeg'),

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeResult, resolveUsername, missingMetrics, coverageOf, REQUIRED_METRICS } from '../../src/collector/result.js';
-import { looksInsufficient } from '../../src/collector/scrapers/tiktok.js';
+import { looksInsufficient, hasMetricArea } from '../../src/collector/scrapers/tiktok.js';
 import { parseCount } from '../../src/collector/scrapers/tiktok-profile.js';
 
 // 2026-10-19 事故：10 个号全部 `{"stats":null,"username":""}`，
@@ -13,9 +13,9 @@ test('采集器返回 {stats:null} 空壳 → 必须判为无数据（不能把�
 });
 
 test('采集器返回 {stats:null, insufficient:true} → 无数据 + 标记数据不足', () => {
-  const r = normalizeResult({ stats: null, username: 'ryloclyjdcf', insufficient: true });
+  const r = normalizeResult({ stats: null, username: 'demo_old_handle', insufficient: true });
   assert.equal(r.stats, null);
-  assert.equal(r.username, 'ryloclyjdcf');
+  assert.equal(r.username, 'demo_old_handle');
   assert.equal(r.insufficient, true);
 });
 
@@ -44,8 +44,8 @@ test('null / undefined / 字符串 → 无数据，不抛异常', () => {
 });
 
 test('用户名兜底：页面抓不到就用 env-accounts.json', () => {
-  const env = { TK01: { username: 'ryloclyjdcf' } };
-  assert.equal(resolveUsername('', env, [], 'TK01', '01'), 'ryloclyjdcf');
+  const env = { TK01: { username: 'demo_old_handle' } };
+  assert.equal(resolveUsername('', env, [], 'TK01', '01'), 'demo_old_handle');
   assert.equal(resolveUsername('@pagero', env, [], 'TK01', '01'), 'pagero', '抓到的优先（去掉 @）');
 });
 
@@ -159,4 +159,35 @@ test('normalizeResult 把 missing 透传上去（证据 json 和界面都靠它�
   assert.equal(r.stats.followers, 1);
   // 没有 missing 字段时给空数组，界面不用判 null
   assert.deepEqual(normalizeResult({ stats: { views: 1 } }).missing, []);
+});
+
+/**
+ * 2026-12-05：17 个号那一轮，01/04/06/08/09 的分析页只渲染出导航条（6 行），
+ * 旧逻辑判成「数据不足（TikTok 只给 -- 占位）」，把软件白页说成账号没数据。
+ * 现在先用 hasMetricArea 判「指标区到底渲染出来没有」，没渲染就重读、并按 unrendered 单独报。
+ */
+test('hasMetricArea：只出导航条 → false（不能当成"数据不足"）', () => {
+  const navOnly = ['Last 7 days', 'Download data', 'Overview', 'Content', 'Viewers', 'Followers'];
+  assert.equal(hasMetricArea(navOnly), false);
+  assert.equal(hasMetricArea([]), false);
+  assert.equal(hasMetricArea(null), false);
+});
+
+test('hasMetricArea：有指标标签就算渲染出来了（中英文都认）', () => {
+  assert.equal(hasMetricArea(['Last 7 days', 'Video views', '--', '0', '(--)']), true);
+  assert.equal(hasMetricArea(['观看次数', '--']), true);
+  assert.equal(hasMetricArea(['Likes', '0']), true);
+});
+
+test('只出导航条时：looksInsufficient 为 false（没有 -- 占位就不该说数据不足）', () => {
+  const navOnly = ['Last 7 days', 'Download data', 'Overview', 'Content', 'Viewers', 'Followers'];
+  assert.equal(looksInsufficient(navOnly), false);
+  assert.equal(hasMetricArea(navOnly), false);
+});
+
+test('normalizeResult 把 unrendered 透传上去（证据 json 靠它区分两种失败）', () => {
+  const r = normalizeResult({ stats: null, username: 'a', unrendered: true });
+  assert.equal(r.unrendered, true);
+  assert.equal(r.insufficient, false);
+  assert.equal(normalizeResult({ stats: { views: 1 } }).unrendered, false);
 });

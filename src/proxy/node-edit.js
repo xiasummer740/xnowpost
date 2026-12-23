@@ -313,4 +313,111 @@ export function applySetExpiry({ dataDir, indexes, expiresAt } = {}) {
   return { ok: true, changed: r.changed, skipped: r.skipped, expiresAt: r.expiresAt, nodes: r.nodes, message: '' };
 }
 
-export default { parseNodeInput, updateNode, removeNode, applyUpdateNode, applyDeleteNode, setExpiry, applySetExpiry };
+/**
+ * 批量删掉一批节点，并把它占着的环境一并解绑（2026-12-12 老板口径：
+ *   「加个按钮，可以一键删除不通的 SK5，并且一键解绑环境，不留痕迹」）。
+ *
+ * 与逐条 removeNode 的区别（这也是不能直接循环调它的原因）：
+ *   - 逐条删的话，每删一条后面整批 index 前移，第二遍的 index 就全错位；
+ *   - 逐条删会撞上"被环境占用不许删"，而这里老板要的就是**连占用一起解绑**；
+ *   - 一次算好新清单 + 新台账，一笔事务写盘；重建内核也只重启一次（54 条删 22 条重启 22 次 = 分钟级）。
+ *
+ * 台账处理：被删节点占着的 slot **整条移除**（环境回到没代理的直连状态），
+ * 其余 slot 的 nodeIndex 按"删完后还剩哪些"重新映射，绝不指错出口。
+ *
+ * @param {Array} nodes 已落盘节点
+ * @param {Array<{env:string,port:number,nodeIndex:number}>} slots 台账
+ * @param {number[]} indexes 要删的下标（0 起）
+ * @returns {{ok:boolean, code?:string, nodes?:Array, slots?:Array, removed?:number,
+ *            unbound?:string[], kept?:number, message:string}}
+ */
+export function purgeNodes(nodes, slots, indexes) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const assign = Array.isArray(slots) ? slots : [];
+  if (!list.length) return { ok: false, code: 'empty', message: '清单是空的，没得删' };
+
+  const drop = new Set(
+    (Array.isArray(indexes) ? indexes : [])
+      // null / undefined / 空串先剔掉：Number(null) === 0，不剔就会把第 1 条当成"要删"
+      .filter((v) => v !== null && v !== undefined && v !== '' && v !== false)
+      .map((i) => Number(i))
+      .filter((i) => Number.isInteger(i) && i >= 0 && i < list.length),
+  );
+  if (!drop.size) return { ok: false, code: 'nothing', message: '这次没有要删的条目' };
+  // 全删也允许：老板点的是"删掉不通的 N 条"，N 恰好等于总数就是清空，
+  // 界面上弹窗已经把"清单会空"说清楚了。这里只负责算对，不替他揣测。 
+
+  const unbound = [];
+  const keptSlots = [];
+  for (const s of assign) {
+    if (!s) continue;
+    if (drop.has(Number(s.nodeIndex))) unbound.push(String(s.env));
+    else keptSlots.push(s);
+  }
+
+  // 旧下标 → 新下标（删掉的不在表里，指向它们的 slot 已在上面摘掉）
+  const remap = new Map();
+  const nextNodes = [];
+  for (let i = 0; i < list.length; i += 1) {
+    if (drop.has(i)) continue;
+    remap.set(i, nextNodes.length);
+    nextNodes.push({ ...(list[i] || {}), index: nextNodes.length });
+  }
+  const nextSlots = keptSlots.map((s) => {
+    const ni = Number(s.nodeIndex);
+    return remap.has(ni) ? { ...s, nodeIndex: remap.get(ni) } : { ...s };
+  });
+
+  return {
+    ok: true,
+    nodes: nextNodes,
+    slots: nextSlots,
+    removed: drop.size,
+    unbound,
+    kept: nextNodes.length,
+    message: '',
+  };
+}
+
+/**
+ * 批量删除并写盘：清单与台账同一笔事务，写后读回校验，不一致整份回滚。
+ * 不重建内核（调用方拿到 nodes/slots 自己去 restartEngine，列表为空时去 stopEngine）。
+ *
+ * @returns {{ok:boolean, code?:string, nodes?:Array, slots?:Array, removed?:number,
+ *            unbound?:string[], kept?:number, message:string}}
+ */
+export function applyPurgeNodes({ dataDir, indexes } = {}) {
+  const saved = readNodes(dataDir);
+  const assign = readAssign(dataDir);
+  const r = purgeNodes(saved.nodes, assign.slots, indexes);
+  if (!r.ok) return r;
+
+  const before = { nodes: saved.nodes, raw: saved.raw, slots: assign.slots };
+  try {
+    saveNodes(dataDir, { nodes: r.nodes, raw: saved.raw });
+    saveAssign(dataDir, { slots: r.slots });
+    const bad = verifyOnDisk(dataDir, r.nodes, r.slots);
+    if (bad) throw new Error(bad);
+  } catch (e) {
+    try {
+      saveNodes(dataDir, { nodes: before.nodes, raw: before.raw });
+      saveAssign(dataDir, { slots: before.slots });
+    } catch (_) {
+      /* 回滚也失败：保留原始错误，绝不返回成功 */
+    }
+    return { ok: false, message: `删除失败，清单与台账已回滚：${e?.message || e}` };
+  }
+  return { ok: true, nodes: r.nodes, slots: r.slots, removed: r.removed, unbound: r.unbound, kept: r.kept, message: '' };
+}
+
+export default {
+  parseNodeInput,
+  updateNode,
+  removeNode,
+  applyUpdateNode,
+  applyDeleteNode,
+  setExpiry,
+  applySetExpiry,
+  purgeNodes,
+  applyPurgeNodes,
+};

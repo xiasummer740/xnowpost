@@ -2,7 +2,7 @@
   <!-- 全局命令面板：Ctrl+K 唤出，打两个字母就跳到那一页，不用在侧栏里一路找 -->
   <Teleport to="body">
     <div v-if="open" class="cp-mask" @click.self="close" @keydown.esc="close">
-      <div class="cp-box" role="dialog" aria-label="快速跳转">
+      <div class="cp-box x-pop" role="dialog" aria-label="快速跳转">
         <div class="cp-input-row">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <circle cx="11" cy="11" r="6.5" />
@@ -61,7 +61,9 @@ const inp = ref(null);
 const ITEMS = [
   { name: '首页', desc: '今天跑了几轮 · 下一条任务 · 完成情况', path: '/', group: '工作台' },
   { name: '账号', desc: '登录 · 资料 · 凭据 · 批量改', path: '/accounts', group: '工作台' },
-  { name: '定时', desc: '闹钟 · 每天几点跑什么', path: '/schedule', group: '工作台' },
+  { name: '任务设定', desc: '闹钟 · 每天几点跑什么', path: '/schedule', group: '工作台' },
+  { name: '养号设置', desc: '搜索词 · 每号上限 · 节奏（全局一次配好）', path: '/warmup-settings', group: '工作台' },
+  { name: '评论词库', desc: '养号时说哪些话（可自己改）', path: '/warmup-comments', group: '工作台' },
   { name: '日报', desc: '播放 粉丝 数据 · 趋势 · 推送', path: '/report', group: '数据' },
   { name: '历史', desc: '每次生成的内容与发布记录', path: '/history', group: '数据' },
   { name: '日志', desc: '运行日志 · 报错排查', path: '/logs', group: '数据' },
@@ -123,12 +125,12 @@ defineExpose({ toggle });
 </script>
 
 <style scoped>
+/* Ctrl+K 命令面板：浮层走 .x-pop 规范（实底、强边框、圆角 10、shadow-2），无玻璃拟态 */
 .cp-mask {
   position: fixed;
   inset: 0;
   z-index: 3000;
-  background: rgba(8, 11, 16, 0.55);
-  backdrop-filter: blur(3px);
+  background: color-mix(in srgb, var(--background) 82%, transparent);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -136,40 +138,40 @@ defineExpose({ toggle });
 }
 .cp-box {
   width: min(560px, 92vw);
-  background: var(--bg1);
-  border: 1px solid var(--stroke-2);
-  border-radius: 14px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  overflow: hidden;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .cp-input-row {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--stroke);
+  min-height: 48px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
 }
 .cp-input-row svg {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
   color: var(--text-3);
-  flex: 0 0 17px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
 }
 .cp-input-row input {
   flex: 1;
   min-width: 0;
+  height: 100%;
   background: none;
   border: none;
   outline: none;
   color: var(--text);
-  font-size: 14px;
-  font-family: inherit;
+  font-size: var(--fs-body);
+  font-family: var(--font-ui);
 }
-.cp-input-row input::placeholder {
-  color: var(--text-3);
-}
+.cp-input-row input::placeholder { color: var(--text-3); }
+
 .cp-list {
   max-height: 46vh;
   overflow-y: auto;
@@ -177,70 +179,71 @@ defineExpose({ toggle });
 }
 .cp-item {
   width: 100%;
+  min-height: 40px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
-  border: none;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
   background: none;
-  border-radius: 9px;
   color: var(--text-2);
-  font-size: 13px;
-  font-family: inherit;
+  font-size: var(--fs-callout);
+  font-family: var(--font-ui);
   text-align: left;
   cursor: pointer;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 .cp-item.on {
-  background: rgba(255, 46, 91, 0.14);
-  color: #fff;
-  box-shadow: inset 0 0 0 1px rgba(255, 46, 91, 0.3);
+  background: var(--surface-3);
+  color: var(--text);
 }
-.cp-name {
-  font-weight: 600;
-  flex: 0 0 auto;
-}
+.cp-name { flex: 0 0 auto; font-weight: 600; color: inherit; }
 .cp-desc {
   flex: 1;
   min-width: 0;
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-subhead);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cp-item.on .cp-desc {
-  color: var(--text-2);
-}
+.cp-item.on .cp-desc { color: var(--text-2); }
 .cp-group {
   flex: 0 0 auto;
-  font-size: 11px;
+  height: 20px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
   color: var(--text-3);
-  border: 1px solid var(--stroke-2);
-  border-radius: 5px;
-  padding: 1px 5px;
+  font-size: var(--fs-footnote);
 }
 .cp-empty {
   padding: 22px 10px;
   text-align: center;
   color: var(--text-3);
-  font-size: 13px;
+  font-size: var(--fs-callout);
 }
 .cp-foot {
   display: flex;
   gap: 14px;
-  padding: 8px 14px;
-  border-top: 1px solid var(--stroke);
+  padding: 9px 14px;
+  border-top: 1px solid var(--border);
   color: var(--text-3);
-  font-size: 11.5px;
+  font-size: var(--fs-footnote);
 }
 .cp-foot kbd {
   display: inline-block;
-  border: 1px solid var(--stroke-2);
-  border-radius: 4px;
-  padding: 0 4px;
   margin-right: 3px;
-  font-family: inherit;
-  font-size: 10.5px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
   color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-footnote);
 }
 </style>

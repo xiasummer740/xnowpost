@@ -4,6 +4,9 @@ productName: XNOWPost
 # 而 %LOCALAPPDATA%\electron\Cache 里只有 v33/v41，下载到第 4 分片就 `Access is denied` →
 # app-builder 退出码 1，打不出包（2026-11-30 实测）。指到本地已装好的 dist 就完全跳过下载。
 electronDist: build/electron-dist
+# B 档瘦身（2026-12-06 老板选 A+B）：默认 normal → maximum。
+# 只影响 nsis 压缩率，不影响安装后的运行；单文件解压慢一点点，但安装包能再小 10~20%。
+compression: maximum
 directories:
   output: release
 files:
@@ -26,6 +29,9 @@ files:
   - scripts/tk-login-batch.mjs
   - scripts/tk-profile-sync.mjs
   - scripts/tk-profile-edit.mjs
+  # 2026-12-13：台账体检（重名/串号/cookie/环境目录七项一次查完）。
+  # 界面「账号页」和排查时都要能 spawn 它，漏了这行装出来的包里就没有这个脚本。
+  - scripts/tk-ledger-audit.mjs
   # Instagram 的三个脚本（2026-11-13 加平台时补）：登录 / 资料同步 / 养号。
   # 漏一个的后果是「界面上点了没反应」—— `app.asar.unpacked/scripts/xxx` 不存在直接 ENOENT，
   # 而错误只在日志里。加新平台脚本时**必须同时加到这里**。
@@ -62,6 +68,20 @@ files:
   - scripts/set-firefox-occlusion-prefs.mjs
   - assets/**/*
   - package.json
+  # ── A 档瘦身（2026-12-06 老板选 A+B）────────────────────────────────
+  # broll 实拍素材库（94.6MB / 15 个 mp4）**不内置**。
+  # 安装版靠 `scripts/grow-broll-library.mjs` 从 Pexels 自动补库：`main.js` 的
+  # `scheduleBrollGrow()` 定时跑，Key 从 user.json 的 `PEXELS_API_KEY` 读。
+  # ⚠️ 代价（老板已知）：装完第一次生成视频要先联网拉素材；没配 Pexels Key 就只有纯画面。
+  # 注意：`asarUnpack: assets/**` 只解包"已包含"的文件，这里排掉不会让打包报错。
+  - "!assets/broll-library/**/*"
+  # ── B 档之二：sql.js 只用 wasm 版 ───────────────────────────────────
+  # `src/db.js` 只 `import initSqlJs from 'sql.js'`，而 sql.js 的 package.json
+  # `main = ./dist/sql-wasm.js` → asm 系列 + 各种 debug 变体共 ~16.5MB 是死重量。
+  - "!**/node_modules/sql.js/dist/sql-asm*.js"
+  - "!**/node_modules/sql.js/dist/worker.sql-asm*.js"
+  - "!**/node_modules/sql.js/dist/*debug*"
+  - "!**/node_modules/sql.js/dist/sql-wasm-browser*"
 extraResources:
   # 内置代理内核（xray-core）：用户只粘一条 vless:// 链接就能出网，不用装任何第三方软件。
   # 缺了它 = 环境里的浏览器全部打不开外网（界面会红条提示"代理内核启动失败"）。
@@ -70,6 +90,22 @@ extraResources:
     filter:
       - "xray.exe"
       - "README-xray.txt"
+  # 浏览器内核（FoxProfile）随包走 —— 2026-12-22 老板选 A'（开箱即用，用户机上
+  # 不装 Python、不装 FoxProfile，装完就能起内核）。装到 <resources>\kernel，
+  # 由 src/kernel-bootstrap.js 的 bundledKernelHome() 当第一候选。
+  # build\kernel 由 scripts/package.mjs 的 stageKernelRuntime() 在打包前组装：
+  #   python\  embeddable Python 3.11（自带 python311.dll 与标准库，不依赖系统 Python）
+  #   src\     内核源码
+  # ⚠️ 三个 filter 是双保险：账号数据（camoufox_data / profiles.json / logs）绝不能进包，
+  #    stageKernelRuntime 已经不拷它们，但打错一次就是把开发机上的账号发给所有用户。
+  - from: build/kernel
+    to: kernel
+    filter:
+      - "**/*"
+      - "!camoufox_data/**"
+      - "!profiles.json"
+      - "!profiles.json.bak*"
+      - "!logs/**"
   # ⚠️ 只发布「模板」配置，绝不能把开发机的个人配置打进安装包
   # user.json 含真实 API Key、schedule.json 是个人闹钟、window-state.json 是窗口位置
   - from: config
@@ -80,6 +116,30 @@ extraResources:
       - "!schedule.json"
       - "!window-state.json"
       - "!*.log"
+      # 「我的要求」的成品正文不能进安装包：开发机上那份写的是具体客户的业务
+      # （2026-12-15 老板问「新用户会不会也看到这些字」）。程序只在
+      # <DATA_DIR>/config/requirements.txt 和 prompts/requirements_default.txt 里读，
+      # 安装目录这一份没有任何代码会读，属于死文件 —— 那就别装箱。
+      - "!requirements.txt"
+      # 各种历史备份/验收快照同理：里面是这台机器的账号名单与闹钟，客户机器用不上
+      - "!*.bak*"
+      - "!*.acceptance-*"
+      - "!schedule.new.json"
+      # 组配置也不进包：仓库这份是开发机上的「自动组加不加班」，客户装完打开就多一个
+      # 空账号的组。程序只读 <DATA_DIR>/config/schedule-groups.json，安装目录这份是死文件。
+      - "!schedule-groups.json"
+      # ⚠️ tray-icon.png 若要加排除请先确认：main.js 读的是 <DATA_DIR>/config/tray-icon.png，
+      #    与安装目录无关，但打包源里也没有这个文件，所以这里不需要写排除。
+# 装到「安装目录根」而不是 resources/ 的东西（extraFiles 的 to 相对应用根目录）：
+#   node.exe —— 2026-12-21 装机实录：主进程与调度器 spawn node 跑 src/index.js，
+#   第一优先找 `<安装目录>\node.exe`（electron/main.js:350、src/scheduler.js:92）；
+#   用户机上没有这个文件、PATH 里也没有 node → 每个用户装完都是
+#   「调度器启动失败: spawn node ENOENT」，定时任务永远不跑，界面没有任何提示。
+#   builder 打包前由 scripts/package.mjs 的 stageNodeRuntime() 用 process.execPath 复制过来，
+#   谁打包就带谁那台机器的 node 版本（不写死路径，换机器不用改配置）。
+extraFiles:
+  - from: build/node-runtime/node.exe
+    to: node.exe
 # 打包后校验：安装包里不允许出现任何 API Key（防再次泄露）
 afterPack: scripts/verify-no-secrets.cjs
 asarUnpack:
@@ -96,9 +156,23 @@ asarUnpack:
 win:
   target: nsis
 nsis:
-  oneClick: true
+  # 2026-12-06 老板口径「安装目录用户可以自定义选择」：
+  # oneClick:true 是一键装到 %LOCALAPPDATA%\Programs\xnowpost，**不给选目录的机会**。
+  # 改成向导式（oneClick:false）+ allowToChangeInstallationDirectory 后，
+  # 用户点「下一步」能改路径；`/S` 静默安装仍然有效（NSIS 标准参数），
+  # 老板自己批量装机器时 behaviors 不变。
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  # 按当前用户装，不弹 UAC —— 装到 Program Files 才需要管理员，
+  # 而普通用户在自己的 AppData 下装不需要提权，少一道门槛。
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
   artifactName: XNOWPost-Setup-${version}.${ext}
 publish:
   - provider: github
     owner: xiasummer740
     repo: xnowpost
+    # 发布为正式版而非草稿版：草稿版在界面上不可见，且与已存在的正式 release
+    # 同 tag 时会因类型不匹配被 electron-builder 跳过（报 existing type not compatible）。
+    releaseType: release

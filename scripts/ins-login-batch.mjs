@@ -1024,7 +1024,18 @@ async function main() {
       console.log(`\nℹ️ ${p.env} 已存在，直接登`);
     }
 
-    const r = await loginEnv(p.env, p);
+    // 2026-12-14：单个环境抛错不许拖死整批（同 tk-login-batch.mjs 2317 行那个坑：
+    // 环境级故障——camoufox 启动失败、"Browser exited before it was ready"——属于本轮正常会遇到的情况，
+    // 抛到顶层就等于后面的号全都不跑、汇总也不出）
+    let r;
+    try {
+      r = await loginEnv(p.env, p);
+    } catch (e) {
+      const msg = String((e && e.message) || e).slice(0, 200);
+      console.log(`  ❌ ${p.env} 登录过程中抛错：${msg}`);
+      console.log(`  ↳ 已记为本号失败，继续后面的号`);
+      r = { env: p.env, ok: false, step: 'error', note: msg };
+    }
     results.push({ ...rec, ...r, name: p.name, email: p.email, password: p.password, totpSecret: p.totpSecret });
 
     // 号与号之间留点间隔，别像脚本刷

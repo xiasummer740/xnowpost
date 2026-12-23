@@ -13,6 +13,32 @@
 > 跑 `npm run release` 自检三者对不对得上（2026-11-29 补齐：此前 tag 停在 v1.2.18 而安装包做到
 > 1.11.15，二十几个版本的代码只在工作区；当天补了 13 个书签 + 366 个文件入库）。
 
+## 🚨 第零条：改完必须自证，红即停手（2026-12-07 事故后加）
+
+**事故**：`config/` 整个目录被删且未提交，29 个单元测试红了一整天没人发现——因为开发时不打包就不跑 `verify`，门禁等于不存在。代价是 6 个配置文件（含 10KB / 13.8KB 两份 prompt 模板）差点永久丢失。侥幸救回来，靠的是 git 里还有版本。
+
+### 两档，别混着用
+
+| 什么时候 | 命令 | 判据 |
+|---|---|---|
+| **改完就交**（日常） | `npm test` | 退出码 0、`ℹ fail 0`、`ℹ tests` 和 `ℹ pass` 都不低于动前基线（**三个数都要贴**） |
+| **打包装机前** | `npm run verify` | 整链退出码 0 |
+| 纯文档/配置改动 | `SKIP_DELIVERY_SHOT=1 npm run verify` | 退出码 0 |
+
+**为什么日常不直接跑 `npm run verify`**：它的链尾是 `scripts/verify-delivery.mjs`，强制要求「最近 120 分钟内有一张 ≥800×500 的前端界面截图」。改一行后端脚本也得先截一张界面图，第三次就会被 `SKIP_DELIVERY_SHOT=1` 绕过去，门禁形同虚设（2026-12-07 实测：只改脚本，verify 红在 `❌ 最近 120 分钟内没有符合要求的前端界面截图`）。
+
+### 铁律三条
+
+1. **红了停手**，不许说做完、不许 `--no-verify`、不许注释掉测试。
+2. **`ℹ tests` 和 `ℹ pass` 两个数都要比**。只看 `fail 0` 会漏掉「悄悄删了一半测试」这种情况。
+3. **动了 `src/` 就必须重打包 + 装机**。装机清单是**五项**（`app.asar`、`app.asar.unpacked/package.json`、14 个 `scripts/*.mjs`、`app.asar.unpacked/src/proxy/engine.js`），漏一项就会出现 `SyntaxError: does not provide an export named …`。
+
+### 提交流程（配套，见 2026-12-07 清账）
+
+发版三步缺一步，界面上的版本号就是一个查不到代码的数：改 `package.json` version → `git commit` → `git tag -a v<版本>`，然后才 `npm run package`。
+
+**更要紧的一条**：`src/` 下曾经有 6 个文件被 `electron/main.js` / `index.html` 直接 import，但**从未进过 git**（`account-archive.js`、`import-parse.js`、`run-level.js`、`schedule-accounts.js`、`Archive.vue`、`boot-guard.js`）。它们一丢，主进程起不来、界面白屏，而且没有旧版本可 `checkout`。**新增文件当天入库**，别等攒。
+
 ## 🚨 第一铁律：真实链路验证（2026-11-14 用户强制要求）
 
 用户原话：「每次解决完问题后，都要前端窗口或者浏览器，真实验证整条链路，截图确认真实结果已解决，
@@ -1168,7 +1194,7 @@ node scripts/tk-login-batch.mjs --qr --only TK12    # 指定环境
   读 @用户名 → 备份 cookie → 写 `env-accounts.json` / `config/user.json` → 关窗口 → 报告。
 - **二维码是 `<canvas>`（170x170），不是 `<img>`**；入口是 `div` 文字 `Use QR code`（345x46）。
 - **别用 `/passport/web/account/info/` 的 `screen_name` 当用户名**：它是内部 id
-  （实测 TK01 返回 `user4837577922302`，真名 `xnow.matrix`，`unique_id` 恒 null）。
+（实测 TK01 返回 `user4837577922302`，真名 `demo_legacy_handle`，`unique_id` 恒 null）。
   唯一可靠来源是 `https://www.tiktok.com/tiktokstudio` 里那条 `a[href^="/@"]`；
   `/foryou` 里的 `@链接` 是推荐流作者，认不出自己。
 - 扫完的号没有密码（账号页显示「未导入」是正常的），登录态全靠 cookie；
@@ -1576,3 +1602,23 @@ robocopy release\win-unpacked E:\software\XNOWPost /E /NFL /NDL /NJH /NJS /R:2 /
 
 （先确认 `XNOWPost` 进程已退出；用户数据在 `%APPDATA%\xnowpost`，不受影响。
 换前备份旧 `resources\app.asar` 到 `backups/`，出问题能回滚。）
+
+---
+
+## VM 验证纪律（2026-12-20 老板发火后立）
+
+**一句话**：VM 桌面不是草稿纸。往 guest 里放的任何临时脚本 / 输出 / 安装包，一律进 `C:\Windows\Temp\xn-<用途>.*`，**不许进 `C:\Users\yg\Desktop`**。
+
+- 例外只有一种：要双击的安装包。装完**立刻删**，别留在桌面等下一轮。
+- 收尾必跑一次清扫：`scripts\vm-desktop-clean.ps1`（只删 `cdp-*` / `vmA-*` / `vminstall*` / `vm-install*` / `install*` / `i138*` / `v138*` / `ver138*` / `XNOWPost-Setup*` 且 18:00 之后写过的；`XNOWPost.lnk`、`新建文件夹`、`XNOWPOST头像`、`desktop.ini` 这类不匹配前缀的一律不碰）。判据看输出的 `total_after` 和 `LEFT` 行。
+- 取证文件落本机 `output\`，不放 guest；guest 里只留一次性的中间件。
+- 破坏性操作前先断言：删之前 `W` 出 `hits`/`skipped_old` 计数，`skipped_old` 非 0 就停手问老板。
+
+**教训来源**：2026-12-20 为验 1.13.132–138 连续往 VM A 桌面塞了 33 个 `cdp-*.ps1` / `*.txt` / 安装包，老板截图问「怎么这么多乱七八糟的文件」。已清空（37 项 → 4 项）。
+
+### 装机后启动 app 的正确姿势（2026-12-20 事故）
+`vmrun runProgramInGuest` 起的 XNOWPost 跑在**非交互会话**里：进程 4 个、`MainWindowHandle≠0`、`Responding=True`，但老板桌面看不到窗口；他再双击 → Electron 单实例锁直接退出 → 表现成「双击没反应」。
+- 判断：`Get-Process XNOWPost | Select Id,MainWindowTitle,MainWindowHandle` 有 hwnd 但桌面无窗口 = 就是这个。
+- 自愈：`Stop-Process -Name XNOWPost -Force` 清干净（`before=4 → final=0`）再启动。
+- 要远程看到窗口：`vmrun -T ws -gu yg -gp <VM_PASSWORD> runProgramInGuest <vmx> -activeWindow -interactive <exe>` —— **该命令永不返回**，必须 `run_in_background`，别串在同步脚本里。
+- 装机脚本收尾要么不启动、让老板自己双击，要么就用上面那条交互启动。

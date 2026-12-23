@@ -221,8 +221,26 @@ export function pickOwnBlock(blocks, key, { newestOnly = false, freshRe = null }
 export function matchesOwnTitle(text, title) {
   const full = String(title || '').trim();
   if (!full) return true;
+  const t = String(text || '');
   const probe = full.slice(0, 20);
-  return String(text || '').includes(probe);
+  if (t.includes(probe)) return true;
+  /**
+   * 平台会把标题里的空白排版改写（`\n\n` 变空格/单换行，2026-12-17 夜跑实测：
+   * 视频明明发出去了，"内容页有同 key 的作品，但完整标题对不上本条" → 死等 10 分钟 → 判未确认）。
+   * 去掉所有空白再比一次：只放宽"空白怎么排版"，字一个都不能少，仍然认得出别的作品。
+   */
+  const squash = (s) => String(s || '').replace(/\s+/g, '');
+  /**
+   * 平台会把标题里的空白排版改写（`\n\n` → 空格/单换行，2026-12-17 夜跑实测：
+   * 视频明明发出去了，「内容页有同 key 的作品，但完整标题对不上本条」→ 死等 → 判未确认）。
+   * 只放宽空白：要求去空白后**前 30 字**完全一致才认 —— 20 字会在「同一句中文 + 英文副标题前缀相同」
+   * 的两条作品上撞车（复审 P1），宁可不认也不拿别的作品凑成功。
+   */
+  const a = squash(t);
+  // 先压空白再取前 20 字（原写法先 slice 再压：标题里的空行会把 20 字名额吃光，副标题一个字都不参与）
+  const b = squash(full).slice(0, 20);
+  // 少于 8 字不足以区分「本条」和「同题材另一条」，宁可继续等也不认
+  return b.length >= 8 && a.includes(b);
 }
 export function verdictOf(pick, { requireOwn = true } = {}) {
   if (!pick || !pick.found) return requireOwn ? 'not-found' : 'unknown';

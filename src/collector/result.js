@@ -78,19 +78,22 @@ export function coverageOf(stats) {
  *   现在：先认出包装对象，再要求**至少一个有限数字**，否则一律 null。
  */
 export function normalizeResult(result) {
-  if (!result || typeof result !== 'object') return { stats: null, username: '', insufficient: false, partial: false, missing: [] };
+  if (!result || typeof result !== 'object') return { stats: null, username: '', insufficient: false, unrendered: false, partial: false, missing: [] };
 
   // 包装对象：采集器按约定返回 { stats, username, insufficient, partial, missing }
   const wrapped = !Array.isArray(result) && ('stats' in result || 'username' in result);
   const raw = wrapped ? result.stats : result;
   const username = String(result.username || '');
   const insufficient = !!result.insufficient;
+  // unrendered = 页面只出导航条、指标区没渲染出来（2026-12-05 起与「数据不足」分开：
+  // 前者是页面没加载完（软件侧），后者是账号真的还没数据，界面文案必须说得不一样）
+  const unrendered = !!result.unrendered;
   // partial = 这一轮没拿全（少了 EXPECTED_METRICS 里的某几项），missing 说明缺的是哪几项。
   // 2026-11-07 改：旧口径只看"分析页占位符 + 主页有数"，实测 11 个号里 4 个漏判。
   const partial = !!result.partial;
   const missing = Array.isArray(result.missing) ? result.missing.map((s) => String(s)) : [];
 
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { stats: null, username, insufficient, partial, missing };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { stats: null, username, insufficient, unrendered, partial, missing };
 
   // 只保留有限数字：0 是有效数据（"0 播放"是真话），null/''/'--'/NaN 都不是
   const numeric = {};
@@ -101,6 +104,7 @@ export function normalizeResult(result) {
     stats: Object.keys(numeric).length > 0 ? numeric : null,
     username,
     insufficient,
+    unrendered,
     partial,
     missing,
   };
@@ -110,7 +114,7 @@ export function normalizeResult(result) {
  * 用户名兜底：页面抓不到就用本地已有的（`env-accounts.json` > 配置 accounts[].username）
  *
  * 为什么必须有：Studio 分析页**不显示 @handle**（2026-10-19 抓回来的 username 全是空串），
- * 而本地 `env-accounts.json` 里现成有 `ryloclyjdcf` 这种用户名 —— 不该靠抓页面。
+ * 而本地 `env-accounts.json` 里现成有 `demo_old_handle` 这种用户名 —— 不该靠抓页面。
  */
 export function resolveUsername(scrapedUsername, envAccounts, configAccounts, envId, accountName) {
   const clean = (s) => String(s || '').trim().replace(/^@/, '');

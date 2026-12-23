@@ -93,3 +93,46 @@ test('重复节点被跳过时，不会用新值覆盖原到期日', () => {
   assert.equal(r.skipped, 1);
   assert.equal(r.nodes[0].expiresAt, '2026-12-10');
 });
+
+/**
+ * 粘贴区「这批到期日」（2026-12-12 老板要求）
+ *
+ * 老板加新节点时要能顺手把到期日定下来，不用加完再回清单逐条设。
+ * 规矩：只落在本次新加的节点上，已有节点的到期日一个字不动。
+ */
+test('给这批新加的节点统一设到期日，老节点不动', () => {
+  const prev = [
+    { ...N('1.1.1.1', 1080, 'u', 'p'), expiresAt: '2026-12-10' },
+    { ...N('2.2.2.2', 1080, 'u', 'p'), expiresAt: '' },
+  ];
+  const r = mergeNodes(prev, [N('3.3.3.3', 1080, 'u', 'p'), N('4.4.4.4', 1080, 'u', 'p')], {
+    expiresAt: '2027-03-15',
+  });
+  assert.equal(r.added, 2);
+  assert.equal(r.nodes[0].expiresAt, '2026-12-10');
+  assert.equal(r.nodes[1].expiresAt, '');
+  assert.equal(r.nodes[2].expiresAt, '2027-03-15');
+  assert.equal(r.nodes[3].expiresAt, '2027-03-15');
+});
+
+test('节点自己带到期日时，以它自己的为准，不被「这批到期日」覆盖；格式也照旧归一', () => {
+  const r = mergeNodes([], [
+    { ...N('9.9.9.9', 1080, 'u', 'p'), expiresAt: '2027/1/5' },
+    N('8.8.8.8', 1080, 'u', 'p'),
+  ], { expiresAt: '2027-06-30' });
+  assert.equal(r.nodes[0].expiresAt, '2027-01-05');
+  assert.equal(r.nodes[1].expiresAt, '2027-06-30');
+});
+
+test('不传这批到期日时，新节点照旧是空（老行为不变）', () => {
+  const r = mergeNodes([], [N('7.7.7.7', 1080)]);
+  assert.equal(r.nodes[0].expiresAt, '');
+});
+
+test('这批到期日写了看不懂的写法时，不报错、不写脏值（主进程会先拦，兜底这里也不能存怪字符串）', () => {
+  const r = mergeNodes([{ ...N('1.1.1.1', 1080, 'u', 'p'), expiresAt: '2026-12-10' }], [N('2.2.2.2', 1080)], {
+    expiresAt: '明年三月',
+  });
+  assert.equal(r.nodes[1].expiresAt, '');
+  assert.equal(r.nodes[0].expiresAt, '2026-12-10');
+});

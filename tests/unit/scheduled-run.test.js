@@ -29,6 +29,8 @@ import {
   publishedText,
   resultFromRunWithRetry,
   runRecordFileName,
+  shouldWriteOwnRunRecord,
+  takeDropped,
   writeRunRecord,
 } from '../../src/scheduled-run.js';
 
@@ -160,6 +162,43 @@ test('buildRunRecord：planned 落进记录（去重、去空、截断），界�
   assert.deepEqual(buildRunRecord({}).planned, [], '没传就是空数组');
   // 超长环境名截断，别让一个脏字段把记录撑大
   assert.deepEqual(buildRunRecord({ planned: ['T'.repeat(40)] }).planned, ['T'.repeat(12)]);
+});
+
+test('buildRunRecord：账号/计划/跳过三列的行数上限是 200（老板 2026-12-13 拍「抬」，超过才截断）', () => {
+  // 200 个号（TK001..号码两位数不够，用 T001 这种形式）——不截断
+  const many = Array.from({ length: 200 }, (_, i) => `T${String(i + 1).padStart(3, '0')}`);
+  const accs = many.map((env) => ({ env, level: 'ok', text: '✅' }));
+  const dropped = many.map((env) => ({ env, reason: '未登录' }));
+  const rec = buildRunRecord({ job: { id: 1, mode: 'warmup' }, accounts: accs, planned: many, dropped });
+  assert.equal(rec.accounts.length, 200, '200 个号必须一个不少（30/60 时代的截断会造成假缺号）');
+  assert.equal(rec.planned.length, 200);
+  assert.equal(rec.dropped.length, 200);
+  // 只断言长度会被 `slice(-200)` 这类误写骗过 → 首尾成员都点一遍
+  assert.equal(rec.planned[0], 'T001', '从头开始留，不是从尾部截');
+  assert.equal(rec.planned[199], 'T200');
+  assert.equal(rec.accounts[0].env, 'T001');
+  assert.equal(rec.accounts[199].env, 'T200');
+  assert.equal(rec.dropped[0].env, 'T001');
+  assert.equal(rec.dropped[199].env, 'T200');
+  // 201 个才截到 200
+  const over = [...many, 'T201'];
+  const rec2 = buildRunRecord({
+    job: { id: 1, mode: 'warmup' },
+    accounts: over.map((env) => ({ env, level: 'ok', text: '✅' })),
+    planned: over,
+    dropped: over.map((env) => ({ env, reason: '未登录' })),
+  });
+  assert.equal(rec2.accounts.length, 200, '超出部分截断，不让单条记录无限涨');
+  assert.equal(rec2.planned.length, 200);
+  assert.equal(rec2.dropped.length, 200);
+  // 关键：超限时也必须从**头部**留（留 T001..T200，丢掉 T201）。
+  // 写成 `slice(-MAX_ROWS)` 会留 T002..T201 —— 首元素与尾元素两条断言都能抓住。
+  assert.equal(rec2.planned[0], 'T001', '超限时从头留，不能把最早的号挤掉');
+  assert.equal(rec2.planned[199], 'T200', '第 201 个（T201）要被截掉');
+  assert.equal(rec2.accounts[0].env, 'T001');
+  assert.equal(rec2.accounts[199].env, 'T200');
+  assert.equal(rec2.dropped[0].env, 'T001');
+  assert.equal(rec2.dropped[199].env, 'T200');
 });
 
 test('runRecordFileName：按名字排序 = 按时间排序，且带任务 id', () => {
@@ -444,4 +483,98 @@ test('buildRunRecord：deferred 只在为 true 时落盘（P1-8，老记录不�
 
   const explicitFalse = buildRunRecord({ ...base, deferred: false });
   assert.ok(!('deferred' in explicitFalse), 'deferred:false 也不写');
+});
+
+test('定时任务发起的养号轮次：脚本不再自己写第二条轮次记录', () => {
+  // 2026-12-13 现场：同一天 01:00 在「已完成任务」里出现两行 ——
+  //   `2026-12-13-0100-38.json`（调度器写，label「养号」）
+  //   `2026-12-13-0100-0.json`（tk-warmup.mjs 自己写，label「养号 TK 27 个号（命令行）」）
+  // 结束时间到秒相同 = 同一轮被写了两遍。门控就是下面这个判断。
+  assert.equal(shouldWriteOwnRunRecord({}), true, '人从命令行起的 → 脚本自己要写');
+  assert.equal(shouldWriteOwnRunRecord({ XNOWPOST_FROM_SCHEDULER: '1' }), false, '定时任务起的 → 交给调度器写');
+  assert.equal(shouldWriteOwnRunRecord({ XNOWPOST_FROM_SCHEDULER: '0' }), true, '只有 1 才算定时任务');
+  assert.equal(shouldWriteOwnRunRecord(null), true, '没传 env 也不能崩');
+  // 第二条双写路径（复审 2026-12-13 抓出）：主进程助手的 run_warmup 自己也写一条
+  // writeManualRunRecord，所以它交给脚本的 env 也必须带标记，否则助手叫的 TikTok 养号照样双写。
+  assert.equal(shouldWriteOwnRunRecord({ XNOWPOST_PARENT_RECORDS_RUN: '1' }), false, '主进程自己写记录时，脚本不许再写');
+  assert.equal(shouldWriteOwnRunRecord({ XNOWPOST_PARENT_RECORDS_RUN: '0' }), true, '只有 1 才算「调用方会写」');
+
+  // 门控必须真的接在脚本上（纯函数写对了、脚本没用等于没修）
+  const script = fs.readFileSync(new URL('../../scripts/tk-warmup.mjs', import.meta.url), 'utf8');
+  const gateAt = script.indexOf('if (!shouldWriteOwnRunRecord())');
+  const writeAt = script.indexOf("writeRunRecord(dataPath(RUNS_REL), record)");
+  assert.ok(gateAt > 0, 'tk-warmup.mjs 必须调用 shouldWriteOwnRunRecord()');
+  assert.ok(writeAt > gateAt, '门控必须挡在写记录之前');
+
+  // 发起方也真的把标记传下去了（标记写在对的字符串里、但 spawn 时没带 = 等于没修）
+  const mainSrc = fs.readFileSync(new URL('../../electron/main.js', import.meta.url), 'utf8');
+  assert.ok(mainSrc.includes('XNOWPOST_PARENT_RECORDS_RUN'), 'main.js 助手起养号时必须带这个标记');
+  const schedSrc = fs.readFileSync(new URL('../../src/scheduler.js', import.meta.url), 'utf8');
+  // 断言到「赋值处」而不是光出现这个名字：scheduler.js 的注释里也写过
+  // XNOWPOST_FROM_SCHEDULER，只查 includes 会被注释骗过（复审判出）。
+  assert.ok(schedSrc.includes("XNOWPOST_FROM_SCHEDULER: '1'"), '调度器起养号时必须真的带这个标记（不是只在注释里）');
+  // 轮次记录的 planned 必须走闹钟名单（静态，不会跨轮残留）、跳过名单必须走 takeDropped（取完清空）
+  assert.ok(/planned:\s*plannedEnvs\(job\)/.test(schedSrc), 'planned 必须按闹钟名单写，不能写实际下发（否则被跳过的号在界面上消失）');
+  assert.ok(/dropped:\s*takeDropped\(job\)/.test(schedSrc), 'dropped 必须用 takeDropped(job) 取用后清空');
+  // 跳过名单的**组装**要真的接上：三类来源缺一类就冒出假缺号（复审 A1）
+  assert.ok(/job\._dropped\s*=\s*\[/.test(schedSrc), 'scheduler.js 必须组装 job._dropped');
+  assert.ok(schedSrc.includes('已从配置删除'), '已删除的账号也要进 dropped —— 否则 planned 有它却无结论，界面报假的「缺 1」');
+  assert.ok(schedSrc.includes('removedDropped'), '删除号要先归一成环境名（TK07）再并入 dropped');
+  // 挂载位置必须在「预检全灭」早退之前：那一轮没有逐号结论，跳过原因就是唯一的真信息
+  const dropAt = schedSrc.indexOf('job._dropped = [');
+  const bailAt = schedSrc.indexOf('所有账号都不可用');
+  assert.ok(dropAt > 0 && bailAt > dropAt, '跳过名单必须在「预检全灭」早退之前挂上');
+});
+
+test('takeDropped：取一次就清空，下一轮早退不会把上一轮的跳过名单写进去', () => {
+  // cron 闭包复用同一个 job 对象 → 残留的 _dropped 会污染下一轮（复审判出的坑）
+  const job = { id: 38, _dropped: [{ env: 'TK05', reason: '未登录' }] };
+  assert.deepEqual(takeDropped(job), [{ env: 'TK05', reason: '未登录' }], '第一次取到本轮跳过名单');
+  assert.equal(job._dropped, null, '取完必须清空');
+  assert.deepEqual(takeDropped(job), [], '第二轮（还没赋值就早退）返回空 = 一个都没跳过');
+
+  // 边界：没有/非数组/null 都不许抛
+  assert.deepEqual(takeDropped({ id: 1 }), [], '没有 _dropped');
+  assert.deepEqual(takeDropped({ id: 1, _dropped: 'TK05' }), [], '不是数组就当没有');
+  assert.deepEqual(takeDropped(null), [], 'null job 不许崩');
+
+  // 返回的是副本（不是 job 上那个数组本身）；job 上的引用必须已被清空
+  const raw = [{ env: 'TK03', reason: '已封禁' }];
+  const job2 = { _dropped: raw };
+  const got = takeDropped(job2);
+  assert.deepEqual(got, [{ env: 'TK03', reason: '已封禁' }], '取到的跳过名单');
+  assert.notEqual(got, raw, '必须返回副本，不能把 job 上那个数组直接交出去');
+  assert.equal(job2._dropped, null, 'job 上的跳过名单已清空');
+  got.push({ env: 'TK09', reason: '要验证' });
+  assert.equal(raw.length, 1, '调用方改返回值不能反写原数组');
+});
+
+test('buildRunRecord：dropped 只在有跳过时才落盘，且和 accounts 分开存', () => {
+  // 一条都没跳过 → 老记录结构不变（别凭空多一个空数组字段）
+  const none = buildRunRecord({ job: { id: 1 }, planned: ['TK01'], accounts: [{ env: 'TK01', level: 'ok' }] });
+  assert.equal('dropped' in none, false, '没跳过就不写这个键');
+
+  // 有跳过：原因要落盘、要被截断保护，且**不能**混进 accounts
+  const rec = buildRunRecord({
+    job: { id: 1 },
+    planned: ['TK01', 'TK05'],
+    accounts: [{ env: 'TK01', level: 'ok', text: '看了 40 条' }],
+    dropped: [{ env: 'TK05', reason: '未登录' }, { env: '', reason: '空号要丢掉' }, 'TK06'],
+  });
+  assert.deepEqual(rec.dropped, [{ env: 'TK05', reason: '未登录' }, { env: 'TK06', reason: '' }], '跳过名单（字符串形式也认，空 env 丢掉）');
+  assert.deepEqual(rec.accounts.map((a) => a.env), ['TK01'], '跳过号绝不能塞进 accounts（会判成部分完成）');
+  assert.deepEqual(rec.planned, ['TK01', 'TK05'], 'planned 保留闹钟原本要养的整批');
+});
+
+test('手动停止的轮次记 interrupted，不被归一化成 failed', () => {
+  // 界面上点「停止这一轮」后，runWithRetry 回的是 { stopped: true }
+  assert.equal(resultFromRunWithRetry({ stopped: true }), 'interrupted');
+  // 停止优先于其他标志：就算同时带 timeout/ok，也按用户意图记
+  assert.equal(resultFromRunWithRetry({ stopped: true, timeout: true, ok: false }), 'interrupted');
+  // 空值仍旧是 failed，别把没跑记成「被中断」
+  assert.equal(resultFromRunWithRetry(null), 'failed');
+  // buildRunRecord 的白名单里必须有 interrupted，否则写盘时被打回 failed
+  const rec = buildRunRecord({ job: { id: 11 }, result: 'interrupted', reason: '用户手动停止' });
+  assert.equal(rec.result, 'interrupted');
+  assert.equal(rec.reason, '用户手动停止');
 });

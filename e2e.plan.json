@@ -3,35 +3,260 @@
   "url": "http://127.0.0.1:5173",
   "startWait": 3000,
   "steps": [
-    { "goto": "http://127.0.0.1:5173" },
-    { "wait": 1500 },
-    { "click": "仅预览界面" },
-    { "wait": 1200 },
-    { "expect": "控制台" },
-    { "shot": "01-控制台.png" },
-    { "goto": "http://127.0.0.1:5173/#/accounts" },
-    { "wait": 1500 },
-    { "expect": "新建账号" },
-    { "shot": "02-账号页.png" },
-    { "click": "平台" },
-    { "wait": 1500 },
-    { "expect": "一键添加" },
-    { "shot": "03-平台页.png" },
-    { "click": "定时" },
-    { "wait": 1500 },
-    { "expect": "添加闹钟" },
-    { "shot": "04-定时页.png" },
-    { "click": "日报" },
-    { "wait": 1800 },
-    { "expect": "每天自动把日报推到 Telegram" },
-    { "shot": "05-日报页-自动推送开关.png" },
-    { "click": "配置" },
-    { "wait": 1800 },
-    { "expect": "凭据加密" },
-    { "expect": "环境窗口大小" },
-    { "shot": "06-配置页-凭据加密.png" },
-    { "click": "环境" },
-    { "wait": 1500 },
-    { "shot": "07-环境页.png" }
+    {
+      "goto": "http://127.0.0.1:5173"
+    },
+    {
+      "wait": 1500
+    },
+    {
+      "eval": "(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return 'cleared'; })()"
+    },
+    {
+      "goto": "http://127.0.0.1:5173"
+    },
+    {
+      "wait": 2600
+    },
+    {
+      "click": "仅预览界面"
+    },
+    {
+      "wait": 1200
+    },
+    {
+      "expect": "控制台"
+    },
+    {
+      "shot": "01-控制台.png"
+    },
+    {
+      "goto": "http://127.0.0.1:5173/#/accounts"
+    },
+    {
+      "wait": 2000
+    },
+    {
+      "expect": "新建账号"
+    },
+    {
+      "expect": "导入账号文件"
+    },
+    {
+      "expect": "导出账号"
+    },
+    {
+      "expect": "模板"
+    },
+    {
+      "expect": "批量登录"
+    },
+    {
+      "expect": "扫码加号"
+    },
+    {
+      "shot": "02-账号页-导入入口.png"
+    },
+    {
+      "click": "平台"
+    },
+    {
+      "wait": 1500
+    },
+    {
+      "expect": "一键添加"
+    },
+    {
+      "shot": "03-平台页.png"
+    },
+    {
+      "click": "定时"
+    },
+    {
+      "wait": 1500
+    },
+    {
+      "expect": "添加闹钟"
+    },
+    {
+      "shot": "04-定时页.png"
+    },
+    {
+      "click": "日报"
+    },
+    {
+      "wait": 1800
+    },
+    {
+      "expect": "每天自动推日报到 Telegram"
+    },
+    {
+      "shot": "05-日报页-自动推送开关.png"
+    },
+    {
+      "click": "配置"
+    },
+    {
+      "wait": 1800
+    },
+    {
+      "expect": "凭据加密"
+    },
+    {
+      "expect": "环境窗口大小"
+    },
+    {
+      "shot": "06-配置页-凭据加密.png"
+    },
+    {
+      "click": "环境"
+    },
+    {
+      "wait": 1500
+    },
+    {
+      "shot": "07-环境页.png"
+    },
+    {
+      "goto": "http://127.0.0.1:5173/#/sk5"
+    },
+    {
+      "wait": 2000
+    },
+    {
+      "expect": "SK5 分配"
+    },
+    {
+      "expect": "SK5 清单"
+    },
+    {
+      "expect": "分到环境"
+    },
+    {
+      "expect": "当前分配台账"
+    },
+    {
+      "shot": "08-代理分配页.png"
+    },
+    {
+      "eval": "document.querySelector('.about-btn').click(); 'opened'"
+    },
+    {
+      "wait": 800
+    },
+    {
+      "expect": "关于 XNOWPost"
+    },
+    {
+      "expect": "检查更新"
+    },
+    {
+      "shot": "09-关于-检查更新按钮.png"
+    },
+    {
+      "eval": "location.hash = '#/schedule'; 'go'"
+    },
+    {
+      "wait": 2500
+    },
+    {
+      "expect": "定时"
+    },
+    {
+      "eval": "document.querySelector('.acc-chip') ? 'has-chip' : 'no-chip'"
+    },
+    {
+      "shot": "10-定时-账号选号器.png"
+    },
+    {
+      "eval": "location.hash = '#/accounts'; 'go'"
+    },
+    {
+      "wait": 2500
+    },
+    {
+      "expect": "账号列表"
+    },
+    {
+      "shot": "11-账号-状态列.png"
+    },
+    {
+      "eval": "(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === '关闭'); if (b) b.click(); return b ? 'closed' : 'none'; })()"
+    },
+    {
+      "wait": 600
+    },
+    {
+      "eval": "location.hash = '#/envs'; 'go'"
+    },
+    {
+      "wait": 2500
+    },
+    {
+      "expect": "环境"
+    },
+    {
+      "shot": "12-环境-出口列.png"
+    },
+    {
+      "eval": "localStorage.setItem('xnowpost.ip-probe', JSON.stringify({at: Date.now(), total: 17, ok: 16, bad: [{env:'TK01', text:'不通：connect ECONNRESET', lastOk: Date.now() - 86400000}]})); 'set'"
+    },
+    {
+      "eval": "location.hash = '#/'; 'go'"
+    },
+    {
+      "wait": 2500
+    },
+    {
+      "expect": "出口现在不通"
+    },
+    {
+      "shot": "13-首页-环境健康卡.png"
+    },
+    {
+      "eval": "localStorage.removeItem('xnowpost.ip-probe'); 'clean'"
+    },
+    {
+      "eval": "location.hash = '#/archive'; 'go'"
+    },
+    {
+      "wait": 2500
+    },
+    {
+      "expect": "封禁档案"
+    },
+    {
+      "expect": "这个号能用吗"
+    },
+    {
+      "shot": "21-封禁档案.png"
+    },
+    {
+      "eval": "(() => { const i = document.querySelector('.qc-input'); if (!i) return 'no-input'; const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set; set.call(i, 'demo_legacy_handle'); i.dispatchEvent(new Event('input', { bubbles: true })); return 'typed'; })()"
+    },
+    {
+      "wait": 600
+    },
+    {
+      "eval": "(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === '查一下'); if (!b) return 'no-btn'; b.click(); return 'clicked'; })()"
+    },
+    {
+      "wait": 1800
+    },
+    {
+      "shot": "22-封禁档案-查询.png"
+    },
+    {
+      "eval": "location.hash = '#/schedule'; 'go'"
+    },
+    {
+      "wait": 1500
+    },
+    {
+      "expect": "添加闹钟"
+    },
+    {
+      "eval": "(() => { const n = document.querySelectorAll('.job, .job-card, .x-card').length; return 'cards:' + n; })()"
+    }
   ]
 }

@@ -20,20 +20,31 @@ import {
   getVoiceConfig,
   getTelegramConfig,
 } from '../../src/engine/config.js';
+import { applyPromptParams, defaultPromptParams } from '../../src/prompt-params.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const PROMPT_DIR = path.join(ROOT, 'config', 'prompts');
-const ALLOWED_PLACEHOLDERS = ['STRATEGY_LABEL', 'STRATEGY_DESC', 'SCENE_COUNT', 'USER_TOPIC', 'MARKET_LABEL', 'MARKET_RULE'];
+// 白名单 = 模板里允许出现的全部占位符。出现在这里之外的 `{XXX}` 一律报错，
+// 因为拼错的占位符不会报错，会原样发给模型（模型就把 {SUB_ZH_MIN} 当正文读了）。
+const ALLOWED_PLACEHOLDERS = [
+  // 运行时注入：由引擎按这次任务填
+  'STRATEGY_LABEL', 'STRATEGY_DESC', 'SCENE_COUNT', 'USER_TOPIC', 'MARKET_LABEL', 'MARKET_RULE',
+  // 用户可调参数（2026-12-10「常用参数」层）：界面上的人话旋钮，见 src/prompt-params.js
+  'PRICE_TEXT', 'SUB_ZH_MIN', 'SUB_ZH_MAX', 'SHOT_SEC_MIN', 'SHOT_SEC_MAX',
+  'BODY_ZH_MIN', 'BODY_ZH_MAX', 'BODY_EN_MIN', 'BODY_EN_MAX', 'TAG_COUNT',
+];
 
-/** 用与生产代码一致的方式渲染模板（全局替换） */
+/** 用与生产代码一致的方式渲染模板（全局替换 + 常用参数层） */
 function render(template, sceneCount) {
-  return template
+  const out = template
     .replace(/\{STRATEGY_LABEL\}/g, '策略标签')
     .replace(/\{STRATEGY_DESC\}/g, '策略说明')
     .replace(/\{SCENE_COUNT\}/g, String(sceneCount))
     .replace(/\{MARKET_LABEL\}/g, '海外市场')
     .replace(/\{MARKET_RULE\}/g, '【市场隔离】')
     .replace(/\{USER_TOPIC\}/g, '');
+  // 常用参数走生产同一份实现，别在这里手写第二套替换规则
+  return applyPromptParams(out, defaultPromptParams());
 }
 
 describe('提示词模板', () => {

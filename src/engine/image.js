@@ -6,6 +6,9 @@ import { trackKolors } from './cost.js';
 import { getImageConfig } from './config.js';
 import { stripBrandForImage } from './brand.js';
 import { coverCopy } from './market.js';
+import { STRATEGY_DEFAULTS } from './strategy.js';
+// 用户配的「我的业务」（2026-12-13）：封面按钮文案跟着走，空则用内置
+import { readMarketOverride, readProfileOverride } from '../market-override.js';
 import { writeFileAtomic } from '../fs-atomic.js';
 import { registerCjkFont, FONT } from './fonts.js';
 
@@ -118,15 +121,17 @@ function getLayout(w, h) {
 }
 
 // 根据策略动态切换品牌标签
+/**
+ * 封面左上角的品牌标签。优先级：用户配的 tag > 策略内置 tag > 品牌名。
+ * 内置 tag 定义在 engine/strategy.js 每一条上（2026-12-13 从这里的 map 搬过去 ——
+ * 一份定义两处维护迟早漂移，配置页改角度时也要能看到默认标签）。
+ */
 function getBrandTag(strategyKey) {
-  const map = {
-    price_hook: '💰 全网最低价',
-    growth_tips: '📈 运营干货',
-    social_proof: '⭐ 真实数据',
-    agent_recruit: '🤝 合伙人计划',
-    multi_platform: '🌐 全平台矩阵',
-  };
-  return map[strategyKey] || 'XNOW';
+  const pf = readProfileOverride();
+  const ov = pf.strategies[strategyKey];
+  if (ov && ov.tag) return ov.tag;
+  const def = STRATEGY_DEFAULTS[strategyKey];
+  return (def && def.tag) || pf.brand;
 }
 
 // 增强图片 Prompt（含镜头语言和氛围）
@@ -134,7 +139,8 @@ function enhancePrompt(prompt, layout, shotType, cameraMove, mood) {
   // 品牌词先剔干净（XNOW / 网址）：生图模型会把字母当"要画的字"，出来是乱码；
   // 上游品牌（亦凡/千川）在出稿阶段已经换成 XNOW，这里连 XNOW 一起去掉。
   // 兜底：如果 prompt 除了品牌什么都没有，给一句干净的场景描述，别把空串发给模型。
-  const base = stripBrandForImage(prompt).trim() || 'clean modern product scene, soft light';
+  const pf = readProfileOverride();
+  const base = stripBrandForImage(prompt, pf.brand, pf.brandUrl).trim() || 'clean modern product scene, soft light';
   const parts = [base];
 
   // 镜头类型
@@ -178,11 +184,18 @@ function enhancePrompt(prompt, layout, shotType, cameraMove, mood) {
 async function fetchAIImage(prompt, kolorsSize, layout, shotType, cameraMove, mood) {
   const key = process.env.SILICONFLOW_API_KEY;
   if (!key) throw new Error('no key');
-  const resp = await axios.post('https://api.siliconflow.cn/v1/images/generations', {
-    model: 'Kwai-Kolors/Kolors',
+  // 端点跟用户配置走（2026-12-22）：主进程存了 imageBaseUrl 会注入 SILICONFLOW_BASE_URL，
+  // 引擎里 vision/mask/i2v 都读它，这里原来漏了 —— 用户换供应商后底图仍打官方。
+  const apiBase = (process.env.SILICONFLOW_BASE_URL || 'https://api.siliconflow.cn/v1/images').replace(/\/+$/, '');
+  const resp = await axios.post(`${apiBase}/generations`, {
+    // 2026-12-13：Kwai-Kolors/Kolors 还挂在 /v1/models 列表里，但实际调用**永远不返回** ——
+    // 实测连 `{model,prompt}` 最小请求都 120s 超时（GET /v1/models 却是 0.2s 正常返回），
+    // 结果每张底图都静默降级成 Canvas 占位图。换 Tongyi-MAI/Z-Image-Turbo：
+    // 同一个 endpoint、同样的 {"images":[{"url":...}]} 返回结构、720x1280 直出，实测 5–7s。
+    model: 'Tongyi-MAI/Z-Image-Turbo',
     prompt: enhancePrompt(prompt, layout, shotType, cameraMove, mood),
     image_size: kolorsSize, batch_size: 1, guidance_scale: 7.5,
-  }, { headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, timeout: 120000 });
+  }, { headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, timeout: 90000 });
   const url = resp.data?.images?.[0]?.url || resp.data?.data?.[0]?.url;
   if (!url) throw new Error('no url');
   // ⚠️ 拿到 URL 就说明服务端已经生成并计费（P1-6：此前 trackKolors 零调用点，
@@ -194,7 +207,7 @@ async function fetchAIImage(prompt, kolorsSize, layout, shotType, cameraMove, mo
 }
 
 // ==== 竖屏布局 (9:16 / 3:4) ====
-function drawPortrait(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy()) {
+function drawPortrait(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy(), strategyKey = '') {
   // 轻量暗化
   const g = ctx.createLinearGradient(0, 0, 0, h);
   g.addColorStop(0, 'rgba(0,0,0,0.15)');
@@ -209,7 +222,7 @@ function drawPortrait(ctx, w, h, title, subtitle, points, index, tags, copy = co
   roundRect(ctx, 36, Math.round(h*0.06), tagW, tagH, tagH/2); ctx.fill();
   ctx.font = `bold ${Math.round(tagH*0.5)}px ${FONT}`;
   ctx.fillStyle = BRAND.dark; ctx.textAlign = 'left';
-  ctx.fillText(getBrandTag(tags?.[0]), 50, Math.round(h*0.06) + tagH*0.66);
+  ctx.fillText(getBrandTag(strategyKey), 50, Math.round(h*0.06) + tagH*0.66);
 
   // 序号
   if (index > 0) {
@@ -322,7 +335,7 @@ function textPlate(ctx, text, cx, baselineY, size, { alpha = 0.55 } = {}) {
 }
 
 // ==== 横屏布局 (16:9) ====
-function drawLandscape(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy()) {
+function drawLandscape(ctx, w, h, title, subtitle, points, index, tags, copy = coverCopy(), strategyKey = '') {
   // 左侧图片区域 (占 55%)，右侧文字卡片 (占 45%)
   const splitX = Math.round(w * 0.55);
 
@@ -342,7 +355,7 @@ function drawLandscape(ctx, w, h, title, subtitle, points, index, tags, copy = c
   roundRect(ctx, splitX + 20, 30, Math.round((w-splitX)*0.7), tagH, tagH/2); ctx.fill();
   ctx.font = `bold ${Math.round(tagH*0.5)}px ${FONT}`;
   ctx.fillStyle = BRAND.dark; ctx.textAlign = 'left';
-  ctx.fillText(getBrandTag(tags?.[0]), splitX + 34, 30 + tagH*0.66);
+  ctx.fillText(getBrandTag(strategyKey), splitX + 34, 30 + tagH*0.66);
 
   // 标题 (右侧，字号缩小)
   if (title) {
@@ -391,8 +404,8 @@ function drawLandscape(ctx, w, h, title, subtitle, points, index, tags, copy = c
 
 // === 主渲染 ===
 async function overlayText(baseBuffer, opts) {
-  const { width, height, title, subtitle, tags, index, points, market } = opts;
-  const copy = coverCopy(market);
+  const { width, height, title, subtitle, tags, index, points, market, strategyKey } = opts;
+  const copy = coverCopy(market, readMarketOverride());
   const img = await loadImage(baseBuffer);
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
@@ -403,9 +416,9 @@ async function overlayText(baseBuffer, opts) {
 
   const layout = getLayout(width, height);
   if (layout === 'landscape') {
-    drawLandscape(ctx, width, height, title, subtitle, points, index, tags, copy);
+    drawLandscape(ctx, width, height, title, subtitle, points, index, tags, copy, strategyKey);
   } else {
-    drawPortrait(ctx, width, height, title, subtitle, points, index, tags, copy);
+    drawPortrait(ctx, width, height, title, subtitle, points, index, tags, copy, strategyKey);
   }
 
   return canvas.toBuffer('image/png');
@@ -413,8 +426,8 @@ async function overlayText(baseBuffer, opts) {
 
 // === Canvas 回退 ===
 function generateWithCanvas(opts) {
-  const { width, height, title, subtitle, tags, index, points, market } = opts;
-  const copy = coverCopy(market);
+  const { width, height, title, subtitle, tags, index, points, market, strategyKey } = opts;
+  const copy = coverCopy(market, readMarketOverride());
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
 
@@ -422,11 +435,11 @@ function generateWithCanvas(opts) {
   grad.addColorStop(0, '#1e293b'); grad.addColorStop(0.5, '#334155'); grad.addColorStop(1, '#0f172a');
   ctx.fillStyle = grad; ctx.fillRect(0, 0, width, height);
 
-  // XNOW 暗纹
+  // 品牌暗纹（配置页「品牌名」可改；默认 XNOW）
   ctx.globalAlpha = 0.04;
   ctx.font = `bold ${Math.round(Math.min(width,height)*0.25)}px ${FONT}`;
   ctx.fillStyle = BRAND.white; ctx.textAlign = 'center';
-  ctx.fillText('XNOW', width/2, height/2 + 40);
+  ctx.fillText(readProfileOverride().brand, width/2, height/2 + 40);
   ctx.globalAlpha = 1;
 
   /**
@@ -578,16 +591,19 @@ async function trimAiWatermark(buf, width, height) {
 // 给单测用（内部函数，产物是 PNG buffer）
 export const trimAiWatermarkForTest = trimAiWatermark;
 
-export async function generateImage({ prompt, width=1080, height=1920, seed, index=0, title, subtitle, tags, points, shotType, cameraMove, mood, market }) {
+export async function generateImage({ prompt, width=1080, height=1920, seed, index=0, title, subtitle, tags, points, shotType, cameraMove, mood, market, strategyKey }) {
   const kolorsSize = toKolorsSize(width, height);
   const layout = getLayout(width, height);
   // 让画面与文案对齐：**只把英文那行**拼进 prompt。
   // 以前拼的是中文 title —— 中文进生图 prompt 只会被画成乱码（实测 "TINKI DIVIDED SWIND ED 7"），
   // 而且现在要求画面里一个字都不许有（文字全由 Canvas 叠加）。英文更可控，短、可剥离。
   const hint = String(subtitle || '').trim();
-  const enhancedPrompt = hint
-    ? `${prompt}, the scene visually reflects this idea: "${stripBrandForImage(hint).substring(0, 80)}"`
-    : prompt;
+  const pf = readProfileOverride();
+  // 曾经把英文那句话拼进生图 prompt（"the scene visually reflects this idea: ..."），
+  // 生图模型会照着把字母画到图上 —— Kolors 实测 "TINKI DIVIDED SWIND ED 7"，
+  // 换 Z-Image 后 2026-12-13 封面又出现 "building hired me Why?" 的乱码英文。
+  // 画面里**一个字都不许有**（文字全由 Canvas 叠加），所以这句提示不进 prompt。
+  const enhancedPrompt = prompt;
 
   // 底图最多试 cfg.retries 次（config/default.json 的 image.retries/retryDelay，
   // 此前这两个字段无人读取）。注意：重试只包住"取底图"这一步 ——
@@ -603,9 +619,27 @@ export async function generateImage({ prompt, width=1080, height=1920, seed, ind
     } catch (err) {
       lastErr = err;
       if (attempt < cfg.retries) {
+        // 超时不重试：拿不到响应说明服务端已经收了请求（大概率在生成并已计费），
+        // 再发一次是重复扣钱 + 白等 90s×N（2026-12-13 实测单张最坏 190s 全花在同一个坏端点上）。
+        const timedOut = err && (err.code === 'ECONNABORTED' || /timeout of \d+ms/i.test(String(err.message)));
+        if (timedOut) {
+          console.log('  ⏳ 生图超时（服务端没回），不再重试，直接降级 —— 重试只会重复计费');
+          break;
+        }
         const wait = retryWaitMs(err, attempt, cfg.retryDelay);
         const status = httpStatusOf(err);
-        console.log(`  ⏳ ${status === 429 ? '限流(429)' : status ? `${status}` : '暂时性错误'}，${(wait / 1000).toFixed(1)}s 后重试`);
+        /**
+         * 402 余额不足 / 401 403 key 无效：重试不会变好，只是白等 3 次 + 3 行日志。
+         * 2026-12-17 夜跑实测：硅基流动余额不足，底图连试 3 次全 402 后照样回退占位图。
+         * `vision.js:96` 早就对 402 说过人话，这里漏了 —— 同一类错误两处口径不一。
+         */
+        if (status === 402 || status === 401 || status === 403) {
+          console.log(`  ⚠️ 生图接口 HTTP ${status}${status === 402 ? '（硅基流动余额不足）' : '（key 无效）'}，不再重试，直接降级 —— 充值/换 key 后自动恢复`);
+          break;
+        }
+        // 以前这里不打印 err.message，'no key' / DNS / 超时 全被写成"暂时性错误"，
+        // 排查时看不出到底是 key 没传进来还是网络断了（2026-12-13 实际踩到）。
+        console.log(`  ⏳ ${status === 429 ? '限流(429)' : status ? `${status}` : `失败(${String(err.message || err).split('\n')[0].slice(0, 70)})`}，${(wait / 1000).toFixed(1)}s 后重试`);
         await new Promise(r => setTimeout(r, wait));
       }
     }
@@ -614,7 +648,7 @@ export async function generateImage({ prompt, width=1080, height=1920, seed, ind
   if (!base) {
     imageQuality.canvasFallbacks++;
     console.log(`  ⚠️ AI(${lastErr ? lastErr.message : 'unknown'}), 回退纯 Canvas（该张为占位图，画面降级）`);
-    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market });
+    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market, strategyKey });
   }
 
   // 先去水印（Kolors 右下角「AI 生成」），失败就用原图，绝不因此丢画面
@@ -627,10 +661,10 @@ export async function generateImage({ prompt, width=1080, height=1920, seed, ind
 
   try {
     console.log(`  ✍️ 叠加...`);
-    return await overlayText(baseNoMark, { width, height, title, subtitle, tags, index, points, market });
+    return await overlayText(baseNoMark, { width, height, title, subtitle, tags, index, points, market, strategyKey });
   } catch (err) {
     console.log(`  ⚠️ 文字叠加失败(${err.message})，改用纯 Canvas`);
-    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market });
+    return generateWithCanvas({ width, height, title, subtitle, tags, index, points, market, strategyKey });
   }
 }
 

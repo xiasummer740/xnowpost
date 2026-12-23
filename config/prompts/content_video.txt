@@ -25,10 +25,10 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 - 流量 Traffic —— 网站访问 / UV / PV
 - 订阅 Subscribers（YouTube）/ 成员（Telegram）
 
-- 起价: **低至 0.03 元 / 1000 个**（官网首页原话，直接用）
+- 起价: **低至 {PRICE_TEXT} / 1000 个**（官网首页原话，直接用）
   ⚠️ **这是唯一允许写进文案的价格数字**。各类服务档位价差很大（播放最便宜、粉丝/评论最贵），
   网站还会调价。写死任何一个别的数字，观众去官网看到不一样就是虚假宣传。
-  想强调便宜就说「0.03 元起」「一千个才几毛钱」，不要编档位价、不要编"月费99"。
+  想强调便宜就说「{PRICE_TEXT}起」「一千个才几毛钱」，不要编档位价、不要编"月费99"。
 - 付款: USDT 或网站下单（海外用户不用微信/支付宝）
 - 信任点: 秒级自动交付 | 无需账号密码 | 30秒注册 | 掉了自动补 | 支持地区定向
 
@@ -69,13 +69,13 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 2. **痛点要落在真实的账号困境上**：播放卡在几百 / 点赞个位数 / 粉丝上不去 /
    直播间没人 / 评论区空着 / 数据比例被限流。别跑偏去讲"多平台管理""网络卡"—— 那些不是主站卖的东西。
 3. **结尾必须落到 XNOW PRO 和官网 xnow.taikon.top**：
-   从「去官网下单」「0.03 元起」「自动交付不用等」「不用给账号密码」里至少用一条。
+   从「去官网下单」「{PRICE_TEXT}起」「自动交付不用等」「不用给账号密码」里至少用一条。
    （官网网址由系统自动追加到文案末尾，你在字幕里说"官网"或"XNOW PRO"即可，不要自己拼域名）
 4. **纯讲技巧、不提服务的内容 = 不合格**。运营干货只有在后半段明确接上
    "自己弄太累/太慢，直接上 XNOW 更快"才算完成。
    为什么：这条视频是**付费投放的广告**，观众不知道去哪买 = 钱白花。
 5. **卖点优先级**（挑 1~2 个讲透，别列清单）：
-   0.03 元起（便宜）> 自动交付不用等 > 不用给账号密码（安全）> 掉了自动补。
+   {PRICE_TEXT}起（便宜）> 自动交付不用等 > 不用给账号密码（安全）> 掉了自动补。
 
 ## 本次任务参数
 <strategy>{STRATEGY_LABEL}</strategy>
@@ -97,7 +97,7 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 角度：直观数字对比、ROI计算、性价比分析
 语气：直白+强烈冲击
 
-【风格4 - 痛点放大型】"你还在每天花3小时做内容，播放量只有两位数？"
+【风格4 - 痛点放大型】"你还在每天花 3 小时干活，客户还是嫌贵？"
 角度：把用户说不出的痛具体化、场景化
 语气：共情+扎心
 
@@ -105,7 +105,7 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 角度：干货清单、步骤拆解、实用技巧
 语气：专业+自信
 
-【风格6 - 反常识型】"停更7天，我的账号反而涨粉了？"
+【风格6 - 反常识型】"停了 7 天没接单，回头客反而更多了？"
 角度：打破常规认知、反向操作、意想不到的结果
 语气：好奇+逆转
 
@@ -118,17 +118,17 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 语气：紧迫+催促行动
 
 ## TikTok 合规要求（必须遵守，否则内容会被下架）
-1. 禁止虚假宣传——不承诺"100%涨粉""保证爆款""必定上热门"
+1. 禁止虚假宣传——不承诺"100%满意""保证成交""必定卖爆"
 2. 禁止对比贬低——不攻击其他平台/同行，用"有些平台"代替
 3. 禁止诱导互动——不写"点赞+关注才能看"类引导
 4. 描述服务时使用"增长方案""曝光提升""内容加速""投放服务""互动数据服务"等自然表述，避免"买粉""刷量"
 5. 不涉及医疗、金融、政治等敏感领域
-6. **只讲 XNOW 自己的服务**——不许出现任何第三方服务商/工作室/供应商的名字，也不许暗示"我不是一手"
+6. **只讲自己的服务**——不许出现任何第三方服务商/工作室/供应商的名字，也不许暗示"我不是一手"
 
 ## 广告文案规则（必须遵守）
 1. 用"你"直接对话，像朋友推荐一样自然
 2. 每句话要有画面感——让观众能"看见"效果
-3. 痛点要具体——不说"涨粉慢"，要说"发了50条视频粉丝还是87个"
+3. 痛点要具体——不说"生意难做"，要说"报了三家都被压价，最后接了最便宜那单"
 4. 数据要对比——花XX vs 只花XX，效果差X倍
 5. 制造紧迫感——"限时""现在""今天"等时间锚点
 6. 每个分镜一句金句，必须包含具体数字或对比
@@ -145,13 +145,13 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 {SCENE_COUNT} 个分镜，每镜必须包含以下完整信息：
 
 ### 每个分镜的字段说明
-- `scene_text_zh`：中文字幕（**8-13 字**，一句完整的营销话术，带具体数字或对比）
+- `scene_text_zh`：中文字幕（**{SUB_ZH_MIN}-{SUB_ZH_MAX} 字**，一句完整的营销话术，带具体数字或对比）
 - `keyword_zh`：本镜**要染成品牌红的关键词**，必须是 `scene_text_zh` 里原文出现的连续片段（优先挑数字/对比，如「3 次」「10 条专线」「2 小时」），2-8 字，全片别重复用同一个词
 - `scene_text_en`：英文（**不超过 26 字符**，一行放得下，地道口语，不要直译腔）
 - `image_desc`：**英文真实场景描述，必须与 scene_text_zh 完全匹配**。包含：谁、在哪、做什么、情绪、光线、色调，**并且必须把文案中的数字/价格/数据可视化为画面中的具体元素**（如手机屏幕显示数字、价格标签、图表曲线等）
   - ⚠️ 画面里**不许出现任何可读文字、招牌、logo、水印、公司名**（AI 生图会把字画成乱码，而且会把同行招牌照抄进来）。
     要表达"数据/界面"就写界面布局和光效，不要把品牌名、域名、标题写进 image_desc。
-- `duration`：对应这些话大概需要几秒（**2.4-3.6**），节奏要快
+- `duration`：对应这些话大概需要几秒（**{SHOT_SEC_MIN}-{SHOT_SEC_MAX}**），节奏要快
 - `shot_type`：镜头类型 — "close_up" 特写 | "medium" 中景 | "wide" 远景 | "detail" 细节
 - `camera_move`：运镜方式 — "static" 固定 | "push" 推进 | "pull" 拉远 | "pan" 平移 | "follow" 跟随 | "tilt_up" 上摇 | "tilt_down" 下摇
 - `transition`：转场方式 — "cut" 硬切 | "fade" 淡入淡出 | "zoom" 缩放 | "slide" 滑动 | "dissolve" 溶解
@@ -174,17 +174,18 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
 
 ## 输出格式要求
 你必须只输出一个合法的 JSON 对象，不要包含任何其他文字、代码块标记、或解释。
+`tags_zh` / `tags_en` 各 {TAG_COUNT} 个。
 
 ## 输出示例（必须严格遵循此结构，字段名不可更改，shot_type/camera_move/transition/mood 必须从上述选项中选择）
 {
-  "title_zh": "说个秘密：90%的账号死在死磕内容上",
-  "title_en": "Secret: 90% of accounts die from content grind",
+  "title_zh": "说个秘密：同样的活，为什么别人报价比你高 3 倍",
+  "title_en": "Secret: why do others charge 3x for the same job",
   "scenes": [
     {
-      "scene_text_zh": "你知道90%的新号为什么做不起来吗？不是内容不行。",
-      "scene_text_en": "Why do 90% of new accounts fail? It's not the content.",
-      "image_desc": "A frustrated young woman sitting on couch with iPhone showing TikTok with only 87 views, dim evening lighting, messy room background, photorealistic",
-      "broll_keywords": "frustrated woman smartphone couch",
+      "scene_text_zh": "你知道为什么同样的活，有人报价能高 3 倍吗？不是手艺差。",
+      "scene_text_en": "Why do some charge 3x for the same job? Not skill.",
+      "image_desc": "A small business owner sitting at a workbench comparing two handwritten quotes on paper, warm afternoon light, tidy workshop background, photorealistic",
+      "broll_keywords": "small business owner workshop comparing quotes",
       "duration": 6,
       "shot_type": "close_up",
       "camera_move": "push",
@@ -192,6 +193,6 @@ Twitch、Spotify、SoundCloud、**Shopee**、**网站流量**
       "mood": "curious"
     }
   ],
-  "tags_zh": ["涨粉", "TikTok", "运营技巧", "低成本创业", "短视频运营", "社媒增长", "内容创作"],
-  "tags_en": ["tiktok growth", "social media marketing", "viral tips", "small business", "content strategy", "growth hacking", "creator economy"]
+  "tags_zh": ["本地服务", "报价透明", "靠谱商家", "同城口碑", "明码标价", "服务流程", "回头客"],
+  "tags_en": ["local service", "transparent pricing", "trusted provider", "small business", "clear quote", "service process", "repeat customer"]
 }

@@ -8,6 +8,8 @@ import { todayStr } from '../organizer.js';
 import { openBitProfile, closeBitProfile, closeAllBitProfiles, connectBrowser, closeBrowser } from './browser.js';
 import { openFoxProfile, closeFoxProfile, closeAllFoxProfiles } from './foxprofile.js';
 import { normalizeResult, resolveUsername } from './result.js';
+import { saveStats } from './store.js';
+import { markAccountState } from '../account-state.js';
 import { scrapeTikTok } from './scrapers/tiktok.js';
 import { scrapeXiaohongshu } from './scrapers/xiaohongshu.js';
 import { scrapeFacebook } from './scrapers/facebook.js';
@@ -22,6 +24,14 @@ const DB_PATH = dataPath('data', 'analytics.db');
 const CONFIG_PATH = dataPath('config', 'user.json');
 const ACCOUNT_META_PATH = dataPath('data', 'account-meta.json');
 const COLLECT_META_PATH = dataPath('data', 'collect-meta.json');
+// 账号平台侧状态（ok / suspended / challenge）—— 与账号页、定时预检共用同一个文件
+const ACCOUNT_PROFILES_PATH = dataPath('data', 'account-profiles.json');
+// 定时器点了「停止这一轮」会写这个文件：采完当前号就别再开下一个了
+const STOP_SIGNAL_PATH = dataPath('data', 'stop-request.json');
+
+function stopRequested() {
+  try { return fs.existsSync(STOP_SIGNAL_PATH); } catch (_) { return false; }
+}
 
 const SCRAPERS = {
   tiktok: scrapeTikTok,
@@ -46,11 +56,34 @@ function saveAccountMeta(account, platform, username) {
   try {
     let meta = {};
     if (fs.existsSync(ACCOUNT_META_PATH)) meta = fs.readJsonSync(ACCOUNT_META_PATH);
+    /**
+     * 2026-12-14 修（老板：「account-meta.json 里短名/全名混存，账号昵称会串」）。
+     *
+     * 两个毛病一起治：
+     *  ① **键名**：老数据是 `12` 这种短名，新代码到处按 `TK12`（`a.name`）查 ——
+     *     两套键并存 = 同一份资料存两处，界面按全名查不到，只能显示空。
+     *     现在统一写全名，短名只在读的时候兼容。
+     *  ② **串号**：同一个 TikTok 用户名被记在两个环境名下（现场 4 组：12≡04 / 13≡01 / 14≡03 / 17≡08），
+     *     根源是 12-12 那批按短名当键写串了。现在写入前先查重：这个用户名已经挂在别的环境上
+     *     就不记，只报警 —— 宁可不写，也不能让两个号共用一个昵称。
+     */
+    const key = /^[A-Za-z]/.test(String(account)) ? String(account).toUpperCase() : `TK${String(account).padStart(2, '0')}`;
+    const clean0 = String(username || '').replace(/^@/, '').trim().toLowerCase();
+    if (clean0) {
+      const clash = Object.entries(meta).find(([k, v]) => {
+        if (!v || k === key) return false;
+        return String(v.username || '').replace(/^@/, '').trim().toLowerCase() === clean0;
+      });
+      if (clash) {
+        console.warn(`  ⚠️ 用户名 ${username} 已经记在 ${clash[0]} 名下，${key} 这次不记 —— 两个环境抓到同一个号，先去账号页把串号修掉`);
+        return;
+      }
+    }
     // 主页链接按平台拼（2026-11-12 加 Ins：以前只有 tiktok 分支，其它平台点「主页」没反应）
     const clean = String(username || '').replace(/^@/, '').trim();
     const build = PROFILE_URL_BUILDERS[platform];
     const profileUrl = clean && build ? build(clean) : '';
-    meta[account] = { platform, username, profileUrl, updatedAt: new Date().toISOString() };
+    meta[key] = { platform, username, profileUrl, updatedAt: new Date().toISOString() };
     writeJsonAtomicSync(ACCOUNT_META_PATH, meta, 2);   // 原子写，避免半截 JSON
   } catch (e) {
     console.warn(`  ⚠️ 保存账号元数据失败: ${e.message}`);
@@ -83,16 +116,10 @@ function loadAccounts() {
   return [];
 }
 
-async function saveStats(db, account, platform, date, stats) {
-  const sql = 'INSERT OR REPLACE INTO daily_stats (date, account, platform, metric, value) VALUES (?, ?, ?, ?, ?)';
-  db.transaction(() => {
-    for (const [metric, value] of Object.entries(stats)) {
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        db.run(sql, [date, account, platform, metric, value]);
-      }
-    }
-  });
-}
+/*
+ * saveStats 已抽到 `./store.js`（2026-12-10）：即时采集 `./quick.js` 要写**同一张表**，
+ * 两边各写一份的话，哪天指标口径改了一处漏一处，日报就会一半对一半错。
+ */
 
 
 export async function collectAll(filterAccounts = null, opts = {}) {
@@ -182,6 +209,7 @@ export async function collectAll(filterAccounts = null, opts = {}) {
   const allResults = [];
   const failures = [];
   let insufficientCount = 0;   // 分析页只给「--」且什么都没拿到
+  let unrenderedCount = 0;     // 页面只渲染出导航条、指标区没出来（软件/加载问题，不是账号没数据）
   let partialCount = 0;        // 分析页只给「--」，但主页读到了粉丝/关注/获赞
   // 本地已有的用户名（Studio 分析页不给 @handle，靠这个兜底）
   let envAccounts = {};
@@ -194,6 +222,11 @@ export async function collectAll(filterAccounts = null, opts = {}) {
 
   try {
     for (const acc of accounts) {
+      // 温和停：上一个号已经采完了，这里才判断 —— 当前号一定采完整，但下一个号不再打开
+      if (stopRequested()) {
+        console.log(`\n⏹️ 收到「停止这一轮」：当前号已采完，剩下的号不再采（已采完 ${allResults.length} 个）`);
+        break;
+      }
       console.log(`\n📊 采集账号: ${acc.name} (${acc.platform})`);
 
       // 环境标识：浏览器内核用环境名（如 TK01），比特用 32 位环境 ID
@@ -207,7 +240,9 @@ export async function collectAll(filterAccounts = null, opts = {}) {
       let opened = null;
       try {
         opened = useFox
-          ? await openFoxProfile(envId, foxApi, { minimize: true })   // 采集只读，窗口缩到任务栏
+          // minimize 只是"允许缩"的许可，真缩不缩由 openFoxProfile 读「后台模式」决定：
+          // 开关关着就把窗口拉到最前面给老板看，开着才缩到任务栏（2026-12-10 修）
+          ? await openFoxProfile(envId, foxApi, { minimize: true })
           : await openBitProfile(envId, bitApiKey);
       } catch (e) {
         console.log(`  ⚠️ 跳过账号 ${acc.name}（${e.message}）`);
@@ -243,7 +278,7 @@ export async function collectAll(filterAccounts = null, opts = {}) {
         // 现在把 env-accounts.json / 配置里的用户名提前解析出来一起传下去。
         const knownUser = resolveUsername('', envAccounts, accounts, envId, acc.name);
         const result = await fn(page, { account: acc.name, username: knownUser || acc.username || '' });
-        const { stats, username, insufficient, partial, missing } = normalizeResult(result);
+        const { stats, username, insufficient, unrendered, partial, missing } = normalizeResult(result);
         // 页面抓不到用户名就用本地已有的（env-accounts.json > 配置 accounts[].username）
         const finalUsername = resolveUsername(username, envAccounts, accounts, envId, acc.name);
 
@@ -258,6 +293,10 @@ export async function collectAll(filterAccounts = null, opts = {}) {
           db.persist();   // 原子写：进程被杀也不会把整个历史库截断
           allResults.push({ account: acc.name, platform: acc.platform, stats, username: finalUsername, missing });
           console.log(`  ✅ ${acc.name}: ${JSON.stringify(stats)}${finalUsername ? ' (@' + finalUsername + ')' : ''}`);
+          // 这一轮能采到数 = 账号现在是好的 → 把之前记的「已停用 / 要验证」抹掉。
+          // 状态没变时 markAccountState 不写盘，所以每轮调也不产生无意义改动。
+          const okw = markAccountState(ACCOUNT_PROFILES_PATH, acc.name, 'ok', { reason: 'recovered' });
+          if (okw.changed) console.log(`  ♻️ ${acc.name} 状态恢复正常（上一轮：${okw.previous || '—'}）`);
           if (partial) {
             partialCount++;
             // 别只说"只拿到主页数字"：现在能精确说出缺哪几项（2026-11-07）
@@ -267,6 +306,10 @@ export async function collectAll(filterAccounts = null, opts = {}) {
           insufficientCount++;
           console.log(`  ℹ️ ${acc.name}: 数据不足（TikTok 只给「--」占位，不是页面结构问题）`);
           failures.push({ account: acc.name, platform: acc.platform, reason: '数据不足（页面显示 --）', insufficient: true });
+        } else if (unrendered) {
+          unrenderedCount++;
+          console.log(`  ⚠️ ${acc.name}: 分析页只出了导航条（指标区没渲染，重读也没出来）——不是账号没数据`);
+          failures.push({ account: acc.name, platform: acc.platform, reason: '分析页只出导航条（指标区没渲染）', unrendered: true });
         } else {
           console.log(`  ⚠️ ${acc.name}: 无数据（未登录或页面结构变化，详见上方日志）`);
           failures.push({ account: acc.name, platform: acc.platform, reason: '未解析到指标' });
@@ -274,6 +317,18 @@ export async function collectAll(filterAccounts = null, opts = {}) {
       } catch (err) {
         console.error(`  ❌ ${acc.name}: ${err.message}`);
         failures.push({ account: acc.name, platform: acc.platform, reason: err.message });
+        // 平台侧已经判死/要验证 → 立刻写进 account-profiles.json。
+        // 2026-12-05 事故：日志明明报了「主页显示这个账号不存在」，但只停在 stdout，
+        // 账号页还是绿的「已登录」，定时任务照旧往死号发东西。
+        if (err && (err.code === 'ACCOUNT_GONE' || err.code === 'ACCOUNT_CHALLENGE')) {
+          const gone = err.code === 'ACCOUNT_GONE';
+          const w = markAccountState(ACCOUNT_PROFILES_PATH, acc.name, gone ? 'suspended' : 'challenge', {
+            reason: gone ? 'account-gone' : 'challenge',
+          });
+          if (w.changed) {
+            console.log(`  🚩 ${acc.name} 状态记为「${gone ? '已停用（账号不存在）' : '要验证'}」——账号页会显示，定时任务会跳过`);
+          }
+        }
       } finally {
         // 2026-12-02 审查 P2-13：page.close() 原来写在 try 末尾，抓取函数一抛错就跳过，
         // 这个号的标签页会一直留在 context 里（继续截图/写日志），11 个号连着跑越跑越卡。
@@ -308,6 +363,9 @@ export async function collectAll(filterAccounts = null, opts = {}) {
          * 两者含义不同，界面文案也不同，所以分开存。
          */
         insufficient: insufficientCount,
+        // 2026-12-05：另有 unrendered = 页面只出导航条（指标区没渲染），
+        // 它不是"账号没数据"，界面文案必须分开，所以单独一个计数
+        unrendered: unrenderedCount,
         notFull: insufficientCount + partialCount,
         partial: partialCount,
         accounts: allResults.map((r) => ({
@@ -365,6 +423,12 @@ export async function collectAll(filterAccounts = null, opts = {}) {
       console.log(`   ℹ️ 其中 ${insufficientCount} 个号是「数据不足」：Studio 分析页指标显示为「--」，`);
       console.log('     意思是这些号还没有可统计的播放/粉丝数据（不是采集器选错地方）。');
     }
+    if (unrenderedCount > 0) {
+      // 2026-12-05：这一类以前被并进「数据不足」，把软件白页说成账号没数据，
+      // 害人去换号。它其实是页面没加载完（同一轮里正常号是 43~48 行，这些号只有 6 行导航）。
+      console.log(`   ⚠️ 其中 ${unrenderedCount} 个号是「分析页只出导航条」：指标区没渲染出来（重读也没救回），`);
+      console.log('     这是页面没加载完/加载慢，不是账号没数据 —— 单独重采这几个号即可。');
+    }
   }
   if (partialCount > 0) {
     // 逐号列出缺了哪几项：只说"N 个号只拿到主页数字"会让人以为缺的永远是播放/点赞/评论，
@@ -379,9 +443,13 @@ export async function collectAll(filterAccounts = null, opts = {}) {
   // 全军覆没时必须非零退出，否则调度器会把"什么都没采到"记成 ✅ 完成
   if (allResults.length === 0 && failures.length > 0) {
     const allInsufficient = insufficientCount === failures.length;
-    const why = allInsufficient
-      ? `全部 ${failures.length} 个账号数据不足（TikTok 分析页只给「--」占位），未获得任何数据`
-      : `全部 ${failures.length} 个账号采集失败，未获得任何数据`;
+    // 全部都是「只出导航条」→ 属于加载问题，可以重试：不置 insufficient，退出码走 1（调度器会重试）
+    const allUnrendered = unrenderedCount === failures.length;
+    const why = allUnrendered
+      ? `全部 ${failures.length} 个账号的分析页只出了导航条（指标区没渲染），未获得任何数据 —— 是加载问题，可重试`
+      : allInsufficient
+        ? `全部 ${failures.length} 个账号数据不足（TikTok 分析页只给「--」占位），未获得任何数据`
+        : `全部 ${failures.length} 个账号采集失败，未获得任何数据`;
     const err = new Error(why);
     // 退出码 2 = 纯"数据不足"：重试没有意义（等数据长出来才有用），调度器据此不重试
     err.insufficient = allInsufficient;

@@ -84,7 +84,15 @@ export function parseLogText(text, source = 'app') {
       out.push({ time, key: time, type: classifyLevel('', message), message, source });
       continue;
     }
-    out.push({ time: '', key: '', type: classifyLevel('', line), message: line, source });
+    // 2026-12-21 实战：多行日志的续行原来各成一条（time/key 都是空串），聚合时 key='' 会被排到最后、
+    // 被算进"当前正在跑的那一轮"，于是 02:01 的旧错误显示成 02:36 那轮的错误。续行必须并入上一条。
+    const prev = out[out.length - 1];
+    if (prev) {
+      prev.message += `\n${line}`;
+      if (classifyLevel('', line) === 'error' && prev.type !== 'error') prev.type = 'error';
+    } else {
+      out.push({ time: '', key: '', type: classifyLevel('', line), message: line, source });
+    }
   }
   return out;
 }

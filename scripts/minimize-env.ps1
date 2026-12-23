@@ -1,4 +1,4 @@
-# 把某个环境（TK01…）的浏览器窗口最小化。程序自动开的窗口用这个，免得挡屏幕。
+﻿# 把某个环境（TK01…）的浏览器窗口最小化。程序自动开的窗口用这个，免得挡屏幕。
 # 用法： powershell -NoProfile -File scripts\minimize-env.ps1 -Env TK04
 #        powershell -NoProfile -File scripts\minimize-env.ps1 -All
 param(

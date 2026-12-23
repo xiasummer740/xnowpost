@@ -25,8 +25,8 @@ R.state = await page.evaluate(() => {
   }
 })
 
-// 用户数据目录里的覆盖文件
-const dataDir = 'C:\\Users\\Administrator\\AppData\\Roaming\\xnowpost'
+// 用户数据目录里的覆盖文件（按当前用户的 APPDATA 推，不写死本机路径）
+const dataDir = path.join(process.env.APPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Roaming'), 'xnowpost')
 const f = path.join(dataDir, 'config', 'requirements.txt')
 R.overrideFileExists = fs.existsSync(f)
 if (R.overrideFileExists) {

@@ -215,6 +215,24 @@ async function main() {
       }
     }
 
+    /**
+     * ⑤ 顺手采一次数据（2026-12-10 老板口径：「账号登陆后…都会完成采集动作吗」）。
+     *
+     * 为什么插在这里：窗口本来就已经开着、登录态刚验过，导航一次就能把
+     * 粉丝/播放/点赞抓进 `daily_stats`，比事后再单开一个采集闹钟省 30~60 秒。
+     *
+     * ⚠️ 不能放 finally：`processed / catch` 分支无论如何都会走到 finally，
+     * 那等于「登录失败也采集」——页面还在登录页，采到的只会是 0 或空。
+     * 本脚本的 finally 又特意不关窗口，所以这里也不需要它收尾。
+     */
+    try {
+      const { collectAndLog } = await import('../src/collector/quick.js');
+      await collectAndLog(page, log, { env: ENV });
+    } catch (e) {
+      // 采集失败绝不能把「登录成功」这个结果弄丢
+      log(`  ⚠️ 顺手采数跳过（不影响登录结果）：${String(e.message || e).slice(0, 120)}`);
+    }
+
     // ⑤ 登录态写回配置（后面发布/养号要靠它判断）
     try {
       const fresh = readJson(CONFIG_FILE, {});

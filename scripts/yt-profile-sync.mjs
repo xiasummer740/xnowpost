@@ -17,6 +17,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openFoxPage, closeFoxPage } from '../src/collector/foxpw.js';
 import { resolveDataDir } from '../src/paths.js';
@@ -25,6 +26,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = resolveDataDir();
 const PROFILES_FILE = path.join(DATA_DIR, 'data', 'account-profiles.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config', 'user.json');
+// 头像落盘目录（2026-12-07：和 TikTok/Ins 同口径，文件存 <env>.jpg）
+const AVATAR_DIR = path.join(DATA_DIR, 'data', 'avatars');
 const API = process.env.FOXPROFILE_API || '';
 
 const argv = process.argv.slice(2);
@@ -242,11 +245,46 @@ async function main() {
       if (DEBUG) log(`  页面前 800 字:\n${text.replace(/\s+/g, ' ').slice(0, 800)}`);
 
       const nums = extractFromText(text);
-      // 头像：Studio 右上角
-      const avatarUrl = await page.evaluate(() => {
-        const img = document.querySelector('ytcp-profile-avatar img, #avatar-btn img, img#img');
-        return img ? img.src : '';
-      }).catch(() => '');
+      /**
+       * 头像（2026-12-07）：原来只认 `ytcp-profile-avatar img / #avatar-btn img / img#img`
+       * 三个选择器，真机 YT01 一个都没命中 → `avatarUrl` 空 → 头像永远不下载。
+       *
+       * 现在按「越具体越优先」排一串候选，并真的检查 `naturalWidth`（命中隐藏的
+       * 1×1 占位图等于没命中）。全空时打诊断，方便下次直接照着实测结果补选择器。
+       */
+      const avatarProbe = await page.evaluate(() => {
+        const cands = [
+          'ytcp-profile-avatar img',
+          '#avatar-btn img',
+          'img#img',
+          'ytcp-navigation-drawer #avatar img',
+          'ytcp-app-header #avatar img',
+          '#avatar img',
+          'img[alt*="头像" i]',
+          'img[alt*="avatar" i]',
+          'img[alt*="profile picture" i]',
+          'yt-img-shadow img',
+        ];
+        for (const sel of cands) {
+          for (const img of document.querySelectorAll(sel)) {
+            const src = img.currentSrc || img.src || '';
+            if (!/^https?:/.test(src)) continue;
+            if (img.naturalWidth && img.naturalWidth <= 4) continue;
+            return { url: src, sel, w: img.naturalWidth || 0 };
+          }
+        }
+        // 兜底：所有 https 开头、尺寸够大的 img，取第一个（Studio 顶部那块通常是头像）
+        const all = [...document.querySelectorAll('img')]
+          .map((i) => ({ url: i.currentSrc || i.src || '', w: i.naturalWidth || 0 }))
+          .filter((x) => /^https?:/.test(x.url) && x.w >= 32);
+        return { url: all[0] ? all[0].url : '', sel: all[0] ? '(兜底:第一个大图)' : '', w: all[0] ? all[0].w : 0, count: all.length };
+      }).catch(() => ({ url: '' }));
+      const avatarUrl = avatarProbe.url || '';
+      if (avatarUrl) {
+        log(`  🖼️ 头像地址已取到（${avatarProbe.sel}${avatarProbe.w ? `, ${avatarProbe.w}px` : ''}）`);
+      } else {
+        log(`  ⚠️ 没找到头像地址（候选选择器全空，页面上≥32px 的图 ${avatarProbe.count || 0} 张）—— 头像这一项跳过，其余字段照常`);
+      }
 
       /**
        * handle / 频道名：Studio 首页不显示 handle，只有频道页头部有。
@@ -294,6 +332,39 @@ async function main() {
       const got = Object.keys(nums);
       if (!got.length) throw new Error('三个数一个都没解析到（拿 --debug 看页面文本）');
 
+      /**
+       * 头像落盘（2026-12-07 补）。
+       *
+       * 老板真机：「16 条全是绝对路径，其它平台的呢 你有看吗，就只看 tiktok 的吗」——
+       * 之前本脚本只把 `avatarUrl` 存进 profiles，**从不下载文件**，
+       * 而界面判据是 `hasAvatar = fs.existsSync(data/avatars/<env>.jpg)`，
+       * 于是 YouTube 号永远显示字母占位，抓多少次都一样。
+       *
+       * 现在和 TikTok/Ins 一致：下载到 `data/avatars/<env>.jpg`，只写**文件名**
+       * （读方 `electron/main.js` 的 `resolveAvatarFile` 拼当前数据目录，
+       * 数据目录再搬也不会断）。下载失败只告警，不影响资料其它字段。
+       */
+      let avatarBase = String(profiles[env]?.avatarFile || '');
+      let avatarSha = String(profiles[env]?.avatarSha || '');
+      if (avatarUrl && /^https?:/.test(avatarUrl)) {
+        try {
+          const sep = avatarUrl.includes('?') ? '&' : '?';
+          const res = await fetch(`${avatarUrl}${sep}_cb=${Date.now()}`, {
+            headers: { 'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache' },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length < 500) throw new Error(`图片太小（${buf.length} 字节）`);
+          fs.mkdirSync(AVATAR_DIR, { recursive: true });
+          const dest = path.join(AVATAR_DIR, `${env}.jpg`);
+          fs.writeFileSync(dest, buf);
+          avatarBase = path.basename(dest);
+          avatarSha = crypto.createHash('sha1').update(buf).digest('hex');
+        } catch (e) {
+          log(`  ⚠️ ${env} 头像下载失败：${String(e.message || e).split('\n')[0]}（资料其它字段照常写入）`);
+        }
+      }
+
       profiles[env] = {
         ...(profiles[env] || {}),
         env,
@@ -310,6 +381,8 @@ async function main() {
         // 视频数：Studio 摘要卡没有这一项，来源是频道页头部的「N 个视频」
         videos: nums.videos ?? videoCount ?? profiles[env]?.videos ?? null,
         avatarUrl: avatarUrl || profiles[env]?.avatarUrl || '',
+        avatarFile: avatarBase,
+        avatarSha,
         fetchedAt: new Date().toISOString(),
       };
       log(`  ✅ ${env}: 订阅 ${nums.subscribers ?? '—'} · 观看 ${nums.views ?? '—'} · 视频 ${nums.videos ?? videoCount ?? '—'}`
@@ -335,7 +408,15 @@ async function main() {
     }
   }
   log(`\n合计：成功 ${ok} / 失败 ${failed}`);
-  process.exit(failed && !ok ? 1 : 0);
+  /**
+   * 2026-12-07 同 ins-profile-sync 的坑：直接 `process.exit()` 在 Windows 上会崩
+   *   `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), src\win\async.c:94`
+   * 退出码 `-1073740791`(0xC0000409)。资料此时已写盘，主进程只看退出码 → 界面报「❌ 失败」。
+   * 先设 exitCode，给事件循环 300ms 收 handle，再硬退。
+   */
+  const code = failed && !ok ? 1 : 0;
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 300);
 }
 
 /**

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseSocksLine,
   parseSocksList,
+  pickExpiry,
   nodeOutbound,
   describeSocks,
   publicNode,
@@ -254,4 +255,50 @@ test('密码里带裸 % 不让整段清单崩', () => {
   assert.equal(n.host, IP);
   assert.equal(n.user, UU);
   assert.equal(n.pass, 'ab%zz');
+});
+
+/* ── 2026-12-12 老板：「SK5 添加的时候能不能直接可以设置好到期时间」 ── */
+
+test('粘清单时行尾带到期日：冒号 / 空格 / 井号 / 竖线四种写法都认', () => {
+  const cases = [
+    `${IP}:${PT}:${UU}:pw2027:2027-03-15`,
+    `${IP}:${PT}:${UU}:pw2027 2027/03/15`,
+    `${IP}:${PT}:${UU}:pw2027#2027.03.15`,
+    `${IP}:${PT}:${UU}:pw2027|2027-03-15`,
+  ];
+  for (const line of cases) {
+    const r = parseSocksList(line);
+    assert.equal(r.count, 1, `没解析出来：${line}`);
+    assert.equal(r.nodes[0].expiresAt, '2027-03-15', `到期日没认出来：${line}`);
+    // 关键：日期不能被当成账号/密码
+    assert.equal(r.nodes[0].user, UU, `账号被日期挤掉了：${line}`);
+    assert.equal(r.nodes[0].pass, 'pw2027', `密码被日期挤掉了：${line}`);
+    assert.equal(r.nodes[0].port, Number(PT));
+  }
+});
+
+test('不带日期时 expiresAt 是空串，不瞎猜', () => {
+  const r = parseSocksList(`${IP}:${PT}:${UU}:pw2027`);
+  assert.equal(r.count, 1);
+  assert.equal(r.nodes[0].expiresAt, '');
+  assert.equal(r.nodes[0].user, UU);
+  assert.equal(r.nodes[0].pass, 'pw2027');
+});
+
+test('不带年的 03-15 不当到期日（跨年猜错更糟）', () => {
+  const r = parseSocksList(`${IP}:${PT}:${UU}:pw2027`);
+  assert.equal(r.nodes[0].expiresAt, '');
+});
+
+test('免认证节点也能带到期日', () => {
+  const r = parseSocksList(`${IP}:${PT} #2027-01-31`);
+  assert.equal(r.count, 1);
+  assert.equal(r.nodes[0].expiresAt, '2027-01-31');
+  assert.equal(r.nodes[0].user, '');
+});
+
+test('月份日期越界不认（2027-13-45 当备注扔掉）', () => {
+  const r = parseSocksList(`${IP}:${PT}:${UU}:pw2027`);
+  assert.equal(r.nodes[0].expiresAt, '');
+  assert.equal(pickExpiry(`${IP}:${PT} 2027-13-45`), '');
 });

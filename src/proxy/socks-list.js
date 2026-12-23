@@ -59,6 +59,40 @@ function stripMeta(line) {
 }
 
 /**
+ * 行尾到期日（2026-12-12 老板：「SK5 添加的时候能不能直接可以设置好到期时间」）。
+ *
+ * 认这些写法，都当**到期日**而不是备注（粘清单时一次带进来，不用事后逐条点）：
+ *   host:port:user:pass:2027-03-15
+ *   host:port:user:pass 2027/03/15
+ *   host:port:user:pass#2027.03.15
+ *   host:port:user:pass|2027-03-15
+ * 不认不带年的 `03-15` —— 跨年猜错比不填更糟。
+ */
+const EXPIRY_RE = /(?:^|[\s:：|｜#,(（[])(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?=$|[\s:：|｜#,)）\]])/;
+
+/** 从一行里取到期日（`YYYY-MM-DD`，取不到返回空串） */
+export function pickExpiry(line) {
+  const m = String(line || '').match(EXPIRY_RE);
+  if (!m) return '';
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  return `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/**
+ * 把到期日那一段从行里摘掉**再解析凭据**。
+ * 不摘的话 `2027-03-15` 会被当成第 5/6 段账号密码，或者被横杠兜底切成 `2027 03 15`，
+ * 把真正的密码挤掉 —— 出口直接变成免认证直连。
+ */
+function stripExpiry(line) {
+  const s = String(line || '');
+  const m = s.match(EXPIRY_RE);
+  if (!m) return s;
+  return `${s.slice(0, m.index)} ${s.slice(m.index + m[0].length)}`;
+}
+
+/**
  * 一行 → 段数组。**分隔符无关**：空格 / 制表符 / 逗号 / 分号 / 竖线 / 斜杠 /
  * 反斜杠 / 等号 / 顿号（半角全角都算）一律当分隔符；
  * 冒号（半角全角）保留为字段内分隔，两侧空格先贴紧（`1.2.3.4 : 1080` ≡ `1.2.3.4:1080`）。
@@ -120,8 +154,10 @@ function parseFields(line) {
 
 /** 单行 → node（解析不出来返回 {error}） */
 export function parseSocksLine(input) {
-  const original = String(input || '').trim();
-  if (!original) return { error: '空行' };
+  const raw = String(input || '').trim();
+  if (!raw) return { error: '空行' };
+  // 到期日先摘掉，别让它混进账号密码（见 stripExpiry 注释）
+  const original = stripExpiry(raw);
 
   // ① URI 形态
   const m = original.match(/^([a-z0-9]+):\/\//i);
@@ -230,6 +266,8 @@ export function parseSocksList(text) {
       user: r.user || '',
       pass: r.pass || '',
       raw: t,
+      // 粘进来时行尾带的到期日（2026-12-12），交给 mergeNodes/saveNodes 原样落盘
+      expiresAt: pickExpiry(t),
       describe: describeSocks(r),
     });
   });

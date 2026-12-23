@@ -1,6 +1,6 @@
 {
   "name": "xnowpost",
-  "version": "1.12.3",
+  "version": "1.13.159",
   "type": "module",
   "description": "XNOWPost 内容营销自动化引擎",
   "author": "xiasummer740",
@@ -20,7 +20,12 @@
     "collect": "node src/collector/index.js",
     "report": "node src/analyzer/daily.js",
     "test": "node --test tests/unit/*.test.js",
-    "test:watch": "node --test --watch tests/unit/*.test.js"
+    "test:watch": "node --test --watch tests/unit/*.test.js",
+    "e2e:ui": "node scripts/e2e-ui-check.mjs",
+    "e2e:guest": "node scripts/e2e-guest-scan.mjs",
+    "cdp:on": "node scripts/cdp-bridge.mjs on",
+    "cdp:off": "node scripts/cdp-bridge.mjs off",
+    "cdp:status": "node scripts/cdp-bridge.mjs status"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.0.0",
@@ -39,6 +44,7 @@
     "vue-router": "^4.4.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@vitejs/plugin-vue": "^5.1.0",
     "electron": "^43.0.0",
     "electron-builder": "^25.0.0",

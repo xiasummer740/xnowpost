@@ -296,6 +296,28 @@ test('matchesOwnTitle：平台截断标题也能认（只比前 20 字）', () =
   assert.equal(matchesOwnTitle(block, long), true);
 });
 
+test('matchesOwnTitle：标题里的换行被平台改成空格/单换行 → 照样认', () => {
+  // 2026-12-17 夜跑实测：中文标题 + 空行 + 英文副标题，填入时是 \n\n，内容页块里只剩空格
+  const title = '5个平台一起养，你还在一个个手动发？\n\n5 platforms at once, still posting manually';
+  const blockBlank = '00:24 5个平台一起养，你还在一个个手动发？ 5 platforms at once, still posting manually\nNov 17\n内容审查中';
+  const blockSingle = '00:24 5个平台一起养，你还在一个个手动发？\n5 platforms at once, still posting manually\nNov 17';
+  assert.equal(matchesOwnTitle(blockBlank, title), true);
+  assert.equal(matchesOwnTitle(blockSingle, title), true);
+});
+
+test('matchesOwnTitle：缺字（不是空白问题）→ 仍不认', () => {
+  const title = '5个平台一起养，你还在一个个手动发？\n\n5 platforms at once, still posting manually';
+  const block = '00:24 5个平台一起养，你还在一个个手动发\nNov 17\n内容审查中';
+  assert.equal(matchesOwnTitle(block, title), false);
+});
+
+test('matchesOwnTitle：同 key + 首句相同、副标题不同 → 仍不认（复审 P1）', () => {
+  // 两条作品中文首句一样，英文副标题不同；压空白后仍要能区分（不能把另一条认成本条）
+  const title = '5个平台一起养，你还在一个个手动发？\n\nwhy some creators win';
+  const other = '00:24 5个平台一起养，你还在一个个手动发？\nhow to find real clients\nNov 17';
+  assert.equal(matchesOwnTitle(other, title), false);
+});
+
 test('matchesOwnTitle：没给标题 → 放行（无从比对，交回上层按 key 判）', () => {
   assert.equal(matchesOwnTitle('随便什么内容', ''), true);
   assert.equal(matchesOwnTitle('随便什么内容', undefined), true);

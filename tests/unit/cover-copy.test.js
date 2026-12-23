@@ -35,16 +35,21 @@ describe('封面话术按市场分两套', () => {
     assert.match(all, /秒授权|一手|稳定/);
   });
 
-  test('海外保留原来的价格钩子与免密卖点（别顺手把主力内容改掉）', () => {
+  // 2026-12-15：出厂文案改成行业中性（老板口径「软件要纯净，各行各业的用户自己填」）。
+  // 原来这里钉着「无需密码 / 全网最低价 / 立即注册」——那是刷量业务的卖点，
+  // 卖装修、卖水果的客户装完第一眼就贴别人的口号。改成钉「中性 + 按钮不空」。
+  test('海外封面是中性文案，不带任何行业卖点', () => {
     const c = coverCopy('overseas');
-    assert.match(c.soft, /价格/);
-    assert.match(c.bottom, /无需密码|最低价/);
-    assert.match(c.cta, /立即注册/);
+    const all = [c.soft, c.cta, c.ctaPlain, c.bottom].join(' ');
+    assert.equal(/无需密码|最低价|免密|涨粉|播放|点赞|VPN/.test(all), false, `海外封面还带业务卖点: ${all}`);
+    assert.ok(String(c.cta).trim().length > 0, '摘业务词不能摘成空按钮');
+    assert.ok(String(c.bottom).trim().length > 0, 'bottom 不能空');
   });
 
-  test('两套 CTA 措辞不同（国内是"对接"不是"注册"）', () => {
-    assert.notEqual(coverCopy('domestic').ctaPlain, coverCopy('overseas').ctaPlain);
-    assert.match(coverCopy('domestic').ctaPlain, /对接/);
+  test('两套 CTA 措辞不同，但都不带行业词', () => {
+    assert.notEqual(coverCopy('domestic').ctaPlain, coverCopy('overseas').ctaPlain, '两套话术不能合并成一句');
+    const all = ['domestic', 'overseas'].map((k) => coverCopy(k).ctaPlain).join(' ');
+    assert.equal(/xnow|涨粉|VPN|投放|播放/.test(all), false, `CTA 还带业务词: ${all}`);
   });
 
   test('未知 / 空市场回退海外口径（海外是主力，宁可用旧文案也不留空）', () => {

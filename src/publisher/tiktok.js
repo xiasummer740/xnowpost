@@ -32,6 +32,15 @@ export function isRetryableError(err) {
   if (err instanceof WindControlError || err?.name === 'WindControlError') return false;
   // 预算耗尽 → 绝不能重试：再跑一轮只会又被宿主超时杀掉
   if (err instanceof BudgetExceededError || err?.name === 'BudgetExceededError') return false;
+  /**
+   * 文案填不完整（CAPTION_INCOMPLETE）→ **绝不重试**（2026-12-17 复审 P1）。
+   *
+   * 原来这里没有显式红线：不重试只是因为错误文案恰好不含「超时」等关键词（第 65 行有
+   * `msg.includes('超时')`）。哪天把文案改成带时间的描述，就会立刻变成「重开环境 +
+   * 重传视频 + 重开 AI 开关」各 3 次，单次 2~3 分钟，还会拖住后面几十个号排队。
+   * 这条失败是**确定性**的（虚拟机剪贴板不完整），重试一模一样的结果，只会白烧时间。
+   */
+  if (err?.code === 'CAPTION_INCOMPLETE') return false;
   // 已经点过发布按钮 → 绝不能重试：重试 = 重新上传，可能重复发布
   if (err?.posted === true) return false;
   /**
@@ -904,7 +913,7 @@ async function publishToTikTokCore(options) {
         //  · 逐字符输入在 Camoufox(Firefox) 下会丢字，"#" 触发话题联想后丢得更狠
         //  · 系统剪贴板 + Ctrl+V 是原生粘贴，一次完整编辑，实测 43/43 字全对
         // 所以先用剪贴板粘贴，再用页面上的「已用字符数 x/4000」校验，失败才退回慢速输入。
-        const { pasteCaption, typeCaptionSlowly } = await import('./clipboard.js');
+        const { pasteCaption, typeCaptionSlowly, pasteCaptionInChunks } = await import('./clipboard.js');
         let result = await pasteCaption(page, fullText);
         // 2026-12-01 改：剪贴板偶尔被安全软件静默拦一次（21:11 TK06 实测 chars 0/268）。
         // 隔 2 秒重试一次通常就成；慢速分段输入在页面卡顿（那会儿正连续 reload）
@@ -915,15 +924,28 @@ async function publishToTikTokCore(options) {
           result = await pasteCaption(page, fullText);
         }
         if (!result.ok) {
-          console.log(`  ⚠️ 剪贴板仍不完整 (${result.chars}/${result.want})，改慢速分段输入`);
+          // 2026-12-17 改：非交互会话（远程/无桌面剪贴板）里一次大段粘贴会被截断，
+          // 这时分段粘贴比逐字键入可靠得多（逐字键入在页面卡顿时还会超填，实测 281/264）。
+          console.log(`  ⚠️ 剪贴板仍不完整 (${result.chars}/${result.want})，改分段粘贴（每段单独进剪贴板）`);
+          result = await pasteCaptionInChunks(page, fullText, 3);
+        }
+        if (!result.ok) {
+          console.log(`  ⚠️ 分段粘贴仍不完整 (${result.chars}/${result.want})，改慢速分段输入`);
           result = await typeCaptionSlowly(page, fullText);
         }
         if (result.ok) {
           console.log(`  ✅ 标题已填 (${result.chars}/${result.want} 字, 计数 ${result.counter})`);
         } else {
-          console.log(`  ⚠️ 文案可能不完整 (${result.chars}/${result.want}, 计数 ${result.counter})，继续后续步骤`);
+          // 2026-12-17 改：以前这里只打一行警告就继续点发布，结果页面上的标题跟预期对不上，
+          // 发布后确认环节认不出本条（夜里 27 个号栽在这）。现在填不准就不发：
+          // 抛 CAPTION_INCOMPLETE 整条停下、绝不硬发；`isRetryableError` 里对它显式返回 false
+          // （确定性失败，同一段文案重试也填不进去），只是白重开一次环境 + 重传一遍视频。
+          const err = new Error(`文案填入不准确（${result.chars}/${result.want} 字），已停止发布，避免发出缺字或重复内容`);
+          err.code = 'CAPTION_INCOMPLETE';
+          throw err;
         }
       } catch (e) {
+        if (e && e.code === 'CAPTION_INCOMPLETE') throw e;
         console.log(`  ⚠️ 填标题失败: ${e.message}`);
       }
       // 关闭 TikTok 标签联想下拉框：填完 # 标签后 TikTok 会弹出建议列表，
@@ -1010,8 +1032,12 @@ async function publishToTikTokCore(options) {
           break;
         }
 
-        // 兜底：页面已经没有自动检查（只剩可选开关），但 TikTok 认为可以发
-        if (!checking && musicIdx < 0 && okIdx < 0 && snap.postReady) {
+        // 兜底：页面已经没有自动检查结果（Checks 只剩可选开关，默认是关的），但 TikTok 认为可以发。
+        // 2026-12-21 实测（TK22 / am_0153）：新版 Studio 的 Checks 区固定渲染
+        // 「Music copyright check」「Content check lite」两个开关，默认关闭、不产生任何结果文字。
+        // 旧条件要求 `musicIdx < 0`（页面根本没有该项），必然不成立 → 一路死等到 15 分钟超时报错。
+        // 口径修正：**开关关着 = 不需要通过**，不能当成"检查未通过"；只看有没有结果文字与"正在检查"。
+        if (!checking && okIdx < 0 && snap.postReady) {
           readyStreak++;
           if (!loggedShape) {
             loggedShape = true;
@@ -1052,8 +1078,8 @@ async function publishToTikTokCore(options) {
       }
     }
     if (!checksPassed) {
-      // 等了 15 分钟还没过 → 可能卡检查或违规了
-      throw new Error('检查超时（15分钟），两项"未发现问题"未全部出现，请手动检查 TikTok 页面');
+      // 等了 15 分钟还没过 → 要么 Post 一直不可点，要么页面一直显示"正在检查"
+      throw new Error('检查超时（15 分钟）：Post 按钮一直不可点，或页面一直显示"正在检查"。请到 TikTok 页面手动确认这条内容能不能发');
     }
     // 检查后等 3s 再发，给 TikTok 留一点缓冲时间（原来 10s，配合上面的判定没必要这么久）
     console.log('  ' + releaseMessage(checksTimedOut, (checksWaitedMs || 0) / 1000));
@@ -1176,7 +1202,7 @@ async function publishToTikTokCore(options) {
 
       console.log('  ✅ 发布按钮已找到，准备点击...');
       // 点之前先拍一张：万一发布失败，这张就是"最后一帧"画面
-      if (sense) await sense.shot('before-post');
+      if (sense && typeof sense.shot === 'function') await sense.shot('before-post');
       // ⚠️ 2026-10-18 20:14 事故：弹出「Turn on automatic content checks?」框后，
       //    Playwright 认为渲染出的 Post 按钮"接收不到指针事件"（被遮罩盖住），
       //    默认 30s 超时 → `Locator.click: Timeout 30000ms exceeded` → 整轮发布失败（还重试了一次）。
@@ -1216,7 +1242,7 @@ async function publishToTikTokCore(options) {
         const inView = box && vp && box.x >= 0 && box.y >= 0 && box.x + box.width <= vp.w && box.y + box.height <= vp.h;
         if (inView) {
           console.log('  🖱️ Post 已在视口内 → 按坐标点击（不滚动页面）');
-          if (sense) await sense.shot('post-click');
+          if (sense && typeof sense.shot === 'function') await sense.shot('post-click');
           // 拟人化：落点抖 ±8px + 鼠标分段走过去（直跳正中是最容易抓的指纹）
           const p = jitterPoint(box.x + box.width / 2, box.y + box.height / 2);
           await mouseGlide(page, p.x, p.y);
@@ -1286,7 +1312,7 @@ async function publishToTikTokCore(options) {
       // 🔴 Post 按钮点击后立即写入 .published 标记
       // 不等后续 35s 等待期，防止清理失败导致重复发布
       markPublishedNow('primary');
-      if (sense) await sense.shot('post-clicked');   // 点完的一帧（能看到 Post 变灰/转圈）
+      if (sense && typeof sense.shot === 'function') await sense.shot('post-clicked');   // 点完的一帧（能看到 Post 变灰/转圈）
     }, { domQuery: '[data-e2e="post_video_button"]',
         checkSelectors: ['[data-e2e="post_video_button"]'],
         waitAfterMs: 1000 });
@@ -1594,7 +1620,14 @@ async function publishToTikTokCore(options) {
         if (videoSeen) {
           // 视频已确认在页面上 → 等待审查完成 + 公开
           console.log('  ⏳ 等待审查完成（内容审查中消失，仅自己 → 所有人）...');
-          for (let i = 0; i < 200; i++) {  // 最长等 10 分钟
+          // 2026-12-17 夜跑：原来等 200 轮（10 分钟），确认不到的号白占 10 分钟，
+          // 于是压到 40 轮（2 分钟），依据是「实测能确认的都在 60 秒内（33 秒、23 秒…）」。
+          // 2026-12-21 复盘：这个依据只对「秒过审」的号成立。TK53、TK56 三次实测都是
+          // 「当天审核压在 2 分钟以上」—— TikTok 后台明明已经是 `Content under review`
+          // 且作品确实在列表里，却因为超时被记成「未确认」，逼人肉去 Studio 核对。
+          // 现在放宽到 120 轮（6 分钟）：仍有 deadline 总预算兜着，确认不到的照旧按未确认收，
+          // 但把「真在审核」和「真没发出去」分开的概率高得多。
+          for (let i = 0; i < 120; i++) {  // 最长等 6 分钟
             const pick = await readOwn();
             const verdict = verdictOf(pick, { requireOwn: true });
             if (verdict === 'public') {
@@ -1622,9 +1655,9 @@ async function publishToTikTokCore(options) {
           if (!publishSuccess) {
             if (!noKeyAbort) {
               console.log(keys.length
-                ? '  ⚠️ 等待审查超时（10分钟），本条作品仍未公开 → 结果未确认（窗口由 finally 统一关闭）'
-                : '  ⚠️ 等待审查超时（10分钟），结果未确认（窗口由 finally 统一关闭）');
-              unconfirmedReason = '视频已发出（已跳转内容页），但审查 10 分钟仍未公开，当前可能仍在审核中';
+                ? '  ⚠️ 等待审查超时（6分钟），本条作品仍未公开 → 结果未确认（窗口由 finally 统一关闭）'
+                : '  ⚠️ 等待审查超时（6分钟），结果未确认（窗口由 finally 统一关闭）');
+              unconfirmedReason = '视频已发出（已跳转内容页），但审查 6 分钟仍未公开，当前可能仍在审核中；过几分钟到内容页看一眼就行';
             }
           }
         } else {
@@ -1709,7 +1742,29 @@ async function publishToTikTokCore(options) {
     }
     // P2-13：任何出口都关闭本环境的浏览器窗口，避免窗口无限累积。
     // keepWindow/keepWindowOnFailure 时才留给人工排查。
-    if (!keepWindow) {
+    // `page` 判空：开窗失败时 finally 里 page 还是 null（`let page = null` 见 :316），
+    // 不判就会每次失败多打一行「顺手采数没成：没有可用的页面」的噪音（复审指出）
+    if (!keepWindow && page) {
+      /**
+       * 发布收尾顺手采集一次（2026-12-10 晚，老板：「发布视频…都会完成采集动作吗」）。
+       *
+       * 为什么放在这里：
+       *   · 窗口还开着、登录态是刚用过的 —— 单号只多花 3~6 秒；
+       *   · 事后再补（重开一次环境）要 30~60 秒，一轮 16 个号就是白烧十几分钟。
+       *
+       * 三条边界：
+       *   ① **只在要关窗的时候采**（`!keepWindow`）—— 失败留窗口给人排查时不能导航，
+       *      一导航就把现场跑掉了，人工打开看到的已经不是你发失败的那一页。
+       *   ② 采集失败只打一行 ⚠️，绝不影响发布结果（`collectFromOpenPage` 永远不抛）。
+       *   ③ 刚发完的这条视频播放/点赞必然是 0，采到的是**账号级**数字（粉丝/总获赞），
+       *      和养号采的是同一批指标 —— 这本来就是日报要的「今天这个号什么状态」。
+       */
+      try {
+        const { collectAndLog } = await import('../collector/quick.js');
+        await collectAndLog(page, (m) => console.log(m), { env: envId });
+      } catch (e) {
+        console.log(`  ⚠️ 发布后顺手采数跳过（不影响发布结果）：${String(e?.message || e).slice(0, 120)}`);
+      }
       await closeWindow();
     } else {
       console.log('  ℹ️ keepWindowOnFailure=true → 保留浏览器窗口供人工排查');
@@ -1718,5 +1773,3 @@ async function publishToTikTokCore(options) {
 
   return publishedUrl;
 }
-
-

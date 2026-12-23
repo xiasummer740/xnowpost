@@ -87,7 +87,7 @@ test('pickByPublishState：确认发成功的会话除凭证外全部清掉', ()
       { date: '2026-11-26', dir: 'd3', publishState: 'confirmed', files: allFiles },  // 3 天前：边界保留
       { date: '2026-11-25', dir: 'd4', publishState: 'confirmed', files: allFiles },  // 4 天前：清
     ],
-    { today: '2026-11-29' },
+    { today: '2026-11-29', graceDays: 3 },   // 显式传 3 天：验证宽限期的边界判定（默认已改成 0）
   );
   assert.deepEqual(out.map((x) => x.dir), ['d1', 'd4']);
   assert.deepEqual(
@@ -148,10 +148,12 @@ test('pickByPublishState：三档互不串味（同一天的话各按各的期�
   );
 });
 
-test('pickByPublishState：graceDays=0 时当天发的也删（老板要"立刻清"就传 0）', () => {
+test('pickByPublishState：默认当天就清（老板 2026-12-06 改口径）', () => {
   const sessions = [{ date: '2026-11-29', dir: 'today', publishState: 'confirmed', files: ['video.mp4'] }];
-  assert.deepEqual(pickByPublishState(sessions, { today: '2026-11-29' }), [], '默认 3 天：今天的不删');
-  assert.deepEqual(pickByPublishState(sessions, { today: '2026-11-29', graceDays: 0 }).map((x) => x.dir), ['today']);
+  // 默认 PUBLISHED_GRACE_DAYS = 0 → 当天确认发布的当天就删
+  assert.deepEqual(pickByPublishState(sessions, { today: '2026-11-29' }).map((x) => x.dir), ['today']);
+  // 显式传 3 天 → 今天的不删（老口径仍可用）
+  assert.deepEqual(pickByPublishState(sessions, { today: '2026-11-29', graceDays: 3 }), [], '传 3 天：今天的不删');
 });
 
 test('pickByPublishState：脏数据不炸、不误删', () => {
@@ -168,8 +170,9 @@ test('pickByPublishState：脏数据不炸、不误删', () => {
   assert.deepEqual(pickByPublishState([{ date: '2020-01-01', publishState: 'confirmed', files: ['文案.txt'] }], { today: '2026-11-29' }), []);
 });
 
-test('pickByPublishState：默认值就是老板定的三天，别被人悄悄改大', () => {
-  assert.equal(PUBLISHED_GRACE_DAYS, 3);
+test('pickByPublishState：默认值就是老板定的当天清，别被人悄悄改大', () => {
+  // 2026-12-06 老板改口径：「所有生成过的视频发布完都自动清除」→ 3 天改 0（当天清）
+  assert.equal(PUBLISHED_GRACE_DAYS, 0);
   assert.equal(UNCONFIRMED_KEEP_DAYS, 45);
   assert.equal(NEVER_PUBLISHED_KEEP_DAYS, 60);
 });
