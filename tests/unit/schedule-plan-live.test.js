@@ -12,7 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { detectRunningRound, isRoundEndLine, matchRunningJobId, isBatchStartLabel } from '../../electron/lib/schedule-plan-live.js';
-import { buildInterruptLine } from '../../electron/lib/interrupted-run.js';
+import { buildInterruptLine, detectInterruptedRun } from '../../electron/lib/interrupted-run.js';
 
 const T = (hhmmss, msg) => `[2026-11-15 ${hhmmss}] ${msg}`;
 
@@ -287,4 +287,85 @@ test('buildInterruptLine：接在今天真实日志尾部 → 界面不再显示
     buildInterruptLine({ label: before.label, at: before.at, now: new Date(2026, 11, 1, 13, 3, 38) }),
   ]);
   assert.equal(after, null, '补了中断行就必须收尾；否则界面会一直挂「执行中」');
+});
+
+/**
+ * 2026-12-23 真机（VM A / 1.13.159）：老板 22:16:59 点「立刻停止」停掉「通宵养号 1221·20:47」，
+ * 调度器写了 4 行 ⏹️，而 STATUS_HEAD 里没有 ⏹️ → 一行都不算整轮收尾。
+ * 于是 23:10 升级重启时 `markInterruptedRuns()` 判「上一轮还在跑」，补写了一条
+ *   `2026-12-23-2047-0.json`（jobId=0 / mode=auto / accounts=[]）
+ * 与已经正常收尾的 `2026-12-23-2047-901000.json`（jobId=901000 / 6 个号有结果）同名同样，
+ * 首页「已完成任务」里同一个 20:47 出现两条。
+ *
+ * A 机原样日志（scheduler-2026-12-23.log 22:16:59 那 4 行）：
+ *   ⏹️ 收到「立刻停止」：…（PID 10912），正在结束进程树（当前号不发完）
+ *   ⏹️ 已停止（PID 10912），浏览器一起关掉了
+ *   ⏹️ 通宵养号 1221·20:47·养号 已被手动停止
+ *   ⏹️ 通宵养号 1221·20:47·养号 被手动停止：这一轮不算失败，也不再自动补跑
+ * 复跑脚本：`.tmp/vmA-watch/repro-interrupted.mjs`
+ */
+const D = (hhmmss, msg) => `[2026-12-23 ${hhmmss}] ${msg}`;
+const STOPPED_LABEL = '通宵养号 1221·20:47·养号';
+
+test('isRoundEndLine：手动停止的 ⏹️ 收尾行算整轮结束（A 机 2026-12-23 原样 4 行）', () => {
+  const cases = [
+    [D('22:16:59', '⏹️ 收到「立刻停止」：通宵养号 1221·20:47·养号（PID 10912），正在结束进程树（当前号不发完）'), false, '中间态，后面紧跟「已停止」'],
+    [D('22:16:59', '⏹️ 已停止（PID 10912），浏览器一起关掉了'), true, ''],
+    [D('22:16:59', `⏹️ ${STOPPED_LABEL} 已被手动停止`), true, ''],
+    [D('22:16:59', `⏹️ ${STOPPED_LABEL} 被手动停止：这一轮不算失败，也不再自动补跑`), true, ''],
+  ];
+  for (const [line, want, why] of cases) {
+    assert.equal(isRoundEndLine(line, STOPPED_LABEL), want, `${why} | ${line}`);
+  }
+});
+
+test('isRoundEndLine：⏹️ 里「没真停下来」的三种不许当收尾', () => {
+  // 软停：当前号跑完才停，这一轮还要继续 → 当收尾会让「执行中」在轮次中途闪没
+  assert.equal(
+    isRoundEndLine(D('03:00:00', '⏹️ 收到「停止这一轮」：发布 TikTok（PID 700），当前这个号跑完就停，不再开下一个'), '发布 TikTok'),
+    false,
+  );
+  // 停不掉：进程树没杀干净，这一轮会自己跑完
+  assert.equal(
+    isRoundEndLine(D('03:00:10', '⏹️ 停止不完全（PID 700）：访问被拒绝 —— 这一轮会按超时自己收尾'), '发布 TikTok'),
+    false,
+  );
+  // 空转：根本没有在跑的任务时点停止
+  assert.equal(
+    isRoundEndLine(D('03:00:20', '⏹️ 收到「停止这一轮」，但现在没有在跑的任务（可能是刚好跑完了）'), '发布 TikTok'),
+    false,
+  );
+});
+
+test('detectRunningRound：A 机 2026-12-23 22:16:59 手动停止后 → 不再判为执行中', () => {
+  const lines = [
+    D('20:47:00', '🚀 通宵养号 1221·20:47·养号 任务开始（超时预算 19380s）'),
+    D('20:47:01', '▶️ 第 1 条 「b11a9055c28」：看 23 秒（还剩约 7 分钟）'),
+    D('22:16:59', '⏹️ 收到「立刻停止」：通宵养号 1221·20:47·养号（PID 10912），正在结束进程树（当前号不发完）'),
+    D('22:16:59', '⏹️ 已停止（PID 10912），浏览器一起关掉了'),
+    D('22:16:59', `⏹️ ${STOPPED_LABEL} 已被手动停止`),
+    D('22:16:59', `⏹️ ${STOPPED_LABEL} 被手动停止：这一轮不算失败，也不再自动补跑`),
+  ];
+  assert.equal(detectRunningRound(lines), null, '手动停了就是这一轮的终点');
+
+  // 反向保护：只留中间态那两行（进程树正在被杀）→ 仍然算执行中，别提前收尾
+  assert.ok(
+    detectRunningRound(lines.slice(0, 3)),
+    '只到「正在结束进程树」时轮次还没真的结束，仍要显示执行中',
+  );
+});
+
+test('detectInterruptedRun：手动停止过的一轮，重启不许再补一条孤儿记录', () => {
+  const lines = [
+    D('20:47:00', '🚀 通宵养号 1221·20:47·养号 任务开始（超时预算 19380s）'),
+    D('22:16:59', `⏹️ ${STOPPED_LABEL} 被手动停止：这一轮不算失败，也不再自动补跑`),
+  ];
+  // 这一轮已经正常写了 run 记录（A 机 2026-12-23-2047-901000.json）
+  const runsToday = [{ jobId: 901000, label: STOPPED_LABEL, finishedAt: '2026-12-23T14:16:59.773Z', result: 'interrupted' }];
+  const jobs = [{ id: 1, label: '养号 TikTok', time: '08:30', mode: 'warmup', enabled: false }];
+  assert.equal(
+    detectInterruptedRun({ lines, jobs, runsToday }),
+    null,
+    '手动停止是正常终态；补写 jobId=0 的孤儿记录会让首页同一个 20:47 出现两条',
+  );
 });

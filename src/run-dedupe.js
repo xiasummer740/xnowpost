@@ -75,3 +75,86 @@ export function firedKeysFromRuns(fileNames, day) {
   }
   return keys;
 }
+
+/**
+ * 把闹钟时间归一化成 'HH:mm'（补零），非法返回 ''。
+ * 老闹钟有写 `8:30` 这种单数字小时的，落盘/比对前必须归一到 '08:30'，
+ * 否则「没改时间」会因字符串 8:30 ≠ 08:30 被误判成改了时间、或永不落盘（复审 P1）。
+ */
+export function normalizeJobTime(t) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || '').trim());
+  if (!m) return '';
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  if (h < 0 || h > 23 || mi < 0 || mi > 59) return '';
+  return `${String(h).padStart(2, '0')}:${m[2]}`;
+}
+
+/** 轮次记录里落盘的「这一轮跑的是几点那一版」（HH:mm）；老记录没有这个字段返回 '' */
+export function recordJobTime(record) {
+  return normalizeJobTime(record && record.time);
+}
+
+/**
+ * 重启时从今天的轮次记录还原守卫（按内容，不再只认文件名）。
+ *
+ * @param {Array<{name:string, record?:object|null}>} entries 今天的轮次文件：文件名 + 解析出的内容（读不出给 null）
+ * @param {string} day 本地日期 YYYY-MM-DD
+ * @returns {{fired:Set<string>, times:Map<string,string>}}
+ *   fired —— 今天已经跑过的去重键；times —— 键 → 落盘时记下的闹钟时间（不知道就不入表）
+ *
+ * deferred（等补）不算跑过：同一 job 今天只要有一条非 deferred 的记录就算跑过，
+ * 比原来「按文件名登记完再按 id 整条剔除」更严格（后者会让后来的 deferred 把真跑过的也撤掉）。
+ */
+export function seedFiredFromRecords(entries, day) {
+  const fired = new Set();
+  const times = new Map();
+  for (const e of entries || []) {
+    const name = String((e && e.name) || '');
+    if (!name.startsWith(`${day}-`)) continue;
+    const rec = e && e.record && typeof e.record === 'object' ? e.record : null;
+    if (rec && rec.deferred === true) continue;
+    const rid = rec ? Number(rec.jobId) : NaN;
+    const id = Number.isInteger(rid) && rid > 0 ? rid : jobIdFromRunFile(name);
+    if (id == null) continue;
+    const key = `${day}-${id}`;
+    fired.add(key);
+    const t = recordJobTime(rec);
+    if (t) times.set(key, t);
+  }
+  return { fired, times };
+}
+
+/**
+ * 「改了时间」= 用户重新安排了 → 解除这条闹钟「今天已经跑过」的登记。
+ *
+ * 守卫要防的是「同一时刻被重复触发」（2026-11-18 事故），不是防「用户重新安排到另一个时间点」。
+ * 2026-12-24（问题①）：原来只跟内存里的「上次时间」比，进程一重启就没有上次，改时后仍被拦。
+ * 现在比的基准是今天那条轮次记录落盘时记下的 time（seedFiredFromRecords 还原），重启后照样能比。
+ * 老记录没记 time → 不知道当时几点 → 保守按原样拦，不凭空解锁。
+ *
+ * @param {Array} jobs 当前启用的闹钟
+ * @param {Set<string>} fired FIRED_TODAY
+ * @param {Map<string,string>} times 键 → 已跑那一版的时间
+ * @param {string} day 本地日期
+ * @returns {Array<{id:string, from:string, to:string}>} 解除了哪几条
+ */
+export function unlockRescheduled(jobs, fired, times, day) {
+  const removed = [];
+  if (!fired || !times) return removed;
+  for (const job of jobs || []) {
+    const id = job && job.id != null ? String(job.id) : '';
+    if (!id) continue;
+    const key = `${day}-${id}`;
+    if (!fired.has(key)) continue;
+    const prev = times.get(key);
+    if (!prev) continue;
+    const now = normalizeJobTime(job.time);
+    if (prev !== now) {
+      fired.delete(key);
+      times.delete(key);
+      removed.push({ id, from: prev, to: now });
+    }
+  }
+  return removed;
+}

@@ -161,45 +161,6 @@
     <!-- 全局命令面板（Ctrl+K）：12 个页面一搜就到，不用在侧栏里找 -->
     <CommandPalette ref="palette" />
 
-    <!-- 新手指引 -->
-    <div v-if="showGuide" class="modal-overlay" @click.self="closeGuide">
-      <div class="guide-card">
-        <h3>快速开始</h3>
-        <div class="guide-steps">
-          <div class="guide-step" :class="{ done: guideStep > 0 }">
-            <div class="gs-num">1</div>
-            <div class="gs-body">
-              <strong>配置 API Key</strong>
-              <p>填写 DeepSeek 和硅基流动的 API Key，让 AI 帮您写文案、生图片</p>
-              <router-link to="/config" class="guide-link" @click="closeGuide">去配置 →</router-link>
-            </div>
-          </div>
-          <div class="guide-step" :class="{ done: guideStep > 1 }">
-            <div class="gs-num">2</div>
-            <div class="gs-body">
-              <strong>登录账号</strong>
-              <p>把账号文件丢进 import\accounts\，在「账号」页一键批量登录指纹环境</p>
-              <router-link to="/accounts" class="guide-link" @click="closeGuide">去账号 →</router-link>
-            </div>
-          </div>
-          <div class="guide-step" :class="{ done: guideStep > 2 }">
-            <div class="gs-num">3</div>
-            <div class="gs-body">
-              <strong>设置任务</strong>
-              <p>在任务设定页设置每天自动产出内容的时间，到点自动运行</p>
-              <router-link to="/schedule" class="guide-link" @click="closeGuide">去设置 →</router-link>
-            </div>
-          </div>
-        </div>
-        <div class="guide-footer">
-          <button class="x-btn primary" @click="nextGuideStep">
-            {{ guideStep < 2 ? '下一步' : '开始使用' }}
-          </button>
-          <button class="btn-guide-skip" @click="closeGuide">跳过引导</button>
-        </div>
-      </div>
-    </div>
-
     <!-- 关于/更新弹窗 -->
     <div v-if="showAbout" class="modal-overlay" @click.self="showAbout = false">
       <div class="modal-dialog">
@@ -214,15 +175,21 @@
             </div>
             <div class="update-actions">
               <button v-if="!downloading && !downloaded" class="x-mini hi" @click="doDownload">下载更新</button>
-              <button v-if="downloaded" class="x-mini hi" @click="doInstall">立即安装</button>
+              <button v-if="downloaded" class="x-mini hi" :disabled="installing" @click="doInstall">
+                {{ installing ? '正在安装…' : '立即安装' }}
+              </button>
               <span v-if="downloading && downloadProgress < 100" class="downloading-text">下载中 {{ downloadProgress }}%</span>
             </div>
+            <p v-if="installing" class="update-hint">正在结束内核进程并启动安装器，应用会自动退出，装好后自动打开新版</p>
           </div>
           <!-- 按钮常驻：v1.13.6 之前误拆成互斥分支，一旦显示「已是最新」按钮就消失，用户无法手动重查 -->
           <div v-else class="update-panel" :class="{ 'update-latest': updateChecked && !updateAvailable }">
-            <p v-if="updateChecked && !updateAvailable">已是最新版本</p>
-            <button class="x-mini" @click="doCheck">检查更新</button>
+            <p v-if="updateChecked && !updateAvailable && !updateError">已是最新版本</p>
+            <button class="x-mini" :disabled="checking" @click="doCheck">{{ checking ? '正在检查…' : '检查更新' }}</button>
           </div>
+          <!-- 失败原因必须显示：v1.13.176 之前 updateError 只赋值不渲染，
+               点了「检查更新」或「立即安装」失败时界面毫无反应，用户以为按钮坏了 -->
+          <p v-if="updateError" class="update-err">更新失败：{{ updateError }}</p>
         </div>
         <button class="btn-close" @click="showAbout = false">关闭</button>
       </div>
@@ -388,18 +355,6 @@ function retryCheck() {
   isElectron.value = !!window.xnowpost;
 }
 
-// 新手引导
-const showGuide = ref(false);
-const guideStep = ref(0);
-function nextGuideStep() {
-  if (guideStep.value < 2) { guideStep.value++; return }
-  closeGuide();
-}
-function closeGuide() {
-  showGuide.value = false;
-  try { localStorage.setItem('xnowpost_guided', '1') } catch (_) {}
-}
-
 // 更新状态
 const showAbout = ref(false);
 const updateAvailable = ref(false);
@@ -409,18 +364,44 @@ const downloading = ref(false);
 const downloaded = ref(false);
 const downloadProgress = ref(0);
 const updateError = ref('');
+const checking = ref(false);
+const installing = ref(false);
+let checkTimer = null;
 
 function doCheck() {
   updateChecked.value = false;
   updateError.value = '';
-  window.xnowpost.checkUpdate();
+  checking.value = true;
+  if (checkTimer) clearTimeout(checkTimer);
+  // 20 秒没有结果就当超时（GitHub 打不开时 electron-updater 会静默卡住）
+  checkTimer = setTimeout(() => {
+    if (!checking.value) return;
+    checking.value = false;
+    updateError.value = '检查超时（可能是网络打不开 GitHub）';
+  }, 20000);
+  Promise.resolve(window.xnowpost.checkUpdate()).catch((e) => {
+    checking.value = false;
+    updateError.value = e?.message || '检查更新失败';
+  });
 }
 function doDownload() {
   downloading.value = true;
   window.xnowpost.downloadUpdate();
 }
 function doInstall() {
-  window.xnowpost.installUpdate();
+  installing.value = true;
+  updateError.value = '';
+  Promise.resolve(window.xnowpost.installUpdate())
+    .then((r) => {
+      if (r && r.ok === false) {
+        installing.value = false;
+        updateError.value = r.message || '启动安装器失败';
+      }
+    })
+    .catch((e) => {
+      installing.value = false;
+      updateError.value = e?.message || '启动安装器失败';
+    });
 }
 
 onMounted(async () => {
@@ -432,22 +413,16 @@ onMounted(async () => {
     console.error('加载配置失败:', e);
   }
 
-  // first-visit guide
-  try {
-    if (!store.status.configured) {
-      const guided = (() => { try { return localStorage.getItem('xnowpost_guided') } catch(_) { return null } })();
-      if (!guided) { showGuide.value = true }
-    }
-  } catch (_) {}
-
   // listen for update events（整块隔离：任一订阅失败不影响已注册的其它订阅）
   try {
     window.xnowpost.onUpdateAvailable((info) => {
+      checking.value = false;
       updateAvailable.value = true;
       updateInfo.value = info;
       updateChecked.value = true;
     });
     window.xnowpost.onUpdateNotAvailable(() => {
+      checking.value = false;
       updateAvailable.value = false;
       updateChecked.value = true;
     });
@@ -455,11 +430,14 @@ onMounted(async () => {
       downloadProgress.value = p.percent;
     });
     window.xnowpost.onUpdateDownloaded(() => {
+      checking.value = false;
       downloaded.value = true;
       downloading.value = false;
       downloadProgress.value = 100;
     });
     window.xnowpost.onUpdateError((message) => {
+      checking.value = false;
+      installing.value = false;
       updateError.value = message;
       updateChecked.value = true;
     });
@@ -712,6 +690,8 @@ nav { display: flex; flex-direction: column; gap: 12px; }
 .update-msg { font-size: var(--fs-body); color: var(--info); margin: 0 0 8px; font-weight: 590; }
 .update-latest p { margin: 0; font-size: var(--fs-body); color: var(--ok); }
 .update-actions { display: flex; gap: 8px; align-items: center; }
+.update-err { margin: 8px 0 0; font-size: var(--fs-body); color: var(--danger); word-break: break-all; }
+.update-hint { margin: 8px 0 0; font-size: var(--fs-body); color: var(--text-3, #8b8b8b); }
 .downloading-text { font-size: var(--fs-callout); color: var(--warn); }
 .update-progress-bar { height: 4px; background: var(--bg3); border-radius: 2px; margin-bottom: 8px; overflow: hidden; }
 .update-progress-fill { height: 100%; background: var(--brand-grad); border-radius: 2px; transition: width var(--dur-3) var(--ease); }
@@ -729,52 +709,6 @@ nav { display: flex; flex-direction: column; gap: 12px; }
 }
 .btn-close:hover { background: var(--ctl-bg-hover); }
 .btn-close:active { background: var(--ctl-bg-active); }
-
-/* ── 新手引导 ── */
-.guide-card {
-  background: var(--bg2);
-  border: 1px solid var(--stroke);
-  border-radius: var(--r-lg);
-  padding: 24px;
-  width: 470px;
-  max-width: 90vw;
-  max-height: 80vh;
-  overflow-y: auto;
-  box-shadow: var(--shadow-2);
-}
-.guide-card h3 { font-size: var(--fs-title2); line-height: var(--lh-title2); margin: 0 0 18px; color: var(--text); text-align: center; font-weight: 600; }
-.guide-steps { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
-.guide-step {
-  display: flex;
-  gap: 12px;
-  padding: 12px;
-  border-radius: var(--r-sm);
-  background: var(--bg1);
-  border: 1px solid var(--stroke);
-  transition: border-color var(--dur-3) var(--ease), background var(--dur-3) var(--ease);
-}
-.guide-step.done {
-  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
-  background: var(--ok-soft);
-}
-.gs-num {
-  width: 24px; height: 24px; border-radius: 50%;
-  background: var(--bg3); color: var(--text-2);
-  font-size: var(--fs-callout); font-weight: 600;
-  display: flex; align-items: center; justify-content: center; flex-shrink: 0;
-}
-.guide-step.done .gs-num { background: var(--ok); color: var(--background); }
-.gs-body { flex: 1; }
-.gs-body strong { display: block; font-size: var(--fs-body); color: var(--text); margin-bottom: 3px; font-weight: 590; }
-.gs-body p { font-size: var(--fs-callout); color: var(--text-3); margin: 0; line-height: 1.5; }
-.guide-link { font-size: var(--fs-callout); color: var(--brand); font-weight: 590; text-decoration: none; display: inline-block; margin-top: 6px; }
-.guide-link:hover { text-decoration: underline; }
-.guide-footer { display: flex; gap: 10px; justify-content: center; align-items: center; }
-.btn-guide-skip {
-  background: none; border: none; color: var(--text-2);
-  font-size: var(--fs-body); font-family: inherit; cursor: pointer; padding: 6px 14px; border-radius: var(--r-sm);
-}
-.btn-guide-skip:hover { color: var(--text); background: var(--ctl-bg-hover); }
 
 /* ── 非桌面环境遮罩 ── */
 .electron-required {

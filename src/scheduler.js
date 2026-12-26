@@ -7,13 +7,13 @@ import { dataPath, resolveCodeRoot } from './paths.js';
 import { readProfileOverride } from './market-override.js';
 import { writeJsonAtomicSync } from './fs-atomic.js';
 import { todayStr } from './organizer.js';
-import { checkRun, firedKeysFromRuns } from './run-dedupe.js';
+import { checkRun, seedFiredFromRecords, unlockRescheduled, normalizeJobTime } from './run-dedupe.js';
 import { checkLogins, resolveEnvs, allConfigEnvs, describeLogin, dropMissingAccounts } from './login-state.js';
 // 平台 → 养号脚本 的唯一映射（表里没有 = 未接，明确跳过而不是回落 TikTok）
 import { WARM_SCRIPTS, warmScriptFor } from './warmup-scripts.js';
 import { buildRunRecord, resultFromRunWithRetry, pickSession, writeRunRecord, takeDropped, RUNS_REL } from './scheduled-run.js';
 // 懒人设定：任务组只在调度入口展开成普通闹钟，执行端一行不改
-import { expandGroups, groupSlotKey, parseJobId, toMinutes } from './lazy-groups.js';
+import { expandGroups, groupSlotKey, parseJobId, toMinutes, applyGroupOutcome } from './lazy-groups.js';
 // 养号全局默认值（2026-12-10：左侧「养号设置」页配一次，所有养号闹钟共用，不用一个个填）
 import { applyWarmupDefaults, readWarmupDefaults } from './warmup-defaults.js';
 import { parseAccountResults, createAccountCollector } from './run-accounts.js';
@@ -126,8 +126,9 @@ const FIRED_TODAY = new Set();
 const ALLOW_RERUN = process.env.XNOWPOST_ALLOW_RERUN === '1';
 // 每条闹钟被触发过几次 —— 出现 ≥2 就是「重复触发」，日志里一眼能看见
 const FIRE_COUNTS = new Map();
-// 每条闹钟上一次的 time（热重载时对比，用来判断"用户把时间改掉了"）
-const LAST_JOB_TIME = new Map();
+// 每条已登记闹钟「跑的是几点那一版」：键 → HH:MM。热重载/重启后和时间被改过的配置比对，用来解锁
+// （2026-12-24：原来只放内存里的 LAST_JOB_TIME，进程一重启就没了，改时后仍被「今天已经跑过」拦住）
+const FIRED_TIMES = new Map();
 
 function seedFiredToday() {
   try {
@@ -137,33 +138,24 @@ function seedFiredToday() {
     /**
      * 2026-12-14 复审 B：**「等补」的轮次不能登记成「今天跑过」**。
      *
-     * `firedKeysFromRuns` 只认文件名，把 deferred 那几轮也算进 FIRED_TODAY，
+ * 原来只认文件名，把 deferred 那几轮也算进 FIRED_TODAY，
      * 于是 cron 主路径的死结没解开：02:30、02:47 连着两轮 deferred 之后，
      * 当天再触发一律被「同日重复触发会被跳过」拦掉，跟 hasRunRecord 的口径正好相反。
      * 这里自己读一遍内容，deferred 的一律不登记。
      */
-    let keys = firedKeysFromRuns(fs.readdirSync(dir), day);
-    if (keys.size) {
-      const skipped = new Set();
-      for (const f of fs.readdirSync(dir)) {
-        if (!f.startsWith(`${day}-`) || !f.endsWith('.json')) continue;
-        try {
-          const rec = fs.readJsonSync(`${dir}/${f}`);
-          if (rec && rec.deferred === true) {
-            const m = f.match(/-(\d+)\.json$/);
-            if (m) skipped.add(m[1]);
-          }
-        } catch (_) { /* 读不出来就按原来的口径算 */ }
-      }
-      if (skipped.size) {
-        const kept = new Set();
-        for (const k of keys) if (!skipped.has(String(k))) kept.add(k);
-        log(`🔓 有 ${skipped.size} 条「等补」轮次不算跑过（可以重排）：${[...skipped].join(',')}`);
-        keys = kept;
-      }
+    // 2026-12-24：判定挪进 seedFiredFromRecords —— 读内容，顺带还原「这一轮跑的是几点那一版」，
+    // 供重启后 unlockRescheduled 判断时间有没有被改过（问题①）。
+    const entries = [];
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.startsWith(`${day}-`) || !f.endsWith('.json')) continue;
+      let record = null;
+      try { record = fs.readJsonSync(`${dir}/${f}`); } catch (_) { /* 读不出来按文件名兜底登记 */ }
+      entries.push({ name: f, record });
     }
-    for (const k of keys) FIRED_TODAY.add(k);
-    if (keys.size) log(`🔒 今天已跑过的闹钟 ${keys.size} 个，已登记（同日重复触发会被跳过）`);
+    const { fired, times } = seedFiredFromRecords(entries, day);
+    for (const k of fired) FIRED_TODAY.add(k);
+    for (const [k, t] of times) FIRED_TIMES.set(k, t);
+    if (fired.size) log(`🔒 今天已跑过的闹钟 ${fired.size} 个，已登记（同日重复触发会被跳过）`);
   } catch (e) {
     log(`⚠️ 读取今日轮次记录失败（不影响运行，只是重启后可能不再拦重复触发）: ${e.message || e}`);
   }
@@ -1447,14 +1439,28 @@ const LOCK_FILE = runLock.lockFile(dataPath(''));
 const LOCK_WAIT_MS = 20 * 60 * 1000;
 
 async function runJobTracked(job) {
+  // 这一轮属于哪一天：入队那一刻钉住。跑过零点才收尾也只记回开始那天（问题②，见 applyGroupOutcome）
+  const day = todayStr();
+  job._runDay = day;
   // 同一天同一 job 只跑一轮（2026-11-18：批量轮跑完 10 秒后被第二次触发，差点整轮重发）
-  const guard = checkRun({ job, day: todayStr(), fired: FIRED_TODAY, allowRerun: ALLOW_RERUN });
+  const guard = checkRun({ job, day, fired: FIRED_TODAY, allowRerun: ALLOW_RERUN });
   if (guard.skip) {
     log(`⏭️ ${guard.reason}`);
-    return { result: 'skipped', reason: '今天已经跑过（防重复发布，已跳过重复触发）' };
+    // 2026-12-24：被挡下的这一件也要记进组槽。原来直接 return，槽里永远缺一件 →
+    // 一次性组既不停用、隔天还重跑；界面也只剩一句「任务结束」，看不出完成几件、跳过几件。
+    if (job._group) {
+      try {
+        const r = applyGroupSlot(job, { result: 'skipped', reason: '今天已经跑过（重复触发已跳过）' });
+        if (r && r.key) log(`📋 组「${job._group.label || job._group.id}」槽 ${job._group.slotTime}：${r.summary}${r.finished ? ' → 收尾' : ''}`);
+      } catch (e) {
+        log(`⚠️ 组状态回写失败（不影响去重）: ${e.message}`);
+      }
+    }
+    return { result: 'skipped', skipped: true, reason: '今天已经跑过（防重复发布，已跳过重复触发）' };
   }
   // 入队即登记：排队期间再来一次触发也只算一轮；进程被杀则下次启动会从 runs 记录还原
   FIRED_TODAY.add(guard.key);
+  FIRED_TIMES.set(guard.key, normalizeJobTime(job.time));
   // 串行队列：cron 到点就入队；前面还没跑完就排队等着（老实现是 spawnSync 占死事件循环，
   // 跨过下一轮的分钟 = 那一轮当天静默消失。宁可晚几分钟，也不能悄悄少发一条）。
   // guard.key 一起传下去：万一这轮因为「等锁超时」被放弃，要能把刚登记的键撤回（见 executeJob）。
@@ -1519,22 +1525,47 @@ function writeGroupState(state) {
 function markGroupSlot(job, patch = {}) {
   const g = job && job._group;
   if (!g || !g.id) return;
-  const day = todayStr();
+  // 2026-12-24：钉在触发那一刻（job._runDay）。用完成时刻的 todayStr() 会把昨天开跑的轮次
+  // 写进今天的槽 —— 问题②的根（旧 id 补进今天的 doneIds，凑满件数把一次性组停掉）
+  const day = (job && job._runDay) || todayStr();
   const key = groupSlotKey(day, g.id, g.slotIdx);
   const state = readGroupState();
-  // 只留今天的键：这个文件不该无限长大
+  // 只留 runDay 当天及以后的键（跨日收尾写回昨天时，不能顺手把今天的槽删了）：这个文件不该无限长大
   for (const k of Object.keys(state)) {
-    if (!String(k).startsWith(`${day}/`)) delete state[k];
+    const d = String(k).split('/')[0];
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d < day) delete state[k];
   }
   const cur = state[key] || {
     groupId: g.id, label: g.label, slotIdx: g.slotIdx, slotTime: g.slotTime,
-    status: 'pending', jobIds: [], doneIds: [], startedAt: '', finishedAt: '', reason: '',
+    status: 'pending', jobIds: [], doneIds: [], skippedIds: [], failedIds: [], startedAt: '', finishedAt: '', reason: '',
   };
   if (!cur.jobIds.includes(job.id)) cur.jobIds.push(job.id);
-  Object.assign(cur, patch);
+  // 2026-12-25：startedAt 只在第一次写盘时落，后续批次收尾重写不能覆盖它。
+  // 事故：15:56 首写 startedAt=07:56Z，02:36/03:00 两批收尾重写后变成 19:00:54Z ——
+  // 字段名叫 startedAt 实际存的是"最后写盘时刻"，事后查真实开工时间就查不到了。
+  const next = { ...patch };
+  if (cur.startedAt && next.startedAt) delete next.startedAt;
+  Object.assign(cur, next);
   cur.updatedAt = new Date().toISOString();
   state[key] = cur;
   writeGroupState(state);
+}
+
+/**
+ * 把一轮结果并进组槽（收尾块和「被去重跳过」两条路径共用），并在该收尾时停用「只跑一次」的组。
+ * @returns {{key:string,status:string,done:number,skipped:number,finished:boolean,summary:string}|null}
+ */
+function applyGroupSlot(job, outcome) {
+  const g = job && job._group;
+  if (!g || !g.id) return null;
+  const runDay = job._runDay || todayStr();
+  const st = readGroupState();
+  const r = applyGroupOutcome(st, { job, runDay, tasks: g.tasks, once: g.once === true, outcome });
+  if (!r.key) return null;
+  writeGroupState(st);
+  // 「只跑一次」：这一槽凑齐件数就把组停掉（写盘触发热重载，组随即从 cron 消失）
+  if (r.finished && g.once) disableGroupOnce(g, r.key);
+  return r;
 }
 
 /**
@@ -1625,6 +1656,7 @@ async function executeJob(job, firedKey = '') {
   if (clash.length) {
     if (firedKey) {
       FIRED_TODAY.delete(firedKey);
+      FIRED_TIMES.delete(firedKey);   // 一起撤：留着时间记录会让重启后误判「时间没改」
     }
     log(`⏸️ ${job.label || job.id}：账号 ${clash.join('、')} 正被另一轮占用 —— 本轮不跑，记为「等补」`);
     markGroupSlot(job, { status: 'deferred', reason: `账号忙：${clash.join('、')}` });
@@ -1701,6 +1733,7 @@ async function executeJob(job, firedKey = '') {
       // 撤回后：当天还剩的时间窗里再触发一次就能补上；真补不上，界面也仍然只有一条 skipped 记录可查。
       if (firedKey) {
         FIRED_TODAY.delete(firedKey);
+        FIRED_TIMES.delete(firedKey);
         log('   ↺ 已撤回「今天跑过」登记 —— 今天剩下的时间里再触发还能补上这一轮');
       }
       outcome = { result: 'skipped', deferred: true, reason: `等锁超时（${lockMissed}），本轮不跑，稍后还能补` };
@@ -1769,16 +1802,6 @@ async function executeJob(job, firedKey = '') {
     try {
       const g = job && job._group;
       if (g && g.id) {
-        const day = todayStr();
-        const key = groupSlotKey(day, g.id, g.slotIdx);
-        const st = readGroupState();
-        const cur = st[key] || {
-          groupId: g.id, label: g.label, slotIdx: g.slotIdx, slotTime: g.slotTime,
-          jobIds: [], doneIds: [], startedAt: '', finishedAt: '', reason: '',
-        };
-        if (!Array.isArray(cur.doneIds)) cur.doneIds = [];
-        if (!Array.isArray(cur.jobIds)) cur.jobIds = [];
-        if (!cur.jobIds.includes(job.id)) cur.jobIds.push(job.id);
         /**
          * 2026-12-14 复审抓出的真根因：这里原来是 `return;`，而它下面就是
          * `myEnvs.forEach(e => ACCOUNT_BUSY.delete(e))` 和 `runLock.release()`。
@@ -1790,30 +1813,12 @@ async function executeJob(job, firedKey = '') {
          * 当时只能靠重启 app 清内存绕过。现在把 return 去掉，改成正常的 if/else 分支，
          * 让 finally 里的释放语句一定执行到。
          */
-        if (outcome.result === 'interrupted') {
-          cur.status = 'interrupted';
-          cur.reason = outcome.reason || '手动停止';
-          cur.finishedAt = new Date().toISOString();
-          cur.updatedAt = new Date().toISOString();
-          st[key] = cur;
-          writeGroupState(st);
-          // 手动停的组不自动禁用（老板可能还要接着跑），所以这里不做 disableGroupOnce
-        } else {
-          if (outcome.deferred === true) {
-            cur.status = 'deferred';
-            cur.reason = outcome.reason || '等补';
-          } else {
-            if (!cur.doneIds.includes(job.id)) cur.doneIds.push(job.id);
-            const need = Math.max(1, Number(g.tasks) || 1);
-            cur.status = cur.doneIds.length >= need ? 'done' : 'running';
-            cur.reason = outcome.result === 'ok' ? '' : String(outcome.reason || outcome.result || '');
-            if (cur.status === 'done') cur.finishedAt = new Date().toISOString();
-          }
-          cur.updatedAt = new Date().toISOString();
-          st[key] = cur;
-          writeGroupState(st);
-          // 「只跑一次」：这一槽全跑完就把组停掉（写盘触发热重载，组随即从 cron 消失）
-          if (cur.status === 'done' && g.once) disableGroupOnce(g, key);
+        // 2026-12-24：记账整段挪进纯函数 applyGroupOutcome（src/lazy-groups.js）。日期钉在 job._runDay
+        // （触发那一刻），不再用完成时刻的 todayStr()；被去重跳过的一件记 skippedIds 而不是直接 return。
+        // 手动停止（interrupted）/ 等补（deferred）不凑数、不收尾、不停用组；凑齐件数才停用「只跑一次」。
+        const r = applyGroupSlot(job, outcome);
+        if (r) {
+          log(`📋 组「${g.label || g.id}」槽 ${g.slotTime}：${r.summary}${r.finished ? ` → ${r.status === 'partial' ? '有跳过也算收尾' : '收尾'}` : ''}`);
         }
       }
     } catch (e) {
@@ -1870,7 +1875,7 @@ function reportAllDisabled(jobs) {
   if (!disabledWatchTimer) {
     disabledWatchTimer = setInterval(() => {
       log(`🚨 仍在「没有启用的定时任务」状态（自 ${disabledSince}），今天不会执行任何闹钟 —— 请到「定时」页检查开关`);
-    }, 30 * 60 * 1000);
+    }, 24 * 60 * 60 * 1000);   // 2026-12-25：30 分钟一次太吵（once 组跑完后 4 个闹钟全 disabled，会一直刷）；改成每天一次
     if (disabledWatchTimer.unref) disabledWatchTimer.unref(); // 别因为这个定时器挡住进程退出
   }
 }
@@ -1981,19 +1986,10 @@ function loadSchedule() {
   // 用户以为任务坏了，实际是白等一晚。
   // 守卫要防的是「同一时刻被重复触发」（2026-11-18 17:37/18:21 连发两轮的事故），
   // 不是防「用户重新安排到另一个时间点」—— 后者本来就该按新时间跑。
-  // 只在热重载时有"上次时间"可比；进程刚启动时 LAST_JOB_TIME 为空，不做判断。
-  for (const job of enabled) {
-    const id = job && job.id != null ? String(job.id) : '';
-    if (!id) continue;
-    const now = String(job.time || '');
-    const prev = LAST_JOB_TIME.get(id);
-    if (prev != null && prev !== now) {
-      const key = `${todayStr()}-${id}`;
-      if (FIRED_TODAY.delete(key)) {
-        log(`🔓 #${id} 时间从 ${prev} 改成 ${now}，已解除今天「跑过了」的登记（按新时间照常触发）`);
-      }
-    }
-    LAST_JOB_TIME.set(id, now);
+  // 2026-12-24（问题①）：原来只跟内存里的「上次时间」比，进程一重启表就是空的 → 改时后仍被拦。
+  // 现在基准取自今天那条轮次记录落盘的 time（重启时由 seedFiredFromRecords 还原），逻辑见 run-dedupe.js#unlockRescheduled。
+  for (const u of unlockRescheduled(enabled, FIRED_TODAY, FIRED_TIMES, todayStr())) {
+    log(`🔓 #${u.id} 时间从 ${u.from} 改成 ${u.to}，已解除今天「跑过了」的登记（按新时间照常触发）`);
   }
 
   for (const job of enabled) {
@@ -2150,6 +2146,7 @@ async function resumeGroups() {
     }
     // 撤掉「今天跑过」的登记，否则 checkRun 会把补跑直接拦掉
     FIRED_TODAY.delete(`${today}-${item.id}`);
+    FIRED_TIMES.delete(`${today}-${item.id}`);
     log(`♻️ 补跑组「${job._group.label}」槽 ${job._group.slotTime} → #${item.id} ${job.time} ${job.mode}`);
     try {
       // eslint-disable-next-line no-await-in-loop

@@ -25,19 +25,16 @@
     </div>
 
     <!--
-      三个页签（2026-12-13 重排）：整页原来把「懒人设定 / 采集 / 闹钟」三块纵向堆着，
-      加上说明文字要滚一屏多才好找。现在一次只显示一块，页签上带数量，点一下就到。
+      两个页签（2026-12-24）：旧版「闹钟」不再单独占一页 —— 它和「自动任务」干的是同一件事
+      （到点自动跑），新写法是组，功能更全。还有旧闹钟没迁的，在下面给一条并入提示。
       用 v-show 不销毁 DOM —— 所有编辑状态、输入焦点、未保存改动都原样留着。
     -->
     <div class="x-tabs">
       <button class="x-tab" :class="{ on: tab === 'auto' }" @click="tab = 'auto'">
         自动任务<span class="tab-n">{{ groups.length }}</span>
       </button>
-      <button class="x-tab" :class="{ on: tab === 'alarm' }" @click="tab = 'alarm'">
-        闹钟<span class="tab-n">{{ jobs.filter(j => j.mode !== 'collect').length }}</span>
-      </button>
       <button class="x-tab" :class="{ on: tab === 'collect' }" @click="tab = 'collect'">
-        采集<span class="tab-n">{{ collectTime }}</span>
+        采集<span v-if="collectSchedActive" class="tab-n">{{ collectSchedTime }}</span>
       </button>
     </div>
 
@@ -58,37 +55,22 @@
 
     </div><!-- /page-top -->
 
-    <!-- 顶部指标：全部取自现有数据源，不新增字段 -->
-    <div class="stats">
-      <div class="x-stat">
-        <span class="x-stat-val">{{ jobs.filter(j => j.mode !== 'collect').length }}</span>
-        <span class="x-stat-label">闹钟总数</span>
-      </div>
-      <div class="x-stat ok">
-        <span class="x-stat-val">{{ jobs.filter(j => j.mode !== 'collect' && j.enabled).length }}</span>
-        <span class="x-stat-label">已开启</span>
-      </div>
-      <div class="x-stat accent">
-        <span class="x-stat-val">{{ groups.length }}</span>
-        <span class="x-stat-label">自动任务组</span>
-      </div>
-      <div class="x-stat" :class="{ warn: !collectSchedActive }">
-        <span class="x-stat-val">{{ collectSchedActive ? collectSchedTime : '未启用' }}</span>
-        <span class="x-stat-label">每日采集</span>
-      </div>
+    <!-- 旧版「闹钟」还在 schedule.json 里到点照跑（调度器两份都读），所以不能装作没看见：
+         说清有几个开着，一键并进自动任务（老条目停用不删，能回滚）。 -->
+    <div v-if="legacyAlarmCount && tab === 'auto'" class="x-tip warn legacy-tip">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>
+      <span>还有 {{ legacyAlarmCount }} 个旧版闹钟开着，到点照跑</span>
+      <button class="x-mini" :disabled="groupSaving" @click="migrateGroups">并入自动任务</button>
     </div>
 
-    <!-- 懒人设定：一个组 = 多平台 × 多任务，跑一次或循环跑，到点自己跑不用人守 -->
+    <!-- 自动任务：一个组 = 多平台 × 多任务，跑一次或循环跑，到点自己跑不用人守 -->
     <div class="x-card" v-show="tab === 'auto'">
       <div class="x-card-head">
         <span class="x-ic">
           <svg viewBox="0 0 24 24"><path d="M12 3v3" /><circle cx="12" cy="14" r="7" /><path d="M12 11v3l2 2" /></svg>
         </span>
-        <h2>懒人设定</h2>
-        <span class="x-hint">
-          {{ groups.length }} 个组 · 今天会跑 {{ groupsPreview.expandedCount }} 个任务
-          <template v-if="groups.length">· 一个组里可以同时放多个平台、多个任务</template>
-        </span>
+        <h2>自动任务</h2>
+        <span v-if="groups.length" class="x-hint">今天会跑 {{ groupsPreview.expandedCount }} 个任务</span>
         <span class="x-spacer"></span>
       </div>
 
@@ -551,17 +533,6 @@
       添加闹钟
     </button>
 
-    <!-- 说明默认收成一行：老板 2026-12-13「操作越精简越好」，三段教学文字白占一百多像素，一屏就看不完 -->
-    <div class="x-tip help-tip">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>
-      <span class="help-line">关开关 = 暂停 · 勾账号 = 自动发布 · 定时靠后台调度器，应用要开着</span>
-      <button class="x-mini help-toggle" @click="helpOpen = !helpOpen">{{ helpOpen ? '收起说明' : '详细说明' }}</button>
-      <div v-if="helpOpen" class="help-body">
-        <b>养号</b>：任何一行把模式切成「养号」，这一行的账号框就会变成「勾选要养的账号 + 随机时长」，可一次勾多个号按顺序养；切回发布模式会把原来的账号还回去。
-        <br /><b>批量生成+发布</b>：勾几个号就按顺序全做完（每个号：生成 → 自动发布），跑完自己结束；中间某个号失败只跳过它，不影响后面的号。
-        <br />出发前会先查登录态，账号掉登录会跳过这一轮并写日志。
-      </div>
-    </div>
   </div>
 </template>
 
@@ -785,8 +756,15 @@ const groupSaving = ref(false)
  * 白重存一次会突然弹一堆 error）。
  */
 const groupsDirty = ref(false)
-// 页底「详细说明」默认收起（只占一行）
-const helpOpen = ref(false)
+/**
+ * 后端记的历史组号水位（schedule-groups.json 的 maxGroupId）。
+ * 新建组的编号从这里往上发，删掉最大的组再建也不会复用旧号 ——
+ * 复用会被「今天已跑过一轮」的去重键当成同一件事，整批任务静默跳过（2026-12-23 23:26 事故）。
+ */
+const groupsMaxId = ref(0)
+// 旧版「闹钟」= schedule.json 里非采集、还开着的任务。页签已撤（它和自动任务是同一件事），
+// 但调度器照旧读 schedule.json，所以还开着的一个不落地提示并入，关着的不提。
+const legacyAlarmCount = computed(() => jobs.value.filter((j) => j.mode !== 'collect' && j.enabled === true).length)
 // 当前页签：默认「自动任务」（懒人设定），老板主要配的就是这块
 const tab = ref('auto')
 // 切页签把滚动条拉回顶部：滚动容器是 App.vue 的 .content（不是 .page），
@@ -898,7 +876,8 @@ function newGroup(id) {
 }
 
 function nextGroupId() {
-  return groups.value.reduce((m, g) => Math.max(m, Number(g.id) || 0), 0) + 1
+  const maxNow = groups.value.reduce((m, g) => Math.max(m, Number(g.id) || 0), 0)
+  return Math.max(maxNow, groupsMaxId.value) + 1
 }
 
 function addGroup() {
@@ -1033,7 +1012,7 @@ async function stopGroupNow(g) {
 
 function togglePause(g) {
   g.paused = !g.paused
-  sayGroup(g.paused ? `「${g.label || '这个组'}」已暂停（记得点「保存懒人设定」，当前这一轮不受影响）` : `「${g.label || '这个组'}」已恢复（记得保存）`, g.paused ? 'warn' : 'ok')
+  sayGroup(g.paused ? `「${g.label || '这个组'}」已暂停（记得点右上角「保存全部」，当前这一轮不受影响）` : `「${g.label || '这个组'}」已恢复（记得点右上角「保存全部」）`, g.paused ? 'warn' : 'ok')
 }
 
 /**
@@ -1050,8 +1029,9 @@ function cloneGroup(gi) {
     return
   }
   const copy = JSON.parse(JSON.stringify(src))
+  // 复制也算新建：从水位往上发号（原来取最小空号，会和当天已跑过的旧组撞号）
+  let id = nextGroupId()
   const used = new Set(groups.value.map((g) => Number(g && g.id) || 0))
-  let id = 1
   while (used.has(id) && id <= 999) id += 1
   copy.id = id
   copy.label = (src.label || '未命名') + ' 副本'
@@ -1065,6 +1045,7 @@ async function loadGroups() {
   const r = await window.xnowpost.getScheduleGroups()
   if (!r || r.ok === false) return
   groups.value = (r.groups || []).map(normalizeGroup)
+  groupsMaxId.value = Number(r.maxGroupId) || 0
   groupsPreview.value = {
     expandedCount: r.expandedCount || 0,
     expanded: r.expanded || [],
@@ -1123,7 +1104,7 @@ async function saveGroups() {
 
 async function migrateGroups() {
   if (!window.xnowpost || typeof window.xnowpost.migrateScheduleGroups !== 'function') return
-  const ok = window.confirm('把现在启用的老闹钟各包成一个组？老闹钟会**停用**但不会删除，随时能改回来。')
+  const ok = window.confirm('把现在开着的老闹钟各包成一个组？老闹钟会停用但不会删除，随时能改回来。')
   if (!ok) return
   groupSaving.value = true
   groupMsg.value = ''
@@ -2158,11 +2139,11 @@ async function save() {
             groups.value = (gr.groups || []).map(normalizeGroup)
             await loadGroups()
           } else {
-            saveError.value = [saveError.value, `懒人设定没保存：${(gr && gr.message) || '未知原因'}`].filter(Boolean).join('；')
+          saveError.value = [saveError.value, `自动任务没保存：${(gr && gr.message) || '未知原因'}`].filter(Boolean).join('；')
             saved.value = false
           }
         } catch (e) {
-          saveError.value = [saveError.value, `懒人设定没保存：${(e && e.message) || e}`].filter(Boolean).join('；')
+          saveError.value = [saveError.value, `自动任务没保存：${(e && e.message) || e}`].filter(Boolean).join('；')
           saved.value = false
         }
       }
@@ -2211,13 +2192,9 @@ async function save() {
 .page-top .x-tip { margin: 10px 0 0; }
 .page-gap { margin-top: 10px; }
 
-/* 顶部指标：4 个等宽带，窄窗口折成两行 */
-.stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin: 4px 0 14px;
-}
+/* 旧闹钟并入提示：按钮靠右，别跟正文挤在一起 */
+.legacy-tip { margin: 4px 0 14px; align-items: center; }
+.legacy-tip .x-mini { margin-left: auto; flex: none; }
 
 /* 页签上的数量徽章（页签本体用全局 .x-tabs / .x-tab） */
 .x-tab .tab-n {
@@ -2737,28 +2714,6 @@ async function save() {
   background: var(--brand-soft);
 }
 
-/* 说明块：一行 + 一个「详细说明」按钮；展开时正文换到下一行整行显示 */
-.help-tip {
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 14px;
-}
-.help-tip .help-line {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.help-tip .help-toggle { flex: none; }
-.help-tip .help-body {
-  flex: 1 0 100%;
-  margin-top: 6px;
-  line-height: 1.55;
-  white-space: normal;
-}
-
 /* ===== 懒人设定 ===== */
 /* 正在跑的那一轮：常驻在卡头下面，长任务跑起来后随时能停 */
 .lazy-runbar {
@@ -2929,7 +2884,6 @@ async function save() {
 
 /* ── 窄窗口（窗口可缩到 900×600） ── */
 @media (max-width: 1000px) {
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .collect-field,
   .oc-field { grid-template-columns: 104px minmax(0, 1fr); }
   .lazy-form .x-field { grid-template-columns: 64px minmax(0, 1fr); }

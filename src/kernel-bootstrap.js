@@ -540,7 +540,9 @@ export function buildHealthItems(options = {}) {
       detail: kernelOk
         ? `${base} 正常，${running.length} 个环境在跑`
         : text(k.error) || `${base} 没有响应`,
-      hint: kernelOk ? '' : '打开 FoxProfile 目录双击「启动 FoxProfile.bat」，或点本页的「启动内核」',
+      // 2026-12-24：原来这句让新用户去 FoxProfile 目录双击 .bat —— 装包版根本没有那个目录。
+      // 首屏只说一件事：点按钮。
+      hint: kernelOk ? '' : '点下面的按钮就能启动；还是起不来就重装一遍本软件',
     },
     {
       id: 'python',

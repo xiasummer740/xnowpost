@@ -54,7 +54,7 @@
         </ul>
         <div class="hc-actions">
           <button class="x-mini hi" :disabled="!!healthBusy" @click="startKernelNow">
-            {{ healthBusy === 'start' ? '正在启动内核…（最多 90 秒）' : '启动浏览器内核' }}
+            {{ healthBusy === 'start' ? '正在启动…（最多 90 秒）' : '点这里启动' }}
           </button>
           <span v-if="healthError" class="hc-err">{{ healthError }}</span>
         </div>
@@ -108,8 +108,16 @@
       </div>
     </div>
 
-    <!-- ===== 状态条（soft 底 + 状态点，不用实底大色块） ===== -->
-    <div class="x-tip status-strip" :class="{ warn: !store.status.configured || !!planStreakWorst }">
+    <!-- 冷启动那 30 秒：说清在启动，不报错、不给按钮，让用户知道在等什么 -->
+    <div v-if="warming && !store.status.configured" class="x-tip status-strip warm-strip">
+      <span class="spin"></span>
+      <span class="status-text">后台服务正在启动，首次约 30 秒…</span>
+    </div>
+
+    <!-- ===== 状态条（soft 底 + 状态点，不用实底大色块） =====
+         未配置时不显示：还没开始用，不报「还需要配置 API Key」这种红条；
+         Key 到左侧「配置 → AI 服务」里填，首页不再放引导卡。 -->
+    <div v-if="store.status.configured" class="x-tip status-strip" :class="{ warn: !!planStreakWorst }">
       <span class="x-dot" :class="statusTone"></span>
       <span class="status-text">{{ statusText }}</span>
       <span class="status-badges">
@@ -129,8 +137,9 @@
       </span>
     </div>
 
-    <!-- ===== 顶部指标：最多 4 个（数字大、标签小、间距一致） ===== -->
-    <div class="stats-row">
+    <!-- ===== 顶部指标：最多 4 个（数字大、标签小、间距一致） =====
+         未配置时全是 0，四个 0 摆在那儿只占地方、还让人以为程序坏了 → 配完才显示。 -->
+    <div v-if="store.status.configured" class="stats-row">
       <div class="x-stat accent">
         <span class="x-stat-val">{{ planUpcomingRows.length }}</span>
         <span class="x-stat-label">待执行任务</span>
@@ -146,40 +155,6 @@
       <div class="x-stat">
         <span class="x-stat-val">{{ pendingItems.length }}</span>
         <span class="x-stat-label">待发布内容</span>
-      </div>
-    </div>
-
-    <!-- 未配置引导 -->
-    <div v-if="!store.status.configured" class="x-card welcome-card">
-      <div class="x-card-head">
-        <span class="x-ic">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3.2 14.4 9l6.3.5-4.8 4.1 1.5 6.2L12 16.6 6.6 19.8l1.5-6.2L3.3 9.5 9.6 9z" />
-          </svg>
-        </span>
-        <h2>欢迎使用 XNOWPost</h2>
-        <span class="x-hint">还差一步就能开始生成</span>
-        <div class="x-spacer"></div>
-        <router-link to="/config" class="x-btn primary">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 12h14M13 6l6 6-6 6" />
-          </svg>
-          <span>去配置页填写</span>
-        </router-link>
-      </div>
-      <div class="x-card-body">
-        <div class="x-tip warn">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 7.5v5.5M12 16.5h.01" />
-          </svg>
-          <span>
-            需要先配置 API Key 才能开始生成内容：<br />
-            <b>DeepSeek</b> — AI 生成文案（注册送额度）<br />
-            <b>硅基流动</b> — AI 生成图片（注册送 14 元）<br />
-            <b>Telegram Bot</b> — 可选，推送到频道
-          </span>
-        </div>
       </div>
     </div>
 
@@ -523,7 +498,7 @@
       <div v-if="planHiddenUp > 0" class="plan-more">
         接下来还有 {{ planHiddenUp }} 条没显示（点右上「接下来全部」）
       </div>
-      <div v-else-if="!plan.done.length" class="plan-more">今天还没有跑过的记录。</div>
+      <div v-else-if="!plan.done.length" class="plan-more">今天还没有跑完的轮次（一批整批跑完才记一条，长跑的组任务期间不会出现在这里）。</div>
     </div>
 
     <!-- ===== 已完成任务（2026-11-01 用户要求：这块原来是「待发布内容」，换成跑完的轮次 + 逐号成败） ===== -->
@@ -591,7 +566,12 @@
                   class="x-tag danger streak-tag"
                   :title="(r.streak.reason || '最近几轮都没成') + (r.streak.at ? '（最后一轮 ' + r.streak.at + ' 结束）' : '') + (r.streak.enabled === false ? '｜该任务已停用，不会再自动跑' : '')"
                 >连续失败 {{ r.streak.count }} 轮{{ r.streak.enabled === false ? ' · 已停用' : '' }}</span></td>
-                <td class="c-acc">{{ runAccountsText(r) }}</td>
+                <!-- 平台标识（2026-12-24）：同一个组跑完，这张表三行只有 label，分不出哪行是
+                     TikTok / Instagram / YouTube；平台从 planned 的环境名前缀反推（run-platforms.js） -->
+                <td class="c-acc">{{ runAccountsText(r) }}<span
+                  v-if="r.platText"
+                  class="dim"
+                > · {{ r.platText }}</span></td>
                 <td class="c-state">
                   <span class="x-tag" :class="runTagClass(r)">{{ runTagText(r) }}</span>
                 </td>
@@ -758,6 +738,7 @@ import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue';
 import { buildPublishOpts, describePublishPlan, publishTargetLabel as targetLabelOf, publishTargetOptions } from '../lib/publish-request.js';
 import { mergePlannedAccounts } from '../../run-accounts.js';
 import { runLevelClass } from '../../run-level.js';
+import { runPlatformText } from '../../run-platforms.js';
 // 余额不足熔断：首页「批量生成」逐条开子进程，调度侧（scheduler.js:1300）的熔断跨不过来，
 // 2026-12-21 真机因此连吃 45 个 402。判定与提示文案都在 balance-guard.js（纯函数，有单测）。
 import { isBalanceFail, balanceStopHint } from '../lib/balance-guard.js';
@@ -873,7 +854,17 @@ async function refreshRunProgress() {
 const health = ref(null);
 const healthBusy = ref('');
 const healthError = ref('');
-const healthBad = computed(() => ((health.value && health.value.items) || []).filter((i) => !i.ok));
+// SK5 / 账号 这两条不算「环境坏了」—— 它们是还没开始用的正常状态；
+// 这里只留真故障（内核 / Python / ffmpeg / ffprobe / 配音）。
+const ONBOARD_HEALTH_IDS = ['sk5', 'accounts'];
+// 冷启动宽限：实测 B 机装完首启要 27 秒内核才就绪，这期间探测必然 fetch failed。
+// 首次那一眼就弹「内核坏了」会把新用户直接吓退 —— 宽限 35 秒，好了一起变绿，
+// 35 秒还没起才当故障说。
+const warming = ref(true);
+let warmTimer = null;
+const healthBad = computed(() => ((health.value && health.value.items) || [])
+  .filter((i) => !i.ok && !ONBOARD_HEALTH_IDS.includes(i.id))
+  .filter((i) => !(warming.value && i.id === 'kernel')));
 
 async function runHealth(retry = 0) {
   const api = window.xnowpost;
@@ -888,9 +879,12 @@ async function runHealth(retry = 0) {
     // 处理：只对「内核这一条红」自动重查，最多 3 次、间隔 3 秒（足够冷启动）。
     const items0 = (health.value && health.value.items) || [];
     const kernelRed = items0.some((i) => i.id === 'kernel' && !i.ok);
-    if (kernelRed && retry < 3) {
-      setTimeout(() => { if (!healthBusy.value) runHealth(retry + 1); }, 3000);
+    // 冷启动实测要 27 秒才就绪，原来 3 次 × 3 秒 = 9 秒根本不够，卡片会一直红着不动
+    if (kernelRed && retry < 6) {
+      setTimeout(() => { if (!healthBusy.value) runHealth(retry + 1); }, 5000);
     }
+    // 内核一就绪，冷启动宽限立刻结束（不用等满 35 秒）
+    if (!kernelRed) { warming.value = false; if (warmTimer) { clearTimeout(warmTimer); warmTimer = null; } }
   } catch (e) {
     health.value = {
       ok: false,
@@ -1184,7 +1178,7 @@ async function generate(mode) {
   // 2026-12-13（VM 实测）：没配 Key 时点「立即生成」，界面上零反馈 ——
   // 只往「日志」页写一行，而新用户不会去看日志。这里当场上红字。
   if (!store.status.configured) {
-    req.error = '还没配 API Key：先点右上「去配置页填写」，填 DeepSeek（出文案）和硅基流动（出图 + 封面）。';
+    req.error = '还没配 API Key：点左侧「配置」，在「AI 服务」里填 DeepSeek（写文案用）；硅基流动可选（出图 + 封面）。';
     store.addLog('warning', '⚠️ 还没配 API Key，生成不了');
     try { document.querySelector('.req-field')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { /* ignore */ }
     return;
@@ -1490,7 +1484,17 @@ async function loadRuns() {
       // dropped（预检判死的号）一并传进去 —— 它们画成「本轮跳过：原因」的灰牌，且不计入 missing
       runs.value = list.map((r) => {
         const { rows, missing, skipped, empty } = mergePlannedAccounts(r.accounts || [], r.planned || [], r.dropped || []);
-        return { ...r, chips: rows, missing, skipped, chipsEmpty: empty };
+        // 平台标识与 chip 一起预计算：模板里少调一次，也不会每次重渲染都重建一遍 Map。
+        // 只有逐号才成立的三种轮次（养号/批量/采集）才写平台：单号生成轮写「仅生成 · TikTok」是噪音
+        const perAccount = r.mode === 'warmup' || r.mode === 'batch' || r.mode === 'collect';
+        return {
+          ...r,
+          chips: rows,
+          missing,
+          skipped,
+          chipsEmpty: empty,
+          platText: perAccount ? runPlatformText(r.planned || [], r.accounts || []) : '',
+        };
       });
     }
   } catch (_) {
@@ -1682,6 +1686,8 @@ onMounted(async () => {
   refreshPlan();
   planTimer = setInterval(refreshPlan, 30000);
   runHealth();       // 首启体检：缺内核/缺 ffmpeg 首页就说，不等用户踩坑
+  // 冷启动宽限：35 秒内不把「内核还没起来」报成故障（见 healthBad）
+  warmTimer = setTimeout(() => { warming.value = false; warmTimer = null; }, 35000);
   // 轮次记录 30 秒刷一次：调度器跑完到写入记录最多差几十秒，用户切回首页就能看到
   loadRuns();
   runsTimer = setInterval(() => {
@@ -1755,6 +1761,7 @@ onUnmounted(() => {
   if (runProgressTimer) { clearInterval(runProgressTimer); runProgressTimer = null; }
   if (cleanupProgress) { cleanupProgress(); cleanupProgress = null; }
   if (cleanupStatusPush) { cleanupStatusPush(); cleanupStatusPush = null; }
+  if (warmTimer) { clearTimeout(warmTimer); warmTimer = null; }
   window.removeEventListener('paste', onPaste);
 });
 
@@ -1781,7 +1788,7 @@ window.addEventListener('paste', onPaste);
 .dashboard-page > .run-card { order: 3; }
 .dashboard-page > .status-strip { order: 4; }
 .dashboard-page > .stats-row { order: 5; }
-.dashboard-page > .welcome-card { order: 6; }
+.dashboard-page > .warm-strip { order: 3; }
 .dashboard-page > .gen-card { order: 7; }
 .dashboard-page > .preview-card { order: 8; }
 .dashboard-page > .plan-card { order: 9; }

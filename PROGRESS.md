@@ -1,54 +1,50 @@
-## 当前断点（2026-12-23 21:0x，1.13.159 任务表合并交付）
+## 铁律 · B 机必须纯净（2026-12-25 老板发火：又出现账号数据）
 
-**正在做**：老板 19:59 提问「发布一个任务，任务表显示 3 个」→ 已修完、打包 1.13.159、装 B 机并真机实拍。**等老板装到 A 机**（A 机只读，我装不了）。
+虚拟机 B（`G:\VM\Win11-B\Win11-B.vmx`）只装软件、只验界面 —— **绝不拷任何账号数据 / A 机数据进去**（12-24 拷过 runs/schedule-groups/camoufox，12-25 已被发现并全清）。
+- 复查：`pwsh -NoProfile -File .tmp\check-b-pure.ps1` → 期望 `纯净=true 违规项=0`（装机脚本自己写的 `xn-*.txt/.reg` 探针要 `deleteFileInGuest` 清掉再复查）。
+- 以后验界面先本地单测/离线脚本，必须真机点一次就用 B 机，验完删 `%APPDATA%\xnowpost`。
 
-**修的是什么**：首页「任务表」把一个组任务（通宵养号 1221 = TikTok 56 号 / Instagram 2 号 / YouTube 1 号）按「槽 × 任务」展开成 3 行同名；现只在首页展示层合并成 1 行（`59 个号 · TikTok 56 / Instagram 2 / YouTube 1 · 3/3 批`）。新增 `electron/lib/schedule-plan-group.js`（`mergeGroupRows` / `groupAccountsText`）；`main.js` 的 `schedule:plan` 多带 `group/platform/shownAccounts` 并在排序前调一次；`Dashboard.vue` 任务列 `groupTotal > 1` 显示 `· N/M 批`，账号列 title 放全名单。**调度器、去重键、轮次落盘、补跑队列一行没动**；`label` 没改。合并键 `组id|槽位|哪一天`（不含 time，错峰也合并）；行 `time` 保留第一批；running 行合并后倒计时归零。
+## 当前断点（2026-12-27 00:40，1.13.182 = 指纹时区跟随出口，**已发布 GitHub Release**）
 
-**证据（详见 `.tmp\vmA-watch\findings.md` 1.13.159 段）**：
+- **「虚拟机逻辑层也有问题吧」的答案：不是虚拟机**。B 机那张 ipip.la 截图是 **Edge 裸浏览器**（进程只有 `msedge`，无 camoufox/XNOWPost）；B 机系统 `China Standard Time` + `zh-CN`，Edge 照实上报；而 B 机靠 VMware NAT 走宿主的美国全局代理（B 机公网出口 `204.202.4.94` San Jose，与宿主完全相同）→「北京时间 + 美国 IP」必然扣 55 分。任何中文 Windows 直连美国 IP 打开都一样，与虚拟化无关。
+- **顺手查出 A 机真问题（59 个号逐端口 `curl --socks5-hostname` 实测，零失败）**：**19 个号（32%）时区与出口不符**，每号白扣 30 分 —— 17 个是「指纹写洛杉矶、出口在东岸/中部」（INS04 INS06 TK04 TK18 TK24 TK25 TK32 TK34 TK38 TK41 TK44 TK45 TK47 TK48 TK52 TK54 TK56），2 个是「指纹写纽约、出口已漂到洛杉矶」（TK07 TK09）。`locale` 59 个全 `en-US`，语言这一项全对。表：`.tmp\A机时区审计-1226.md`；原始 `.tmp\vmA-tz-all.txt`。
+- **跟掉登录的对应**：TK25 命中（出口 Washington / 指纹洛杉矶）；TK23 TK26 TK27 出口与指纹都是洛杉矶 → **一致**，掉登录另有原因，别全算在这条上。
+- **改法（已实现）**：新增 `src/collector/exit-geo.js`（内核 `/profiles/<env>/ip-check` 拿 `exit_ip` → ip-api batch 直返 `timezone`，30 分钟缓存，失败返回 null 绝不猜）；`env-defaults.js` 加 `exitGeo` / `correctByExit` / `locale===null`；`main.js` 建环境改用城市级时区、**每次 `envs:start` 启动前按出口校正并 `addLog('warning')` 留痕**（`ipCheckTimeout: 8000` 不让启动陪等）；`account-health.js` 时区判据从「大洲」升级到「城市」，查不到出口时区退回大洲。
+- **单测**：`tests 2129 / pass 2129 / fail 0 / suites 105`（基线 2111，+18 条 `tests/unit/exit-geo.test.js`；`c-audit-fixes.test.js` 的 C5 断言跟着改）。
+- **复审降级**：`summer2` → 429、`qiniu-plan` → 522，两次零产出 → 主会话自查 `.tmp\review-exit-geo.md`（A~F 六问；必改 2 条已修：纠正要写日志、ip-api 超时 8s→5s）。
+- **已发布** <https://github.com/xiasummer740/xnowpost/releases/tag/v1.13.182> —— 非草稿、非预发布、Latest；资产 `XNOWPost-Setup-1.13.182.exe` 239.2 MB + blockmap + `latest.yml`。`npm run package` exit 0（第一次 nsis 报 ERR_ELECTRON_BUILDER_CANNOT_EXECUTE，脚本自动重试第 2 次过）。界面截图 `output\202612270020-dev-182-main.png`（979×639，左上角 v1.13.182）。
+- **A 机出口 ASN 全测（59 个端口，1 条没回）**：AS2914 NTT America **51 个（86%）**、AS3257 GTT 5 个、AS7018 AT&T 2 个；`157.238.0.0/16` 里挤了 **14 个号**、`198.65.0.0/16` 9 个 —— 「一号一个 SK5」只保证隧道独立，不保证线路分散。表：`.tmp\A机出口ASN全测-1227.md`。
+- **未做**：没装机（A 机正在跑养号，老板说先不打扰）；**没动 A 机 `profiles.json`**（19 个号等下次各自启动时由软件自动改对）。P2 界面「指纹巡检」按钮未做；git 提交/tag 仍欠（`npm run release` 自检报 48 个未提交文件）。
+- **PROGRESS 瘦身（老板批准）**：12-25 两条旧断点 + 12-26 22:20 断点原文存 `PROGRESS-archive\archived-2026-12-25-slim-warmup.md`、`archived-2026-12-26-boot-guard.md`，正文压成一行/三行引用；文件 13959 B → 6865 B（48 行）。
 
-1. `node --test tests/unit/schedule-plan-group.test.js` → 12 / 12 / 0；`npm test` → **2009 / 105 / 0**（动前 1997 / 105 / 0）。
-2. `node scripts/package.mjs --no-publish` exit 0；`release\XNOWPost-Setup-1.13.159.exe` 250,837,975 B；asar `9D7219AC…E8F01`；B 机回读版本 1.13.159、哈希一致；旧 158 asar 备份 `.tmp\vmA-watch\pull\b-app-asar-1.13.158.bak`。
-3. B 机实拍 `.tmp\vmA-watch\pull\ab-159-plan2.png`（20:52）→ 任务表 **1 行**、表头「接下来 1 条」；与老板原图（附件 sha256:5ee62e0d…）核对是同一块「任务表」，不是「已完成任务」。
+## 上一条断点（2026-12-26 22:20，1.13.181 = 启动守卫误报修复）原文一字未删：`PROGRESS-archive\archived-2026-12-26-boot-guard.md`
+- 病根：`src/renderer/public/boot-guard.js` 8 秒硬判 + 全屏遮盖层无撤除路径 → B 机慢挂载（43~73 秒）时整屏红字盖死真界面。改轮询（8 秒起/1.5 秒一次/看 5 分钟）+ 有内容立刻撤遮盖 + 真白屏阈值 90 秒。单测 2111/2111/0。
+- B 机 1.13.181 实测：启动 73 秒挂载正常、`MOUNT EMPTY|BOOT ERROR` 计数 0。新登记未修：updater「当前版本」显示不一致、下载残留约 750 MB 不清理。
 
-**下一步**：① 老板把 1.13.159 装 A 机；② 发布 GitHub：三校 `release\latest.yml` 后 `gh release create v1.13.159 …`（不要 `--publish always`）；③ 复跑 `node --test tests/unit/schedule-plan-group.test.js`、`npm test`、`node .tmp\vmA-watch\verify-plan-merge.mjs`。
+## 上一条断点（2026-12-26 19:55，1.13.179 已发布 GitHub Release，A 机等老板自己更新）
 
-**登记未修（等老板定）**：合并行不再显示逐号名单（改悬停 title）、「3/3 批」偏术语；「已完成任务」区仍按轮次 3 行；复审遗留 done 行 `tookSec`/`finishedAt` 只取第一批。**沿用**：`npm run dev` 起不来（`electron/main.js:12338`）；`Config.vue:1306`；1.13.156+ 未发 GitHub；B 机残留安装器 pid 10316。**vmrun 坑**：`copyFileFromGuestToHost` host 目标要绝对路径；起 exe 用 `cmd /c start ""`；B 机滚屏见 `.tmp\vmA-watch\scroll-down8.ps1`。
-## 2026-12-22 当天摘要（14 条；原文 `PROGRESS-archive\archived-2026-12-22.md`，45,519 B）
-> 账目：当天共 13 个 `###` 节 / 410 行；21:00 那节（154 行）含「装治本」和「内核 A′」两块，拆成第 1、2 条；末尾另加 00:05 那节 = **14 条**。
+- **已发布** <https://github.com/xiasummer740/xnowpost/releases/tag/v1.13.179> —— Latest、非草稿；资产 `XNOWPost-Setup-1.13.179.exe` 250,857,180 B + blockmap + latest.yml（version 1.13.179，releaseDate 2026-12-26T11:50:39Z）。`npm run package` 退出码 0（verify → verify-no-secrets → nsis → 上传）。
+- 内容：`scripts/tk-warmup.mjs` 的 `ensurePlaying` 改成每条视频 14,000ms 预算（原固定 3 次只等 4.5 秒）；本次另修 3 行缩进（无功能影响）。`npm test` 2102/2102/0（105 suites，基线 2102）；界面截图 `output\20261226114-dev-179-main.png`（左上角 1.13.179）。
+- 复审：子代理 4 次派单全被通道 429/522 挡下 → 主会话自查降级报告 `.tmp\review-179-release.md`（结论：可发布；建议级 1 条 = 连续白屏时 6×14 秒止损偏长，下版可动态缩短预算）。
+- **未做**：git 提交与 tag（`npm run release` 这半件在 178 时就欠着，本次也没补）；A 机更新由老板自己来；A 机 vmnat 假活自愈脚本仍没装（今天复发 2 次，重启即愈）。
+- A 机 12-25/26 全天账：47 条「没能播放」、4 个号掉登录（TK23/25/26/27）、4 个闹钟全 disabled；总结在 `.tmp\A机问题总结-20261226.md`，盯梢记录 `.tmp\watch-log.md`。
 
-1. **21:00 装治本/AI去写死/配置UX 打成 1.13.155 并装机** —— 内核重复拉起根因是 `main.js:13266` 与 `:13268` 同 tick 各起一次、`startFoxProfileWatchdog()` 顶层从未被调用；`npm test` 1975/1975/0，exe 250,828,607 B，B 上 `pythonw.exe` 4→1。
-2. **内核 A′ 落地：venv 不可重定位 → embeddable Python 自足** —— venv 不可重定位（改 home 后退出码 103），换 embeddable Python 3.11.9 自足（退出码 0）；`build/kernel` 304.4 MB，安装包 239.2 MB，`npm test` 1969/1969/0。
-3. **18:00 四条「未验证」逐条验证** —— 无系统 Python 能跑、edge-tts 判没装均成立；NSIS `/S` 卡死根因是起安装器的方式，换 `-interactive`+`cmd`+`start` 后约 9 分钟装完，版本 +1 到 1.13.153。
-4. **18:38 发布 v1.13.153** —— 手工 `gh release create` 绕开 `--publish always`，`EXIT=0 elapsed=101s`；exe 250825392 B 三校全 true，`Range: bytes=0-1023` 得 206 且 magic `MZ`，旧 latest.yml 仍 354 B。
-5. **19:00 自动任务 vs 闹钟只读分析** —— 两条闹钟是出厂模板（`src/scheduler.js:107-110`）+ 重装不清数据目录；组在 `:1955-1967` 展开成普通 job，不是两套执行链；全文落 `docs/schedule-alarm-analysis.md`。
-6. **19:30 A 方案第一批落地** —— 删 `DEFAULT_JOBS` 改 `const SEED_JOBS = []`，`npm test` 1975/1975/0；复审另抓到 `Schedule.vue` `load()` 里的 `resetDefaults()` 自造两条示例，已删到全项目 0 处。
-7. **20:10 远程清 B 旧模板** —— 先 taskkill 再写 `[]`，回读 `SIZE=4`、xnowpost 进程 0；`vmrun` 在 `F:\VMware\vmrun.exe`；bat 必须纯 ASCII+CRLF，中文注释被 GBK 吞掉下一行（第二次踩）。
-8. **19:35 真机复现旧包把种子造回来** —— 磁盘 4 B `[]` 而界面「闹钟 2」；点「保存全部」后 4 B→386 B 落下 `08:30 batch`/`02:00 warmup`，真凶是 `resetDefaults()` 非 `DEFAULT_JOBS`，清文件治不了。
-9. **19:45 打 1.13.154 并发 GitHub** —— `ELECTRON_BUILDER_CACHE` 指空目录逼重建 winCodeSign 撞符号链接特权，PACKAGE_EXIT=1，删掉该变量后 0；exe 250,825,877 B，`GH_EXIT=0 elapsed=98.4s`。
-10. **20:11 B 装 1.13.154 终验** —— 卡住是弹窗 `Failed to uninstall old application files`，先跑旧卸载器再装 2 分钟成功；同配置下 153 显示闹钟 2、保存后 386 B，154 显示 0、磁盘 `[]` 2 B 不变。
-11. **11:00 删 B 上 51 条空壳环境、内核分发改 A'** —— `profiles.json` 是顶层键对象非数组，写 `{}` 后 7 B、API 200 `{"profiles":[],"total":0}`；A 字面 ≈5.4 GB 撞 GitHub 2 GiB 上限故改 A'。
-12. **00:40 发 1.13.152 并端到端验通自动更新** —— exe 160,471,260 B，B 上 CDP 调 `checkUpdate`/`installUpdate` 零点击从 151 更到 152，240 秒下齐，`spawn node ENOENT` 0 次，测试 1966/1966/0。
-13. **00:1x 装机不再丢 node** —— 根因 `findNodeExe()`（`main.js:348-360`、`scheduler.js:90-104`）优先找安装目录 `node.exe` 而包里从来没有；改 `extraFiles` 内置 92279112 B，包 153 MB，ENOENT=0。
-14. **00:05 通宵养号抓到 P0 当场修** —— `scripts/tk-warmup.mjs:1112` 引用 try 块内 `const` 抛 `ReferenceError: loginBlocked is not defined`，TK01 连炸 2 次各烧 11 分钟；提到 897-902 后热替换 69445 B 重启。
+## 上一条断点（2026-12-25 20:35，A 机瘦身 + B 机挂起 + 养号守门单测）原文一字未删：`PROGRESS-archive\archived-2026-12-25-slim-warmup.md`
 
-## 长期有效的纪律（结论留这，原文在 archive；`ap` = `PROGRESS-archive\archived-pre-2026-12-22.md`）
+## 上一条断点（2026-12-25 17:20，在线升级装不上三处盲区 → 1.13.178）原文一字未删：`PROGRESS-archive\archived-2026-12-25-1.13.178-updater.md`
 
-1. **本机只放源码**：凡「软件」「生产机」「真实测试」「跑一下看效果」→ 去虚拟机 `D:\VM\Win11\Windows11.vmx`；改完要实测就得装机到 VM 上跑（`ap:4171`、`ap:2854`）。
-2. **asar 与 `app.asar.unpacked\src` 必须同版本一起换**（逐文件挑 → ENOENT）；判据：`npx @electron/asar list app.asar` 的 `\src\*.js` 文件名集合 ⊆ guest `unpacked\src`（`ap:2727`、`ap:2530`）。
-3. **养号在跑时不要停 xnowpost 主进程**（`127.0.0.1:8000` 一没，每号白烧 6 分钟）；要装机先停养号（`ap:19`）。
-4. **装机三件事**：先杀进程（否则 exe/asar 被占用，`robocopy` 跳过却像装好了）；asar 里搜不到源码 ≠ 没打进去 —— `src\*` 在 `app.asar.unpacked`（可热替换）、`electron\main.js` 在 asar 内；`asar extract-file` 只写到 cwd（`ap:4166`、`ap:4165`、`ap:4886`、`ap:3180`）。
-5. **发布走 draft 窗**：`gh release create --draft --target master` → 核资产字节 == 本地 → `gh release edit --draft=false`；`latest.yml` 与 exe 必须同批产物（`ap:3711-3722`）。
-6. **VM 里拉 GUI**：`vmrun ... -noWait -interactive -activeWindow`，`-interactive` 必须落在 vmx 路径之后、程序路径之前；`captureScreen` 带 `-gu/-gp`（`ap:52`、`ap:852`）。
-7. **打包前要有 120 分钟内、≥800×500 的界面截图**，`verify-delivery` 硬卡（`ap:4164`）。
+---
 
-> 判据可复跑：`Select-String PROGRESS-archive\*.md -Pattern '铁律|口径|下次照'` 命中 83 行，逐条判定后只有这 7 条是跨轮规则，其余为当轮业务口径或已被后续版本取代。
+## 早前断点（已归档，原文一字未删）
 
-## 历史原文在哪（每天一节，倒序；用 `Select-String` 查关键词）
+- `PROGRESS-archive\archived-2026-12-25-breakpoints.md`：1.13.174 任务设定页收口 / 172 首页引导下线 / 171-170 首屏精简与内核冷启动宽限 / 169 单实例自愈事故回放 / 166-160 摘要。
+- `PROGRESS-archive\archived-2026-12-24-breakpoints.md`、`archived-2026-12-22.md`：更早原文。
 
-| 日期范围 | 文件 | 字节 |
-|---|---|---|
-| 2026-12-22（13 节 / 410 行，含末尾 00:05 那节） | `PROGRESS-archive\archived-2026-12-22.md` | 45,519 |
-| 2026-12-21 及以前（106 节 / 5,229 行） | `PROGRESS-archive\archived-pre-2026-12-22.md` | 607,896 |
-| 更早的归档 | `archived-2026-12-08.md` / `archived-2026-12-04.md` / `2026-12-02-审查修复明细.md` | 192,999 / 28,300 / 14,119 |
+## 长期坑清单（跨版本有效，别重踩）
 
-- 查法：`Select-String -Path PROGRESS-archive\*.md -Pattern '关键词'`，取 `LineNumber` 再 `Get-Content -TotalCount` 看整节。本文件只放「断点 + 当天摘要 + 纪律」；一天以上的搬 archive 并在此加一条摘要，收工替换第 1 节、不叠加。
+1. 离线打包用 `node scripts/package.mjs --no-publish`；`npm run package` 会按 `electron-builder.yml` 的 publish 段自动建 GitHub release 并上传。
+2. B 机静默装 239 MB 包，等 240 秒会误报 `exe=False`（还在解压），`.tmp\vm-upgrade-171.ps1` 等 420 秒。
+3. `vmrun` 全局参数 `-T ws -gu -gp` 必须在子命令前；`Start-Process -ArgumentList` 传数组会毁掉短旗标，要 `-join ' '` 拼成一个字符串；变量名不能用 `$Args`（保留自动变量）。
+4. guest 端 `mouse_event` 的 `dwData` 必须声明成 `int`；点击前要 `ShowWindow` + `SetForegroundWindow`。
+5. `runProgramInGuest -File <ps1>` 偶发整段不执行（无输出无报错），可靠做法是 `-EncodedCommand <base64(UTF-16LE)>` 或写文件后拉回结果。
+6. 本机起 Electron 必须清 `ELECTRON_RUN_AS_NODE=1`，否则以 node 模式跑、报 `requestSingleInstanceLock` undefined 秒退。

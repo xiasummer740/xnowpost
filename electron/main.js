@@ -5,10 +5,11 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import { spawn, spawnSync } from 'child_process';
 import { initUpdater, downloadUpdate, quitAndInstall, checkForUpdates } from './updater.js';
+import { pickKernelPids } from '../src/updater-kernel.js';
 import { allocateAccountEnvs } from '../src/account-env.js';
 import { archiveAccount, checkArchive, checkArchiveBatch, removeArchiveAt, readArchive } from '../src/account-archive.js';
 // 懒人设定（任务组）：多平台 × 多任务 × 执行策略，调度器读同一个文件展开成普通闹钟
-import { expandGroups, describeGroup, validateGroup, migrateLegacyJobs } from '../src/lazy-groups.js';
+import { expandGroups, describeGroup, validateGroup, migrateLegacyJobs, assignGroupIds, groupIdFloor } from '../src/lazy-groups.js';
 import { buildDuplicateMap } from '../src/dup-account.js';
 import { pruneAccountFromJobs, findGhostAccounts, namesByPlatform } from '../src/schedule-accounts.js';
 import { parseAccountText } from '../src/import-parse.js';
@@ -54,6 +55,8 @@ import { STRATEGY_DEFAULTS } from '../src/engine/strategy.js';
 import { readProfileOverride, DEFAULT_BRAND, DEFAULT_FALLBACK_TITLE } from '../src/market-override.js';
 // 自定义市场（2026-12-22）：markets.json 只由主进程写，界面走 IPC 提交整份列表。
 import { marketOptions, saveCustomMarkets, readCustomMarkets } from '../src/market-registry.js';
+// 单实例锁判定（2026-12-24 虚拟机 B「双击没反应」）：服务会话不可见实例不占锁 + Console 双击自动接管
+import { parseTasklistCsv, decideSingleInstance, hiddenHolders, shouldEscalate } from '../src/single-instance.js';
 import {
   readAllPromptStates,
   readPromptState,
@@ -144,6 +147,8 @@ import { proxyUrl, localRelayPort } from '../src/collector/proxy-ports.js';
 import { listFoxProfiles, ensureFoxProfile } from '../src/collector/foxprofile.js';
 import { applyUniformScreen, userScreen } from '../src/collector/uniform-screen.js';
 import { applyEnvDefaults } from '../src/collector/env-defaults.js';
+// 出口实测地理（含 ip-api 直返的 timezone）—— 2026-12-26：国家级时区不够用，见 exit-geo.js 文件头
+import { resolveExitGeo, lookupGeoByIps } from '../src/collector/exit-geo.js';
 // 出口地区 → 时区/语言（2026-12-01 审查 P0-8：时区必须跟出口 IP 一个地区）
 import { geoForCountry } from '../src/collector/geo-defaults.js';
 // 内置代理内核（xray）：小白只需要粘一条 vless:// 链接，端口/内核全托给这一层
@@ -1190,6 +1195,33 @@ function execFileP(cmd, args) {
       resolve('');
     }
   });
+}
+
+/**
+ * 安装更新前结束「占着安装目录的内核进程」（2026-12-25 A 机 166 升级失败的真凶）。
+ *
+ * 内核 XNOWPostCore.exe 是 detached 起的长驻进程，占着 resources\kernel\python\ 里的
+ * python.exe 与 dll；NSIS 静默安装覆盖不了被锁的文件就整包回滚，界面上一个字都不显示，
+ * 用户只看到「退出后重启还是老版本」。只杀「可执行文件路径在安装目录内」的进程，
+ * 用户别处装的 python（跑脚本、别的工具）一律不碰 —— 杀错比装不上更糟。
+ */
+async function killKernelForUpdate() {
+  const installDir = path.dirname(process.execPath);
+  const killed = [];
+  for (const name of ['XNOWPostCore.exe', 'pythonw.exe', 'python.exe']) {
+    const out = await execFileP('powershell', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process -Filter "Name='${name}'" | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`,
+    ]);
+    for (const pid of pickKernelPids(out, installDir)) {
+      try {
+        process.kill(pid);
+        killed.push(pid);
+        addLog('info', `⬆️ 已结束内核进程 ${name} pid=${pid}（不结束它，安装器覆盖不了 resources\\kernel 里的文件）`);
+      } catch (_) { /* 已经退了 */ }
+    }
+  }
+  return killed;
 }
 
 /**
@@ -3346,17 +3378,39 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
    */
   const groupsFile = () => path.join(DATA_DIR, 'config', 'schedule-groups.json');
 
+  /**
+   * 读坏了先把原件留一份，并从原文里尽量捞回编号水位。
+   * 为什么（2026-12-24 复审 P1）：读失败原来直接返回空库，接着一次「保存」就把
+   * 30 个组的文件覆盖成空，什么都不剩；捞回水位还能防止新组复用当天已跑过的旧号。
+   */
+  const backupBrokenGroups = (why) => {
+    try {
+      const f = groupsFile();
+      if (!fs.existsSync(f)) return 0;
+      const dst = `${f}.corrupt-${Date.now()}`;
+      fs.copyFileSync(f, dst);
+      addLog('warning', `懒人设定配置${why}，原件已备份到 ${path.basename(dst)}`);
+      const text = fs.readFileSync(f, 'utf-8');
+      const nums = String(text).match(/"id"\s*:\s*(\d+)/g) || [];
+      return nums.reduce((m, s) => Math.max(m, Number((s.match(/(\d+)$/) || [])[1]) || 0), 0);
+    } catch (_) {
+      return 0;
+    }
+  };
+
   const readGroupsDb = () => {
     try {
-      if (!fs.existsSync(groupsFile())) return { v: 1, groups: [] };
+      if (!fs.existsSync(groupsFile())) return { v: 1, groups: [], maxGroupId: 0 };
       const raw = fs.readJsonSync(groupsFile());
-      if (Array.isArray(raw)) return { v: 1, groups: raw };
-      if (raw && Array.isArray(raw.groups)) return { v: 1, groups: raw.groups };
+      if (Array.isArray(raw)) return { v: 1, groups: raw, maxGroupId: 0 };
+      if (raw && Array.isArray(raw.groups)) return { v: 1, groups: raw.groups, maxGroupId: Number(raw.maxGroupId) || 0 };
+      const salvaged = backupBrokenGroups('格式不对（要 {"groups":[ ... ]}）');
       addLog('warning', '懒人设定配置格式不对（要 {"groups":[ ... ]}），按空处理但**不覆盖文件**');
-      return { v: 1, groups: [] };
+      return { v: 1, groups: [], maxGroupId: salvaged };
     } catch (e) {
+      const salvaged = backupBrokenGroups('读取失败');
       addLog('error', `懒人设定配置读取失败: ${e.message}`);
-      return { v: 1, groups: [] };
+      return { v: 1, groups: [], maxGroupId: salvaged };
     }
   };
 
@@ -3378,11 +3432,13 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
     } catch (e) {
       warnings = [`展开失败：${e.message}`];
     }
-    return {
-      ok: true,
-      v: db.v || 1,
-      groups,
-      summary: groups.map((g) => describeGroup(g)),
+      return {
+        ok: true,
+        v: db.v || 1,
+        groups,
+        // 历史水位：新建组发号从它往上走，删组不回落（防止新组复用旧编号被「今天已跑过」误挡）
+        maxGroupId: Number(db.maxGroupId) || 0,
+        summary: groups.map((g) => describeGroup(g)),
       /** 展开后今天实际会跑几条（界面拿它显示「这条组今天一共 X 趟」） */
       expandedCount: expanded.length,
       expanded: expanded.map((j) => ({ id: j.id, time: j.time, mode: j.mode, platform: j.platform, label: j.label, slotTime: j._group.slotTime, slotIdx: j._group.slotIdx })),
@@ -3543,28 +3599,25 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
         return { ok: false, message: errors.join('\n'), errors };
       }
 
-      // id 分配：保持用户原来的 id（调度去重键依赖它），缺的/撞的/越界的补成最小可用正整数
-      const used = new Set();
-      const fixed = [];
-      const idChanges = [];
-      incoming.forEach((g) => {
-        const wanted = Math.round(Number(g && g.id) || 0);
-        let id = wanted;
-        if (id <= 0 || id > 999 || used.has(id)) {
-          id = 1;
-          while (used.has(id) && id <= 999) id += 1;
-        }
-        used.add(id);
-        if (wanted !== id) idChanges.push({ from: wanted, to: id, label: (g && g.label) || '' });
-        fixed.push({ ...sanitize(g), id });
-      });
-      if (used.size && Math.max(...used) > 999) {
+      // id 分配：保持用户原来的 id（调度去重键依赖它），缺的/撞的/越界的从**水位往上**重新发号
+      // （2026-12-24：原来从 1 起找最小空号，删组重建会复用旧编号 → 去重键撞当天已跑过的旧组 → 整批被跳过）
+      const prevDb = readGroupsDb();
+      // 水位取「上次记下的水位」和「旧文件里现有编号」的大者 —— 删掉最后一组再保存，水位也不回落
+      const floor = groupIdFloor(prevDb);
+      const allocated = assignGroupIds(incoming.map(sanitize), floor);
+      const fixed = allocated.groups;
+      const idChanges = allocated.idChanges;
+      const maxGroupId = allocated.maxGroupId;
+      if (allocated.overflow) {
+        return { ok: false, message: '组的编号已经用到 999（手改过配置？），再建新组会复用旧编号、被「今天已跑过」误挡。请先改成小一点的 maxGroupId 再保存' };
+      }
+      if (fixed.length && Math.max(...fixed.map((g) => g.id)) > 999) {
         return { ok: false, message: '组的编号最多到 999（超了会和调度去重键打架），请删掉一些组' };
       }
 
       const file = groupsFile();
       fs.ensureDirSync(path.dirname(file));
-      writeJsonAtomicSync(file, { v: 1, groups: fixed, updatedAt: new Date().toISOString() }, 2);
+      writeJsonAtomicSync(file, { v: 1, groups: fixed, maxGroupId, updatedAt: new Date().toISOString() }, 2);
       if (idChanges.length) {
         addLog('warning', `⚠️ 有 ${idChanges.length} 个组换了编号（重复/越界），已自动改成不撞的：${idChanges.map((c) => `${c.label || '未命名'} ${c.from}→${c.to}`).join('、')}`);
       }
@@ -3573,6 +3626,7 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
       return {
         ok: true,
         groups: fixed,
+        maxGroupId,
         warnings: warns,
         idChanges,
         expandedCount: expandGroups(fixed, { day: new Date().toLocaleDateString('sv-SE') }).jobs.length,
@@ -3592,14 +3646,18 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
       const legacy = fs.existsSync(file) ? fs.readJsonSync(file) : [];
       if (!Array.isArray(legacy) || !legacy.length) return { ok: false, message: '没有老闹钟可迁' };
       const db = readGroupsDb();
-      const startId = (db.groups || []).reduce((m, g) => Math.max(m, Number(g.id) || 0), 0) + 1;
+      const startId = Math.max(
+        Number(db.maxGroupId) || 0,
+        (db.groups || []).reduce((m, g) => Math.max(m, Number(g.id) || 0), 0),
+      ) + 1;
       const { groups, leftOver } = migrateLegacyJobs(legacy.filter((j) => j && j.enabled), startId);
       if (!groups.length) return { ok: false, message: '没有能迁的老闹钟（缺时间或任务类型不认识）' };
 
       const merged = (db.groups || []).concat(groups);
       const gfile = groupsFile();
       fs.ensureDirSync(path.dirname(gfile));
-      writeJsonAtomicSync(gfile, { v: 1, groups: merged, updatedAt: new Date().toISOString() }, 2);
+      const mergedMax = merged.reduce((m, g) => Math.max(m, Number(g.id) || 0), 0);
+      writeJsonAtomicSync(gfile, { v: 1, groups: merged, maxGroupId: mergedMax, updatedAt: new Date().toISOString() }, 2);
 
       // 老闹钟只置停用，不删、不改时间——回滚只要把它们重新启用
       const migratedIds = new Set(groups.map((g) => g._from && g._from.legacyId));
@@ -6645,6 +6703,19 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
             };
           } catch (e) { ipByEnv[p.name] = { country: '', ip: '', ipType: '', error: String(e?.message || e) }; }
         }
+        /**
+         * 2026-12-26：顺手查一次每个出口 IP 的**真实时区**（ip-api batch，一次请求查全部）。
+         * 体检要拿它跟 profile 的 timezone 对比 —— 旧判据只比「大洲」，
+         * 洛杉矶配纽约同属 americas，于是永远判「没问题」（TK07/TK09 现场就这么漏掉的）。
+         */
+        try {
+          const ips = Object.values(ipByEnv).map((v) => v.ip).filter(Boolean);
+          const geoMap = await lookupGeoByIps(ips, { axios, timeout: 8000 });
+          for (const k of Object.keys(ipByEnv)) {
+            const g = geoMap.get(ipByEnv[k].ip);
+            if (g && g.timezone) ipByEnv[k].exitTimezone = g.timezone;
+          }
+        } catch (_) { /* 查不到就不判这一条，不影响体检其余部分 */ }
         healthCache.at = Date.now();
         healthCache.ipByEnv = ipByEnv;
       }
@@ -6679,6 +6750,8 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
           ipKey: ipInfo.ip || env,
           ipType: ipInfo.ipType || '',
           ipError: ipInfo.error || '',
+          /** 出口 IP 的真实时区（ip-api 直返）；体检用它做城市级比对 */
+          exitTimezone: ipInfo.exitTimezone || '',
           locale: String(p.locale || ''),
           timezone: String(p.timezone || ''),
           sameIpCount: 0,                              // 下面统一算
@@ -8892,8 +8965,12 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
         base: foxBase(),
         axios,
         // 2026-12-01 审查 P0-8：允许调用方按出口地区覆盖这两项
-        locale: opts.locale || uiLocale(),
+        // 2026-12-26：`opts.locale === null` 表示「这次完全不碰语言」（启动前只校准时区时用）
+        locale: opts.locale === null ? null : (opts.locale || uiLocale()),
         timezone: opts.timezone || '',
+        // 出口实测地理：时区按它走，压过写死的 America/Los_Angeles
+        exitGeo: opts.exitGeo || null,
+        correctByExit: opts.correctByExit === true,
         applyScreen: applyUniformScreen,
       });
     } catch (_) {
@@ -9046,19 +9123,41 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
      * 历史：2026-11-13 用户曾要求界面中文，2026-12-02 为隔离一致性改成跟出口走。
      */
     let geo = null;
+    /** 2026-12-26：出口的**城市级**地理（含 ip-api 直返的真实 timezone）。国家级只做兜底。 */
+    let exitGeo = null;
     try {
       const ipc = await foxReq({ url: `/profiles/${encodeURIComponent(name)}/ip-check`, timeout: 25000 });
       geo = geoForCountry(ipc.data?.country);
-      if (geo) {
+      /**
+       * 2026-12-26 补城市级：`geoForCountry('US')` 只会给 `America/New_York`，
+       * 于是洛杉矶的号被写成纽约（TK07/TK09 现场，节点 IP 一漂就矛盾）。
+       * 这里用出口 IP 直连 ip-api 拿 `timezone` 字段，查不到才退回国家级。
+       */
+      exitGeo = await resolveExitGeo(name, {
+        base: foxBase(),
+        axios: (await import('axios')).default,
+        ipCheckData: ipc.data,
+      }).catch(() => null);
+      const exitTz = String(exitGeo?.timezone || '').trim();
+      const fallbackTz = String(geo?.timezone || '').trim();
+      if (exitTz || fallbackTz) {
+        const countryCode = String(exitGeo?.countryCode || ipc.data?.country || '').toUpperCase();
+        const countryGeo = geoForCountry(countryCode);
         // 用户手填的时区 / 语言是明确意图，出口校准只补他没填的那一项（2026-12-17 C5 复审 P0）
-        const wantLocale = locale || (loadConfig().geoMatchLocale === true ? geo.locale : '');
-        const fixed = await applyEnvDefaultsHere(name, { timezone: timezone || geo.timezone, locale: wantLocale });
+        const wantLocale = locale || (loadConfig().geoMatchLocale === true ? (countryGeo?.locale || '') : '');
+        const fixed = await applyEnvDefaultsHere(name, {
+          timezone: timezone || exitTz || fallbackTz,
+          locale: wantLocale,
+          exitGeo,
+          correctByExit: !timezone,
+        });
         defaults = { ...defaults, ...(fixed || {}) };
         addLog(
           'info',
-          `🌍 ${name} 出口在 ${geo.country} → 时区设成 ${timezone || geo.timezone}`
+          `🌍 ${name} 出口在 ${countryCode || '??'}${exitGeo?.city ? ` / ${exitGeo.city}` : ''}`
+            + ` → 时区设成 ${timezone || exitTz || fallbackTz}`
             + `${timezone ? '（你填的，没改）' : ''}`
-            + `${wantLocale ? ` / 语言 ${wantLocale}${locale ? '（你填的，没改）' : ''}` : '（语言保持中文；想跟着出口改就在配置里开 geoMatchLocale）'}`,
+            + `${wantLocale ? ` / 语言 ${wantLocale}${locale ? '（你填的，没改）' : ''}` : '（语言保持原样；想跟着出口改就在配置里开 geoMatchLocale）'}`,
         );
       }
     } catch (_) { /* 出口查不到就保持默认，不拦创建 */ }
@@ -9176,7 +9275,42 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
       // 启动前统一窗口尺寸（同上：Camoufox 会重写 fingerprint，不补一次就会变成 1920×1032）
       // 启动前把「窗口尺寸 + 界面语言」都设好（新建环境时已设过，这里复核防被改）
       // 启动前把「窗口尺寸 + 界面语言」都设好；只补空值，已有值（用户手填的时区/语言）不动
-      try { await applyEnvDefaultsHere(name, { onlyIfEmpty: true }); } catch (_) { /* 不拦启动 */ }
+      /**
+       * 2026-12-26：启动前**按真实出口复核时区**。
+       * 原来这里只有 `onlyIfEmpty: true` —— 只补空值、从不校验。于是节点 IP 一漂
+       * （NTT 池轮换把 TK07/TK09 从弗吉尼亚挪到洛杉矶），指纹还停在东岸时区，
+       * ipip.la 那种检测一眼看出「时区与出口不一致」，直接扣 30 分并被风控标记。
+       * 现在每次启动前探一次出口，对不上就改（correctByExit）；探不到就退回旧行为，
+       * 探针本身失败绝不拦着启动。
+       */
+      let preExit = null;
+      try {
+        preExit = await resolveExitGeo(name, {
+          base: foxBase(),
+          axios: (await import('axios')).default,
+          // 代理不通时 ip-check 会干等到超时，这里只给 8 秒，别让「启动浏览器」陪着等 25 秒
+          ipCheckTimeout: 8000,
+        });
+      } catch (_) { preExit = null; }
+      try {
+        const applied = await applyEnvDefaultsHere(name, preExit?.timezone
+          ? {
+            exitGeo: preExit,
+            correctByExit: true,
+            // 语言只在显式开了 geoMatchLocale 时才跟出口走，否则这次完全不碰 locale
+            locale: loadConfig().geoMatchLocale === true
+              ? (geoForCountry(preExit.countryCode)?.locale || null)
+              : null,
+          }
+          : { onlyIfEmpty: true });
+        /**
+         * 改了就**必须留痕**：这条路径会覆盖 profile 上已有的时区（判断是"节点换了 IP、
+         * 旧值过期"），如果不写日志，用户会觉得"我明明填过，怎么自己变了"。
+         */
+        if (applied && Array.isArray(applied.changed) && applied.changed.length) {
+          addLog('warning', `🌍 ${name} 按出口校正指纹：${applied.changed.join('；')}`);
+        }
+      } catch (_) { /* 不拦启动 */ }
       const res = await foxReq({
         method: 'POST',
         url: `/browser/${encodeURIComponent(name)}/launch?wait=true&focus=true`,
@@ -12079,18 +12213,11 @@ const importLogFile = () => path.join(DATA_DIR, 'data', 'account-imports.jsonl')
   startDailyReportPush();
 
   // === 自动更新 ===
-  ipcMain.handle('update:check', () => {
-    checkForUpdates();
-    return { ok: true };
-  });
-  ipcMain.handle('update:download', () => {
-    downloadUpdate();
-    return { ok: true };
-  });
-  ipcMain.handle('update:install', () => {
-    quitAndInstall();
-    return { ok: true };
-  });
+  ipcMain.handle('update:check', () => checkForUpdates());
+  ipcMain.handle('update:download', () => downloadUpdate());
+  // 安装要先把内核进程结束掉再拉安装器（约 2 秒），必须 await ——
+  // 否则界面拿不到「为什么没装上」的原因，又会变成点了没反应。
+  ipcMain.handle('update:install', () => quitAndInstall());
 }   // ← setupIPC() 到此结束（原先这个大括号在第 984 行提前闭合，
     //    导致 publish/collect/report/update 共 10 个 handler 落在模块顶层，
     //    在 app.whenReady 之前、甚至单实例锁失败时就被注册了）
@@ -12384,7 +12511,7 @@ function restoreSecretsIfNeeded() {
   return 0;
 }
 
-// === 单实例锁（防重复启动） ===
+// === 单实例锁（防重复启动 + 不可见实例自愈） ===
 const gotLock = app.requestSingleInstanceLock();
 /**
  * `--selfcheck` 必须能**在软件正跑着的时候**执行（装机验收时它基本都在跑）。
@@ -12392,41 +12519,110 @@ const gotLock = app.requestSingleInstanceLock();
  * 代价：自检进程和主进程同时读一次数据文件，纯只读，没有竞争问题。
  */
 const isSelfcheck = process.argv.includes('--selfcheck') || process.argv.includes('--selfcheck-region');
-if (!gotLock && !isSelfcheck) {
-  // 已有实例持锁 → 本进程静默退出。但如果持锁的实例是服务会话（session 0）起的，
-  // 它的窗口在用户桌面根本看不见，用户双击图标就是「完全没反应、也没报错」。
-  // 这里留一行痕迹（含双方会话名），下次不用再靠猜。
+/**
+ * 2026-12-24 虚拟机 B「双击没反应」事故：一个经 vmtoolsd/静默安装器拉起的 XNOWPost 跑在服务会话
+ * （session 0，SESSIONNAME=Services），窗口老板桌面看不见，却持着单实例锁；老板在 Console 连点三次
+ * 全被拒、静默退出。判定在 src/single-instance.js（单测 tests/unit/single-instance.test.js），
+ * 这里只做动作：服务会话里抢到锁 → 让出锁退出；Console 双击遇不可见持锁者 → 清掉它并重启接管。
+ */
+let selfSession = process.env.SESSIONNAME || '';
+/** 全量进程快照。tasklist 的会话列比环境变量可靠：进程树被别的宿主继承时 SESSIONNAME 可能为空 */
+const scanProcs = () => {
   try {
-    // 注意：此刻还太早，DATA_DIR 仍是 ROOT（app.asar 内部，只读），写完必抛；
-    // userData（%APPDATA%\xnowpost）与单实例锁同目录，跨会话可写，才是这里该用的落点。
+    const r = spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    return parseTasklistCsv((r && r.stdout) || '');
+  } catch {
+    return [];   // tasklist 起不来：按老路走（会话名退回环境变量）
+  }
+};
+let xnowProcs = [];
+if (process.platform === 'win32') {
+  const all = scanProcs();
+  const meRow = all.find((p) => p.pid === process.pid);
+  if (meRow && meRow.session) selfSession = meRow.session;
+  xnowProcs = all.filter((p) => /^xnowpost(\.exe)?$/i.test(p.name));
+}
+/**
+ * 接管重试闸门：`takeover` 会 kill 不可见实例再 relaunch。如果 kill 因权限/占用没成功，
+ * 新进程会再次判定成 takeover → 无限重启风暴。所以接管那次给子进程带 `--si-takeover`，
+ * 再判定到 takeover 就只落日志退出（最多重启一次）。判定在 src/single-instance.js，可单测。
+ */
+const siTakeoverTried = process.argv.includes('--si-takeover');
+/** 开机自启那条路（HKCU Run 带 --autostart）没人守在桌面前点 UAC，提权清理一律不弹 */
+const siAutoStart = process.argv.includes('--autostart');
+const inst = decideSingleInstance({
+  gotLock, isSelfcheck, selfPid: process.pid, selfSession, procs: xnowProcs, takeoverTried: siTakeoverTried,
+});
+/** launch.log 落在 userData（%APPDATA%\xnowpost）—— 此刻 DATA_DIR 还是 ROOT（asar 内只读），不能往那写 */
+const appendLaunchLog = (line) => {
+  try {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(
-      path.join(dir, 'launch.log'),
-      `[${new Date().toISOString()}] 启动被已有实例拒绝：本进程 pid=${process.pid} session=${process.env.SESSIONNAME || '?'}（已有实例在跑，本进程退出）\n`,
-      'utf8'
-    );
+    fs.appendFileSync(path.join(dir, 'launch.log'), `[${new Date().toISOString()}] ${line}\n`, 'utf8');
   } catch {
-    // 日志写不进去也不能挡住退出
+    // 日志写不进去也不能挡住启动/退出
+  }
+};
+if (inst.action === 'giveup') {
+  // 接管过一次仍拿不到锁 → 不再重启，留证据后退出
+  appendLaunchLog(`❌ 启动自愈失败：${inst.reason}（本进程 pid=${process.pid} session=${selfSession || '?'}）`);
+  app.quit();
+} else if (inst.action === 'takeover') {
+  appendLaunchLog(`♻️ 启动自愈：${inst.reason}（本进程 pid=${process.pid} session=${selfSession || '?'}）`);
+  /**
+   * 2026-12-24 虚拟机 B 实测：接管时「子进程杀掉了、主进程没杀掉」，而日志把 taskkill 的报错吞了，
+   * 只能事后靠猜。所以这里三种杀法逐个试，**把每个返回码和报错都写进 launch.log**。
+   */
+  const killNotes = [];
+  for (const pid of inst.kill) {
+    let killed = false;
+    const attempts = [
+      ['taskkill/T', () => spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf8', windowsHide: true, timeout: 8000 })],
+      ['taskkill', () => spawnSync('taskkill', ['/PID', String(pid), '/F'], { encoding: 'utf8', windowsHide: true, timeout: 8000 })],
+      ['kill', () => { try { process.kill(pid, 'SIGKILL'); return { status: 0, stderr: '' }; } catch (e) { return { status: -1, stderr: e.message }; } }],
+    ];
+    for (const [tag, run] of attempts) {
+      let r = {};
+      try { r = run() || {}; } catch (e) { r = { status: -1, stderr: e.message }; }
+      const msg = String(r.stderr || r.stdout || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      killNotes.push(`${pid}/${tag}=${r.status}${msg ? ' ' + msg : ''}`);
+      if (r.status === 0) { killed = true; break; }
+    }
+    if (!killed) killNotes.push(`${pid} 三种杀法均失败`);
+  }
+  appendLaunchLog(`   清场：${killNotes.join(' | ')}`);
+  /**
+   * 清完再点名。剩不可见实例通常是权限差（桌面双击是普通权限，而残留实例可能由安装器/管理员拉起），
+   * 普通权限杀不动 → 提权再清一次（桌面会弹一次 UAC，只为这种残留场景）。
+   */
+  const left = hiddenHolders(scanProcs(), process.pid);
+  if (shouldEscalate({ left, autoStart: siAutoStart })) {
+    appendLaunchLog(`   ⚠️ 仍剩不可见实例（PID ${left.join('、')}），改用管理员权限清一次（会弹 UAC）`);
+    const argList = left.map((pid) => `'/PID','${pid}','/T','/F'`).join(',');
+    try {
+      const r = spawnSync('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        `Start-Process -FilePath taskkill.exe -ArgumentList ${argList} -Verb RunAs -Wait`],
+      { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      appendLaunchLog(`   提权清场 status=${r && r.status}${r && r.stderr ? ' ' + String(r.stderr).replace(/\s+/g, ' ').slice(0, 100) : ''}`);
+    } catch (e) {
+      appendLaunchLog(`   提权清场异常：${e.message}`);
+    }
+    const after = hiddenHolders(scanProcs(), process.pid);
+    appendLaunchLog(`   提权清场后仍在：${after.join('、') || '无'}`);
+  } else if (left.length) {
+    appendLaunchLog(`   ⚠️ 仍剩不可见实例（PID ${left.join('、')}）：本次是开机自启（--autostart），不弹 UAC，直接退出`);
+  }
+  // 带 --si-takeover 重来一次；再失败就停在上面那个分支退出，不会循环
+  app.relaunch({ args: process.argv.slice(1).concat(['--si-takeover']) });
+  app.exit(0);
+} else if (inst.action === 'leave' || inst.action === 'exit') {
+  if (inst.action === 'leave') {
+    appendLaunchLog(`⚠️ ${inst.reason} pid=${process.pid} session=${selfSession || '?'}`);
+  } else {
+    appendLaunchLog(`启动被已有实例拒绝：本进程 pid=${process.pid} session=${selfSession || '?'}（已有实例在跑，本进程退出）`);
   }
   app.quit();
 } else if (gotLock) {
-  // 服务会话（session 0）里抢到锁 = 用户桌面看不到窗口，双击会被这个实例挡掉，
-  // 先记一笔，省得下次再怀疑是崩溃。
-  if (process.env.SESSIONNAME === 'Services') {
-    try {
-      // 同上：此刻 DATA_DIR 还是 ROOT（asar 内只读），用 userData
-      const dir = app.getPath('userData');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.appendFileSync(
-        path.join(dir, 'launch.log'),
-        `[${new Date().toISOString()}] ⚠️ 本实例跑在服务会话（session 0）：窗口不可见，且会挡住用户桌面双击启动。pid=${process.pid}\n`,
-        'utf8'
-      );
-    } catch {
-      // 同上
-    }
-  }
   // 第二次启动（用户双击桌面图标想找回窗口）→ 把已经藏到托盘的窗口显示出来。
   // 没有这个处理器时，第二个进程直接退出，用户会觉得"点了图标没反应"。
   app.on('second-instance', () => {
@@ -12729,9 +12925,15 @@ function startScheduler() {
 
   schedulerProcess.on('exit', (code) => {
     if (stdoutBuf.trim()) { try { handleLine(stdoutBuf.trim()); } catch (_) { /* ignore */ } }
+    // 2026-12-25：stderr 的最后半行也要落。原来只 flush stdoutBuf —— 进程非零退出时
+    // 栈顶那半行还在 stderrBuf 里（没换行），直接丢 = 只剩「code=1 无 stderr」查不出原因。
+    if (stderrBuf.trim()) { try { addLog('warning', `⏰ ${stderrBuf.trim()}`); } catch (_) { /* ignore */ } }
     schedulerProcess = null;
     schedulerRunning = false;
-    if (code !== 0 && code !== null) {
+    // 2026-12-26 A 机实测：装更新走 autoUpdater.quitAndInstall → app.quit()，before-quit 已把
+    // isQuitting 置 true，子进程被连带结束时 code 同样是 1。这一秒喊「异常退出 + 10s 后重启」
+    // 是误报：进程马上就没了，重启不会发生，还把真崩溃淹掉（19:59:26 就是这条假告警）。
+    if (code !== 0 && code !== null && !isQuitting) {
       addLog('warning', `⚠️ 调度器异常退出 (code: ${code})，10s 后重启...`);
       scheduleSchedulerRestart();
     }
@@ -13367,7 +13569,12 @@ app.whenReady().then(async () => {
   // 3 分钟巡检必须常开：原来启动时守护一次就完事，而 startFoxProfileWatchdog 从来没被调用过
   // （只在它自己的 setInterval 回调里自调，纯死代码）。内核崩了不会自己回来。
   startFoxProfileWatchdog();
-  initUpdater(mainWindow);
+  initUpdater(mainWindow, {
+    log: addLog,
+    currentVersion: app.getVersion(),
+    pendingFile: path.join(DATA_DIR, 'data', 'update-pending.json'),
+    killKernel: killKernelForUpdate,
+  });
   autoBackup();
   autoBackupSecrets();
   healthCheck();

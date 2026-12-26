@@ -246,6 +246,245 @@ test('describeScheduledRun：进程正常退出但没产物 → 绝不说「已�
   assert.ok(text.includes('没看到成片也没看到发布记录'));
 });
 
+test('describeScheduledRun：手动停掉的轮次 → 不许说「其余账号已正常养完」', () => {
+  // 2026-12-23 22:17 实测踩到：组「通宵养号 1221」计划 56 个号，22:16:59 点了「立刻停止」，
+  // 实际只跑完 TK01–TK06；AI 回报却写「其余账号已正常养完」—— 50 个号压根没跑。
+  const planned = Array.from({ length: 56 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const accounts = planned.slice(0, 6).map((env) => ({ env, level: 'ok', text: '✅' }));
+  const rec = buildRunRecord({
+    job: { id: 901000, label: '通宵养号 1221', mode: 'warmup' },
+    startedAtMs: Date.parse('2026-12-23T20:47:00+08:00'),
+    finishedAtMs: Date.parse('2026-12-23T22:16:59+08:00'),
+    result: 'interrupted',
+    reason: '用户手动停止',
+    accounts,
+    planned,
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.ok(!text.includes('其余账号已正常养完'), `不能说剩下的养完了：${text}`);
+  assert.match(text, /已跑 6\/56 个号/, text);
+  assert.match(text, /剩下 50 个没跑/, text);
+  assert.match(text, /用户手动停止/, text);
+  assert.match(text, /不自动补跑/, text);
+
+  // 反向保护：号码全跑完时不能凭空编一个「剩下 N 个没跑」
+  const full = buildRunRecord({
+    job: { id: 1, mode: 'warmup' },
+    result: 'interrupted',
+    reason: '用户手动停止',
+    accounts: planned.map((env) => ({ env, level: 'ok', text: '✅' })),
+    planned,
+  });
+  const t2 = describeScheduledRun(full, {});
+  assert.ok(!/剩下 \d+ 个没跑/.test(t2), t2);
+});
+
+test('describeScheduledRun：超时被强杀的轮次也不许说「其余账号已正常跑完」', () => {
+  // 复审（2026-12-24）指出同一个口子：accounts 只装跑完的号、planned 是全量，
+  // 超时强杀/失败早退降级成 partial 时，旧话术同样把「还没跑到」说成「已正常跑完」。
+  const planned = Array.from({ length: 16 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const accounts = planned.slice(0, 9).map((env) => ({ env, level: 'ok', text: '✅' }));
+  const rec = buildRunRecord({
+    job: { id: 901010, label: '批量 16 号', mode: 'video' },
+    result: 'timeout',
+    reason: '子进程超时被强制结束',
+    accounts,
+    planned,
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.ok(!text.includes('其余账号已正常跑完'), `不能说剩下的跑完了：${text}`);
+  assert.match(text, /已跑 9\/16 个号/, text);
+  assert.match(text, /剩下 7 个没跑/, text);
+  assert.match(text, /子进程超时被强制结束/, '超时标注不能丢');
+  assert.match(text, /^⚠️ 定时轮次提前收尾/, text);
+
+  // 反向保护：16 个号全跑完、只是个别号没成 → 仍用「其余账号已正常跑完」
+  const full = buildRunRecord({
+    job: { id: 1, mode: 'video' },
+    result: 'failed',
+    reason: '有 2 个号发布失败',
+    accounts: planned.map((env, i) => ({ env, level: i < 14 ? 'ok' : 'error', text: i < 14 ? '✅' : '❌' })),
+    planned,
+  });
+  const t2 = describeScheduledRun(full, {});
+  // 2026-12-24 复审 Q4：口径从写死的「其余账号已正常跑完」改成实数「其余 14 个号已正常跑完」。
+  assert.match(t2, /其余 14 个号已正常跑完/, t2);
+  assert.match(t2, /2 个号没成（TK15、TK16）/, t2);
+  assert.ok(!/剩下 \d+ 个没跑/.test(t2), t2);
+});
+
+test('describeScheduledRun：预检跳过的号（dropped）不算「没跑」，分母用实际下发', () => {
+  // 2026-12-24：planned 是「闹钟原本要养的整批」，未登录/封禁/要验证的号挂在 dropped 上，
+  // 从来就没让它跑。旧代码拿 planned 当分母 —— 56 个号里 3 个没登录、实发 53、只跑 50，
+  // 会说「已跑 50/56，剩下 6 个没跑」，老板会以为漏跑想补跑（那 3 个号补多少次都跑不了）。
+  const planned = Array.from({ length: 56 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const dropped = [
+    { env: 'TK05', reason: '未登录' },
+    { env: 'TK08', reason: '未登录' },
+    { env: 'TK11', reason: '账号要验证' },
+  ];
+  const sent = planned.filter((env) => !dropped.some((d) => d.env === env));
+  const accounts = sent.slice(0, 50).map((env) => ({ env, level: 'ok', text: '✅' }));
+  const rec = buildRunRecord({
+    job: { id: 901020, label: '通宵养号 1225', mode: 'warmup' },
+    result: 'timeout',
+    reason: '子进程超时被强制结束',
+    accounts,
+    planned,
+    dropped,
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.match(text, /已跑 50\/53 个号/, text);
+  assert.match(text, /剩下 3 个没跑/, text);
+  assert.match(text, /另有 3 个号预检跳过/, text);
+  assert.match(text, /不算没跑/, text);
+  assert.ok(!/50\/56/.test(text), `分母不能把跳过的号算进去：${text}`);
+  assert.ok(!/剩下 6 个没跑/.test(text), text);
+
+  // 反向保护：没有 dropped 时文本不能凭空冒出「跳过」
+  const plain = describeScheduledRun(
+    buildRunRecord({
+      job: { id: 1, mode: 'video' },
+      result: 'timeout',
+      reason: '子进程超时被强制结束',
+      accounts: planned.slice(0, 9).map((env) => ({ env, level: 'ok', text: '✅' })),
+      planned: planned.slice(0, 16),
+    }),
+    {},
+  );
+  assert.ok(!/跳过/.test(plain), plain);
+});
+
+test('describeScheduledRun：dropped 去重 + 只算计划内的号（复审 2026-12-24 边界）', () => {
+  // 复审指出：直接 planned.length - dropped.length 会被脏数据扣穿 ——
+  // dropped 带重复项、或带了根本不在 planned 里的 env（换过组的残留），分母会少扣。
+  const planned = Array.from({ length: 10 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const accounts = planned.slice(0, 8).map((env) => ({ env, level: 'ok', text: '✅' }));
+  const rec = buildRunRecord({
+    job: { id: 901021, mode: 'warmup' },
+    result: 'interrupted',
+    reason: '用户手动停止',
+    accounts,
+    planned,
+    dropped: [
+      { env: 'TK09', reason: '未登录' },
+      { env: 'TK09', reason: '未登录' },   // 重复项只能算一次
+      { env: 'TK99', reason: '已从配置删除' }, // 计划外的号不占分母
+    ],
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.match(text, /已跑 8\/9 个号/, text);
+  assert.match(text, /剩下 1 个没跑/, text);
+  assert.match(text, /另有 1 个号预检跳过/, text);
+  assert.ok(!/TK99/.test(text), `计划外的号不该出现在跳过名单里：${text}`);
+});
+
+test('describeScheduledRun：ok 轮次也要说清跳过的号（跳过 ≠ 没跑）', () => {
+  // 复审 2026-12-24 Q2：ok 分支的「养号跑完了」同样不提 dropped —— 27 个号里 2 个没登录时，
+  // 只说「养号跑完了」，老板会以为 27 个号全养过。
+  const planned = Array.from({ length: 5 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const accounts = planned.slice(0, 4).map((env) => ({ env, level: 'ok', text: '✅' }));
+  const rec = buildRunRecord({
+    job: { id: 901022, mode: 'warmup' },
+    result: 'ok',
+    accounts,
+    planned,
+    dropped: [{ env: 'TK05', reason: '未登录' }],
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.match(text, /养号跑完了/, text);
+  assert.match(text, /另有 1 个号预检跳过/, text);
+  assert.match(text, /不算没跑/, text);
+  assert.ok(!/剩下/.test(text), `ok 轮次不该冒出「剩下」：${text}`);
+});
+
+test('describeScheduledRun：result=ok 但逐号有失败 → 不许说「✅ 养号跑完了」', () => {
+  // 2026-12-24：脚本对个别号失败照样退出 0（result='ok'）。旧话术照说「✅ 完成 · 养号跑完了」，
+  // 16 个号里 5 个没养成一个字不提，而界面那边早就是黄牌（run-level.js 视图层判 partial）——
+  // AI 回报必须跟界面同一口径。
+  const planned = Array.from({ length: 16 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`);
+  const accounts = planned.map((env, i) => ({ env, level: i < 11 ? 'ok' : 'error', text: i < 11 ? '✅' : '❌' }));
+
+  const warm = describeScheduledRun(
+    buildRunRecord({ job: { id: 1, mode: 'warmup' }, result: 'ok', accounts, planned }),
+    {},
+  );
+  assert.match(warm, /^⚠️/, warm);
+  assert.match(warm, /5 个号没成（TK12、TK13、TK14、TK15、TK16）/, warm);
+  assert.ok(!/✅ 定时轮次完成/.test(warm), `有号没成就不许打绿勾：${warm}`);
+
+  // 发布轮同样：发了 1 条也不能把 5 个失败号吞掉
+  const vid = describeScheduledRun(
+    buildRunRecord({ job: { id: 2, mode: 'video' }, result: 'ok', accounts, planned }),
+    { published: [{ env: 'TK01', title: 'x', at: Date.now() }] },
+  );
+  assert.match(vid, /已发布/, vid);
+  assert.match(vid, /5 个号没成/, vid);
+  assert.ok(!/✅/.test(vid), `有号没成就不许打绿勾：${vid}`);
+
+  // 反向保护：全 ok 时一个字都不许多（文本与 1.13.162 一致）
+  const allOk = describeScheduledRun(
+    buildRunRecord({ job: { id: 3, mode: 'warmup' }, result: 'ok', accounts: planned.map((env) => ({ env, level: 'ok', text: '✅' })), planned }),
+    {},
+  );
+  assert.match(allOk, /^✅ 定时轮次完成/, allOk);
+  assert.ok(!/没成|其余正常/.test(allOk), allOk);
+});
+
+test('describeScheduledRun：warn 号与缺号（没跑到）都不许冒充正常', () => {
+  // 复审 2026-12-24 第二轮 Q5：上一版测试只构造 level='error'，warn 与「实发 56 只记 6 条」两条边界没人管。
+  // warn = 号跑了但动作出问题（run-accounts.js 里卡住多次），视图层判黄牌；缺号 = 实发 N 个只记到 M 条结论。
+  const planned = ['TK01', 'TK02', 'TK03', 'TK04'];
+  const rec = buildRunRecord({
+    job: { id: 910000, mode: 'warmup' },
+    result: 'ok',
+    planned,
+    accounts: [
+      { env: 'TK01', level: 'ok' },
+      { env: 'TK02', level: 'warn' },
+      { env: 'TK03', level: 'error' },
+    ],
+  });
+  const text = describeScheduledRun(rec, {});
+  assert.match(text, /^⚠️/, text);
+  assert.match(text, /1 个号没成（TK03）/, text);
+  assert.match(text, /1 个号有异常（TK02）/, text);
+  assert.match(text, /1 个号没跑到（没记到结论）/, text);
+  assert.ok(!/其余正常/.test(text), text);
+
+  // 只有 warn 也必须降 ⚠️，不能打绿勾
+  const warnOnly = describeScheduledRun(
+    buildRunRecord({ job: { id: 2, mode: 'warmup' }, result: 'ok', planned: ['TK01', 'TK02'], accounts: [{ env: 'TK01', level: 'ok' }, { env: 'TK02', level: 'warn' }] }),
+    {},
+  );
+  assert.match(warnOnly, /^⚠️/, warnOnly);
+  assert.match(warnOnly, /1 个号有异常（TK02）/, warnOnly);
+
+  // 采集轮不参与「没跑到」的算法：采集器逐号信息走 evidence.collect，accounts 本来就不记
+  const collect = describeScheduledRun(
+    buildRunRecord({ job: { id: 3, mode: 'collect' }, result: 'ok', planned: Array.from({ length: 10 }, (_, i) => `TK${String(i + 1).padStart(2, '0')}`), accounts: [] }),
+    // 真实形状（src/collector/index.js:305-319）：failures 条目是 {account, platform, reason, insufficient?, unrendered?}
+    {
+      collect: {
+        ok: 7, total: 10, collected: 7, insufficient: 1, unrendered: 1,
+        failures: [
+          { account: 'TK08', platform: 'tiktok', reason: '数据不足（页面显示 --）', insufficient: true },
+          { account: 'TK09', platform: 'tiktok', reason: '分析页只出导航条（指标区没渲染）', unrendered: true },
+          { account: 'TK10', platform: 'tiktok', reason: '未解析到指标' },
+        ],
+      },
+    },
+  );
+  assert.ok(!/没跑到/.test(collect), `采集轮不许报「没跑到」：${collect}`);
+  assert.match(collect, /采集到 7\/10 个账号的数据/, collect);
+  assert.match(collect, /1 个数据不足/, collect);
+  assert.match(collect, /1 个只出导航条/, collect);
+  // 「数据不足」那条不能再被算成失败（否则同一个号又说不足又说失败）
+  assert.match(collect, /1 个失败/, collect);
+  assert.ok(!/2 个失败|3 个失败/.test(collect), collect);
+  assert.match(collect, /^⚠️/, collect);
+});
+
 test('describeScheduledRun：确认不到公开 → 说「未确认」，不说成功、不说失败', () => {
   const rec = buildRunRecord({
     job: { id: 3, mode: 'video', account: '02' },

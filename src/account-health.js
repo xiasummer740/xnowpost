@@ -47,6 +47,9 @@ const MID = 'mid';
  * @param {string} [acct.ipCountry]     出口 IP 的国家码（ip-check 的 country）
  * @param {string} [acct.locale]        浏览器内核 profile 的 locale
  * @param {string} [acct.timezone]
+ * @param {string} [acct.exitTimezone]  出口 IP 的**真实**时区（ip-api 直返，2026-12-26 加）。
+ *   有它就做城市级比对：「时区写纽约、出口在洛杉矶」这种同国跨州的矛盾，
+ *   下面按大洲判的老逻辑永远看不出来。没有就退回老逻辑。
  * @param {number} [acct.sameIpCount]   同一个出口 IP 上绑了几个号
  * @param {number} [acct.todayPublish]  今天已发布条数
  * @param {number} [acct.todayWarmup]   今天养号次数
@@ -83,8 +86,22 @@ export function judgeAccountHealth(acct = {}) {
     }
   }
 
-  // ── ③ 时区 vs 出口地区（只看"跨洲"这种明显矛盾）────────
-  if (country && tz) {
+  /**
+   * ── ③ 时区 vs 出口 ────────────────────────────────────
+   * 2026-12-26 升级：拿到出口**真实时区**时按城市级比对。
+   * 为什么必须升级：老逻辑只认「大洲不同」，`America/Los_Angeles` 配纽约出口同属
+   * americas → 判为一致。ipip.la 那种检测一眼就扣 30 分，我们自己的体检却报"正常"。
+   * 拿不到出口时区（代理断 / 查不到）就退回大洲判据，宁可漏报不可误报。
+   */
+  const exitTz = String(acct.exitTimezone || '').trim();
+  if (exitTz && tz) {
+    if (exitTz !== tz) {
+      issues.push({
+        level: HIGH,
+        text: `时区 ${tz} 与出口实际时区 ${exitTz} 不一致 —— 平台一眼看出"时区和 IP 不在同一地"，这是伪装号最廉价的指纹`,
+      });
+    }
+  } else if (country && tz) {
     const hintKey = Object.keys(TZ_REGION_HINT).find((p) => tz.startsWith(p));
     if (hintKey && !TZ_REGION_HINT[hintKey].includes(country)) {
       issues.push({

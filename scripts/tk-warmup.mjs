@@ -884,18 +884,34 @@ async function searchAndEnter(page, keyword) {
   return false;
 }
 
-/** 确保视频真的在播：暂停就点一下，最多试 3 次 */
-async function ensurePlaying(page) {
-  for (let i = 0; i < 3; i++) {
+/**
+ * 确保视频真的在播：在给定预算内轮询，等到「真有画面在走」为止。
+ *
+ * 2026-12-25 A 机实测（1.13.178，TK01~TK07 约 250 条）：每个号**开场第 1 条**常报
+ * 「⚠️ 第 N 条没能播放（可能被拦/白屏）」，随后连续计数清零 —— 不是平台拦，
+ * 是新开窗口的 video 节点/首帧还没就绪。原来固定试 3 次（实测只等 4.5 秒）就判失败，
+ * 等不到首帧。所以改成**按预算等**：本轮第一条给 14 秒（调用点传），之后 5 秒（与原量级相当）。
+ * 点击仍封顶 3 次，避免在白屏页上反复戳、触发风控。
+ */
+async function ensurePlaying(page, { waitMs = 5000, pollMs = 600 } = {}) {
+  const deadline = Date.now() + waitMs;
+  // 硬上限：万一 page.waitForTimeout 没真正推进时间（假页面/被 stub），也不能死循环
+  const maxPolls = Math.max(1, Math.ceil(waitMs / pollMs) + 2);
+  let clicks = 0;
+  for (let i = 0; i < maxPolls; i++) {
     const s = await page.evaluate(READ_VIDEO).catch(() => null);
     const v = s && s.video;
     if (v && !v.paused && v.t > 0) return v;
-    if (v && v.paused) {
+    if (v && v.paused && clicks < 3) {
+      clicks++;
       await page.mouse.click(v.cx, v.cy).catch(() => {});
+      // 点完按原节奏多等 1.2 秒：3 次点击别挤进 1.2 秒内（点得太密容易被判机器）
+      if (Date.now() + 1200 >= deadline) break;
       await page.waitForTimeout(1200);
       continue;
     }
-    await page.waitForTimeout(1500);
+    if (Date.now() + pollMs >= deadline) break;
+    await page.waitForTimeout(pollMs);
   }
   const s = await page.evaluate(READ_VIDEO).catch(() => null);
   return s && s.video && !s.video.paused ? s.video : null;
@@ -1191,7 +1207,9 @@ async function warmOne(env, minutes) {
       const watchSec = planWatchSeconds(rng, WARMUP_DEFAULTS.watchSec, remainingSec);
       if (!watchSec) break;
 
-      const playing = await ensurePlaying(page);
+      // 2026-12-25：真机 16 条「没能播放」里只有 3 条是「第 1 条」，第 6/12/18 条也在犯
+      // —— 慢加载的是视频本身，不是只有窗口首帧，所以**每条**都给 14 秒预算（正常视频 2~3 秒就返回，不会白等）
+      const playing = await ensurePlaying(page, { waitMs: 14000 });
       if (!playing) {
         noPlayStreak++;
         log(`   ⚠️ 第 ${records.length + 1} 条没能播放（可能被拦/白屏），往下翻（连续 ${noPlayStreak} 条）`);

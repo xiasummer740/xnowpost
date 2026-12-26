@@ -177,6 +177,184 @@ export function groupSlotKey(day, groupId, slotIdx) {
   return `${day || ''}/${groupId || 0}/${slotIdx || 0}`;
 }
 
+/**
+ * 一个组槽的收尾记账（纯函数）：把某一轮的结果并进它**开始那天**的槽状态。
+ *
+ * 2026-12-24 事故（问题②）：原来调度器收尾块用完成时刻的 `todayStr()` 选槽键。
+ * 一次性组三件套 23:26 起跑，前两件过了零点才收尾，被记进了「第二天」的槽；
+ * 第二天自己那轮只跑了 2 件，槽里却已经躺着昨天补进来的 1 个 id → 凑满 3 → 判 done
+ * → `disableGroupOnce` 把组自动停用。所以日期必须由调用方钉住（触发那一刻的 `job._runDay`）。
+ *
+ * 同时修「只报任务结束」：被去重挡下的一件不再直接 return，而是记进 `skippedIds`；
+ * done + skipped 凑齐件数才算这一槽收尾。全跑完是 `done`，有跳过是 `partial`，
+ * 两者都停用「只跑一次」的组，但口径分开写明。
+ *
+ * @param {object} state group-state.json 整张表（就地修改）
+ * @param {object} p
+ * @param {object} p.job 展开出来的 job（带 `_group`）
+ * @param {string} p.runDay 这一轮开始那天的本地日期 `YYYY-MM-DD`
+ * @param {number} p.tasks 这一槽要跑几件
+ * @param {boolean} [p.once] 是否「只跑一次」的组（只用于 summary 文案）
+ * @param {object} [p.outcome] `{ result, reason, deferred }`
+ * @param {string} [p.now] ISO 时间（测试注入）
+ * @returns {{key:string,status:string,done:number,skipped:number,finished:boolean,summary:string}}
+ */
+export function applyGroupOutcome(state, { job, runDay, tasks, once = false, outcome = {}, now = new Date().toISOString() } = {}) {
+  const g = job && job._group;
+  const st = state && typeof state === 'object' ? state : {};
+  const out = { key: '', status: 'skipped', done: 0, skipped: 0, finished: false, summary: '' };
+  if (!g || !g.id || !runDay) return out;
+  const key = groupSlotKey(runDay, g.id, g.slotIdx);
+  // 只清 runDay 之前的键：跨日收尾写回昨天，不能顺手把今天的槽删了；这个文件也不该无限长大
+  for (const k of Object.keys(st)) {
+    const d = String(k).split('/')[0];
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d < runDay) delete st[k];
+  }
+  const cur = st[key] || {
+    groupId: g.id, label: g.label, slotIdx: g.slotIdx, slotTime: g.slotTime,
+    status: 'pending', jobIds: [], doneIds: [], skippedIds: [], failedIds: [], startedAt: '', finishedAt: '', reason: '',
+  };
+  if (!Array.isArray(cur.doneIds)) cur.doneIds = [];
+  if (!Array.isArray(cur.skippedIds)) cur.skippedIds = [];   // 老状态文件没这个字段
+  if (!Array.isArray(cur.jobIds)) cur.jobIds = [];
+  if (!Array.isArray(cur.failedIds)) cur.failedIds = [];      // 2026-12-25 新增：失败件单记一栏
+  if (!cur.jobIds.includes(job.id)) cur.jobIds.push(job.id);
+  st[key] = cur;
+  const line = () => `完成 ${cur.doneIds.length}、跳过 ${cur.skippedIds.length}` + (cur.failedIds.length ? `、失败 ${cur.failedIds.length}` : '');
+
+  if (outcome.result === 'interrupted') {
+    // 手动停的组不自动禁用（老板可能还要接着跑），也不凑数
+    cur.status = 'interrupted';
+    cur.reason = outcome.reason || '手动停止';
+    cur.finishedAt = now;
+    cur.updatedAt = now;
+    return { ...out, key, status: 'interrupted', done: cur.doneIds.length, skipped: cur.skippedIds.length, summary: `完成 ${cur.doneIds.length}、跳过 ${cur.skippedIds.length}、中断` };
+  }
+  if (outcome.deferred === true) {
+    cur.status = 'deferred';
+    cur.reason = outcome.reason || '等补';
+    cur.updatedAt = now;
+    return { ...out, key, status: 'deferred', done: cur.doneIds.length, skipped: cur.skippedIds.length, summary: `完成 ${cur.doneIds.length}、跳过 ${cur.skippedIds.length}、等补` };
+  }
+
+  const isSkip = outcome.result === 'skipped';
+  // 2026-12-25 修 P1-d：失败件原来和成功一起塞进 doneIds —— 槽写「完成 56」里混着没养成的号。
+  // 现在单记 failedIds：凑数口径不变（三件齐了照样收尾，失败号不会把组卡在 running），
+  // 但完成数从此可信，槽状态至少是 partial。
+  const isFail = outcome.result === 'failed';
+  let added = false;
+  if (isSkip) {
+    if (!cur.skippedIds.includes(job.id) && !cur.doneIds.includes(job.id)) {
+      cur.skippedIds.push(job.id);
+      added = true;
+    }
+  } else if (isFail) {
+    if (!cur.failedIds.includes(job.id) && !cur.doneIds.includes(job.id)) {
+      cur.failedIds.push(job.id);
+      added = true;
+    }
+  } else {
+    // 先当跳过、后来真跑成了（等补回来）：从跳过名单挪进完成名单，别一件记两笔
+    const wasSkipped = cur.skippedIds.indexOf(job.id);
+    if (wasSkipped >= 0) cur.skippedIds.splice(wasSkipped, 1);
+    const wasFailed = cur.failedIds.indexOf(job.id);
+    if (wasFailed >= 0) cur.failedIds.splice(wasFailed, 1);
+    if (!cur.doneIds.includes(job.id)) {
+      cur.doneIds.push(job.id);
+      added = true;
+    }
+  }
+  const need = Math.max(1, Number(tasks) || 1);
+  const accounted = cur.doneIds.length + cur.skippedIds.length + cur.failedIds.length;
+  // 只有「这一件真的让槽凑齐」才算收尾：同一件重复到账不再二次收尾/二次停用组
+  const finished = added && accounted >= need;
+  cur.status = !finished ? 'running' : (cur.skippedIds.length > 0 || cur.failedIds.length > 0 ? 'partial' : 'done');
+  cur.reason = outcome.result === 'ok' ? '' : String(outcome.reason || outcome.result || '');
+  cur.updatedAt = now;
+  if (finished) cur.finishedAt = now;
+  return {
+    ...out,
+    key,
+    status: cur.status,
+    done: cur.doneIds.length,
+    skipped: cur.skippedIds.length,
+    failed: cur.failedIds.length,
+    finished,
+    summary: `${line()}${once ? '（只跑一次）' : ''}`,
+  };
+}
+
+/**
+ * 给待保存的组分配编号：原有合法且不撞的 id 原样保留；缺号/撞号/越界的重新发号。
+ *
+ * 2026-12-24 事故：原来重发号是「从 1 起找最小空号」，新建组又是「当前最大 + 1」——
+ * 把最大的那个组删掉再新建，新组又拿到同一个编号，展开出的闹钟 id（synthJobId）
+ * 和当天已跑过的旧组一模一样，去重键 `<日期>-<jobId>` 判成「今天已经跑过一轮」，
+ * 整批 56 个 TikTok 号的养号被静默跳过（日志只有一行 ⏭️）。
+ *
+ * 所以编号只增不回退：发号从 `max(历史水位, 现有最大)` 之后开始，删组不降水位。
+ *
+ * @param {Array} incoming 待保存的组
+ * @param {number} [floor] 历史水位（schedule-groups.json 里的 maxGroupId）
+ * @returns {{groups:Array, idChanges:Array, maxGroupId:number, overflow:boolean}}
+ */
+export function assignGroupIds(incoming, floor = 0) {
+  const arr = Array.isArray(incoming) ? incoming : [];
+  const used = new Set();
+  let water = Math.max(0, Math.round(Number(floor) || 0));
+  let overflow = false;
+  // 第一遍：先登记所有「原样保留」的合法编号（同号只留第一条）
+  const keep = arr.map((g) => {
+    const wanted = Math.round(Number(g && g.id) || 0);
+    if (wanted >= 1 && wanted <= 999 && !used.has(wanted)) {
+      used.add(wanted);
+      return wanted;
+    }
+    return null;
+  });
+  // 第二遍：要重发的从水位往上找空位
+  const idChanges = [];
+  const ids = arr.map((g, i) => {
+    const wanted = Math.round(Number(g && g.id) || 0);
+    if (keep[i] != null) {
+      water = Math.max(water, keep[i]);
+      return keep[i];
+    }
+    let id = water + 1;
+    while (id <= 999 && used.has(id)) id += 1;
+    if (id > 999) {
+      // 水位顶满（20 个组的上限走不到这里，只有手改文件把水位写成 999 才会）。
+      // 回落复用旧号会重新踩「当天已跑过」的坑，所以只标记 overflow，由保存流程拒绝这次写入。
+      overflow = true;
+      id = 1;
+      while (id <= 999 && used.has(id)) id += 1;
+    }
+    used.add(id);
+    water = Math.max(water, id);
+    idChanges.push({ from: wanted, to: id, label: (g && g.label) || '' });
+    return id;
+  });
+  return {
+    groups: arr.map((g, i) => ({ ...g, id: ids[i] })),
+    idChanges,
+    maxGroupId: water,
+    overflow,
+  };
+}
+
+/**
+ * 计算组编号水位（floor）：`max(上次记下的 maxGroupId, 旧文件里现有最大编号, 0)`。
+ * 抽出来是为了能单测 —— 删掉最后一个组再保存时，水位必须还留在旧值上，不能回落成 0。
+ * @param {object|Array} prevDb 旧配置（`{groups, maxGroupId}`；老版本直接是数组也认）
+ * @returns {number}
+ */
+export function groupIdFloor(prevDb) {
+  const groups = Array.isArray(prevDb) ? prevDb : (prevDb && Array.isArray(prevDb.groups) ? prevDb.groups : []);
+  const maxInFile = groups.reduce((m, g) => Math.max(m, Math.round(Number(g && g.id) || 0)), 0);
+  const water = Math.round(Number(prevDb && prevDb.maxGroupId) || 0);
+  return Math.max(0, water, maxInFile);
+}
+
 /** 按 mode 把账号名单放到老 job 读的那个字段上（runJob 的分支字段名各不相同） */
 function accountsField(mode, accounts) {
   const list = String(accounts == null ? '' : accounts).trim();

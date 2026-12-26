@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from './fs-atomic.js';
 import { classifyRunLevel } from './run-level.js';
+import { normalizeJobTime } from './run-dedupe.js';
 
 /**
  * 轮次结果码（也是 `describeScheduledRun()` 的分支集合）。
@@ -182,6 +183,9 @@ export function buildRunRecord({
     jobId: Number.isFinite(Number(job.id)) ? Number(job.id) : null,
     label: String(job.label || ''),
     mode: String(job.mode || 'auto'),
+    // 2026-12-24：这一轮跑的是几点那一版（HH:MM）。重启后解锁「改了时间却没重跑」靠它比对；
+    // 脏时间不写这个键，老记录结构保持一致。
+    ...(normalizeJobTime(job.time) ? { time: normalizeJobTime(job.time) } : {}),
     account: String(job.account || '').trim(),
     startedAt: new Date(startedAt).toISOString(),
     startedAtMs: startedAt,
@@ -301,42 +305,106 @@ export function describeScheduledRun(record, ev = {}) {
   };
   const sessionPrefix = r.session ? `${r.session} ` : '';
 
+  // 预检判死的号（未登录 / 已封禁 / 要验证）—— `planned` 里有它，但它**从来没让它跑**。
+  // 2026-12-24：口径必须是「实际下发 = planned - dropped」，否则分母虚高，把「跳过」说成「没跑」。
+  // 去重 + 与 planned 求交（复审 2026-12-24 指出）：dropped 若带重复项或计划外的 env，
+  // 直接相减会把分母扣穿（sentN 被夹到 0，甚至报出比计划还多的「跳过数」）。
+  const plannedList = (Array.isArray(r.planned) ? r.planned : [])
+    .map((e) => String(e || '').trim())
+    .filter(Boolean);
+  const plannedSet = new Set(plannedList);
+  const dropList = [...new Set(
+    (Array.isArray(r.dropped) ? r.dropped : [])
+      .map((d) => String((d && d.env) || (typeof d === 'string' ? d : '') || '').trim())
+      .filter((env) => env && (!plannedSet.size || plannedSet.has(env))),
+  )];
+  const sentN = plannedList.length > 0 ? Math.max(0, plannedList.length - dropList.length) : 0;
+  const dropNote = dropList.length
+    ? `，另有 ${dropList.length} 个号预检跳过（${dropList.slice(0, 3).join('、')}${dropList.length > 3 ? ' 等' : ''}，不算没跑）`
+    : '';
+
+  // 逐号结论（复审 2026-12-24 补全口径）：`error` = 没成，`warn` = 跑了但动作出问题
+  // （`run-accounts.js` 里卡住多次就是 warn）。两种都不能算「其余正常」——视图层碰到
+  // warn 也判黄牌，AI 回报却打绿勾，等于两个地方各说一套。
+  const accs = Array.isArray(r.accounts) ? r.accounts : [];
+  const envOf = (a) => String((a && a.env) || '').trim();
+  const errEnvs = accs.filter((a) => a && a.level === 'error').map(envOf).filter(Boolean);
+  const warnEnvs = accs.filter((a) => a && a.level === 'warn').map(envOf).filter(Boolean);
+  const badEnvs = [...new Set([...errEnvs, ...warnEnvs])];
+  // 实发 sentN 个号，却只记到 accs.length 条结论 → 有号压根没跑到 / 没记下来。
+  // ok 分支以前不比这个数：56 个号实发 53、只记了 6 条，也照样说「✅ 养号跑完了」。
+  // 采集轮例外（复审 2026-12-24 第二轮）：采集器的逐号信息走 `evidence.collect`，
+  // `accounts` 本来就不记，拿 sentN 去减会把「数据不足」的号误报成「没跑到」，还会三重报。
+  const missingN = r.mode !== 'collect' && sentN > accs.length ? sentN - accs.length : 0;
+  const namedOf = (list) => `${list.slice(0, 5).join('、')}${list.length > 5 ? ' 等' : ''}`;
+  const badBits = [];
+  if (errEnvs.length) badBits.push(`${errEnvs.length} 个号没成（${namedOf(errEnvs)}）`);
+  if (warnEnvs.length) badBits.push(`${warnEnvs.length} 个号有异常（${namedOf(warnEnvs)}）`);
+  if (missingN) badBits.push(`${missingN} 个号没跑到（没记到结论）`);
+  const restOkN = accs.length - badEnvs.length;
+  const badNote = badBits.length ? `，${badBits.join('，')}` : '';
+  const mark = badBits.length ? '⚠️' : '✅';
+
   // 2026-12-04：判级只看 `src/run-level.js` 一处 —— 记录里的 result 是进程退出码，
   // 16 个号发出 14 条时它仍写 failed，直接拿来说话会把已发布的事实说成「整轮失败」。
   switch (classifyRunLevel(r.result, r.accounts || [])) {
     case 'ok': {
+      // 2026-12-24：进程退出码 0 不代表每个号都成。脚本对个别号失败照样退出 0（result='ok'），
+      // 旧话术照说「✅ 完成 · 养号跑完了」/「✅ 已发布 → X」—— 16 个号里 5 个没养成也一个字不提，
+      // 而界面那边早就是黄牌了（run-level.js 的视图层判 partial）。AI 回报必须跟界面同一口径。
       const pub = publishedText(evidence.published);
-      if (pub) return `✅ 定时轮次完成${where}：${pub}${withTook()}。`;
+      // 有号没成 / 有异常 / 有号没跑到 → 括号里的数字由 badNote 说，正文不再自夸。
+      if (pub) return `${mark} 定时轮次完成${where}：${pub}${badNote}${dropNote}${withTook()}。`;
       if (evidence.unconfirmedPublish) {
-        return `⚠️ 定时轮次结束${where}：点了发布按钮但没确认到公开（不重发，请到 TikTok 后台核对）${withTook()}。`;
+        return `⚠️ 定时轮次结束${where}：点了发布按钮但没确认到公开（不重发，请到 TikTok 后台核对）${badNote}${dropNote}${withTook()}。`;
       }
       if (r.mode === 'collect' && evidence.collect) {
         const c = evidence.collect;
         const total = Number(c.total) || 0;
         const collected = Number(c.collected) || 0;
         const short = Number(c.insufficient) || 0;
-        const failN = Array.isArray(c.failures) ? c.failures.length : 0;
         const bits = [`采集到 ${collected}/${total} 个账号的数据`];
         if (short) bits.push(`${short} 个数据不足（分析页只有「--」占位）`);
-        if (failN) bits.push(`${failN} 个失败`);
-        return `✅ 定时轮次完成${where}：${bits.join('，')}${withTook()}。`;
+        // `evidence.collect.failures` 的真实形状是 `{account, platform, reason, insufficient?, unrendered?}`
+        // （`src/collector/index.js:305-319`），**没有 env 字段**，跟记录里的 `accounts[].env` 不是一套主键
+        // —— 按 env 求差永远对不上，按个数相减又会漏报（复审 2026-12-24 第三轮）。
+        // 所以这里只按**条目自带的标记**分类，不做跨表对齐：
+        //   insufficient（分析页全是「--」）→ 已由上面「N 个数据不足」说过，不重复算失败；
+        //   unrendered（只出导航条）→ 单列，也不算失败；
+        //   其余才是真失败。
+        const failList = Array.isArray(c.failures) ? c.failures : [];
+        const insufficientN = failList.filter((d) => d && d.insufficient).length;
+        const unrenderedN = failList.filter((d) => d && d.unrendered).length;
+        const realFailN = failList.length - insufficientN - unrenderedN;
+        if (unrenderedN) bits.push(`${unrenderedN} 个只出导航条（指标区没渲染）`);
+        if (realFailN > 0) bits.push(`${realFailN} 个失败`);
+        // 采集轮不拼 badNote：逐号结论本来就稀，往上叠「N 个号没成」会把同一件事说三遍。
+        // 但黄牌不能没原因（第三轮复审 C）：逐号真有 error/warn 时，用「逐号另有」轻描一句。
+        const collMark = realFailN > 0 ? '⚠️' : mark;
+        return `${collMark} 定时轮次完成${where}：${bits.join('，')}${badBits.length ? `；逐号另有 ${badBits.join('，')}` : ''}${dropNote}${withTook()}。`;
       }
       // 养号这轮本来就不产成片、不发布：落到下面「没看到成片」的兜底话术就是假警报
       // （2026-12-01 05:56 实测踩到：11 个号全养成，却回报「没看到成片」）。
       if (r.mode === 'warmup') {
-        return `✅ 定时轮次完成${where}：养号跑完了，看视频/点赞都是真做的${sessionPrefix ? `（最后一个是 ${sessionPrefix.trim()}）` : ''}${withTook()}。`;
+        const done = badBits.length ? '养号流程跑完了' : '养号跑完了';
+        return `${mark} 定时轮次完成${where}：${done}，看视频/点赞都是真做的${sessionPrefix ? `（最后一个是 ${sessionPrefix.trim()}）` : ''}${badNote}${dropNote}${withTook()}。`;
       }
-      if (evidence.hasVideo) return `📦 定时轮次完成${where}：${sessionPrefix}成片好了（video.mp4），这次没发布${withTook()}。`;
-      if (evidence.hasText) return `📝 定时轮次完成${where}：${sessionPrefix}只出了文案，没有成片${withTook()}。`;
-      return `⚠️ 定时轮次完成${where}：进程正常退出，但${sessionPrefix || '这一轮 '}没看到成片也没看到发布记录${withTook()} —— 要我查日志就说「看日志」。`;
+      if (evidence.hasVideo) return `📦 定时轮次完成${where}：${sessionPrefix}成片好了（video.mp4），这次没发布${badNote}${dropNote}${withTook()}。`;
+      if (evidence.hasText) return `📝 定时轮次完成${where}：${sessionPrefix}只出了文案，没有成片${badNote}${dropNote}${withTook()}。`;
+      return `⚠️ 定时轮次完成${where}：进程正常退出，但${sessionPrefix || '这一轮 '}没看到成片也没看到发布记录${badNote}${dropNote}${withTook()} —— 要我查日志就说「看日志」。`;
     }
     case 'unconfirmed':
-      return `⚠️ 定时轮次未确认${where}：已点发布按钮但没能证明已公开（不重试、不重发），请到 TikTok 后台核对${withTook(logName ? [`日志 ${logName}`] : [])}。`;
+      return `⚠️ 定时轮次未确认${where}：已点发布按钮但没能证明已公开（不重试、不重发），请到 TikTok 后台核对${badNote}${dropNote}${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     case 'insufficient':
       return `ℹ️ 定时轮次结束${where}：数据不足（TikTok 分析页只返回「--」占位，本轮不重试，账号有数据后会自己恢复）${withTook()}。`;
     case 'partial': {
-      // 有账号没成、但别的号是真的跑完了。说「失败」会让用户以为整晚白跑，说「完成」又不老实 ——
-      // 只按落盘证据说话：哪几个号没成。原来 result 是超时/未确认时补一句，别把状态弄丢。
+      // accounts 只装「跑完的号」，planned 才是这一轮的全量。2026-12-23 22:17 实测：组「通宵养号 1221」
+      // 56 个号手动停在 TK06，旧话术却说「其余账号已正常养完」—— 直接骗老板。
+      // 2026-12-24 复审补：超时强杀 / 失败早退是**同一个口子**（accounts 同样只覆盖已跑号），
+      // 所以判据不能只看 result 码，要看「计划里的号跑全了没有」。
+      const doneN = accs.length;
+      // 分母用函数头部算好的 sentN（planned - dropped = 实际下发），见那里的注释。
+      const restN = sentN > doneN ? sentN - doneN : 0;
       const rawNote =
         r.result === 'timeout'
           ? '（子进程超时被强制结束，产物状态未定）'
@@ -345,7 +413,25 @@ export function describeScheduledRun(record, ev = {}) {
             : '';
       const warm = r.mode === 'warmup';
       const why = r.reason || (warm ? '部分账号没养成' : '部分账号没成');
-      return `⚠️ 定时轮次部分完成${where}：${why}${rawNote}，其余账号已正常${warm ? '养完' : '跑完'}（不重试，避免重复${warm ? '点赞' : '发布'}）${withTook(logName ? [`日志 ${logName}`] : [])}。`;
+      // 没跑全（被停 / 超时 / 早退）→ 只报实数，绝不替没跑的号下结论。
+      if (r.result === 'interrupted' || restN > 0) {
+        const prog = sentN ? `已跑 ${doneN}/${sentN} 个号` : `已跑 ${doneN} 个号`;
+        const rest = restN
+          ? `，剩下 ${restN} 个没跑${r.result === 'interrupted' ? '（不自动补跑，下次到点照常跑）' : '（不自动补跑）'}`
+          : '（不自动补跑，下次到点照常跑）';
+        const head = r.result === 'interrupted' ? '⏸️ 定时轮次被打断' : '⚠️ 定时轮次提前收尾';
+        // reason 里已经说了「超时」就别再把超时标注拼一遍（2026-12-24 B 机实测出现过
+        // 「子进程超时被强制结束（子进程超时被强制结束，产物状态未定）」这种重话）。
+        const note = /超时/.test(why) ? '' : rawNote;
+        return `${head}${where}：${why}${note}，${prog}${rest}${dropNote}${withTook(logName ? [`日志 ${logName}`] : [])}。`;
+      }
+      // 号全跑完了、只是个别号没成：这才轮到「其余账号已正常…」这句话。
+      // 但「其余」得是实数（复审 2026-12-24 Q4）：以前写死「其余账号已正常」，16 个号全 error
+      // 也说「其余正常」。现在按 accs 里真正正常收尾的个数算。
+      const okPart = restOkN > 0
+        ? `，其余 ${restOkN} 个号已正常${warm ? '养完' : '跑完'}（不重试，避免重复${warm ? '点赞' : '发布'}）`
+        : `，没有一个号正常收尾（不重试，避免重复${warm ? '点赞' : '发布'}）`;
+      return `⚠️ 定时轮次部分完成${where}：${why}${rawNote}${badNote}${okPart}${dropNote}${withTook(logName ? [`日志 ${logName}`] : [])}。`;
     }
     case 'timeout':
       return `⏱️ 定时轮次超时${where}：子进程被强制结束，产物/发布状态未知，本轮没重试 —— 请人工确认${withTook(logName ? [`日志 ${logName}`] : [])}。`;

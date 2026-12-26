@@ -68,12 +68,19 @@ test('C5 时区 / 语言可输入：不能再是 8 项写死的下拉', () => {
 });
 
 test('C5 用户手填的时区 / 语言不会被后台改回去', () => {
-  // 建环境：用户填的值要前传给 applyEnvDefaultsHere
-  assert.match(mainJs, /applyEnvDefaultsHere\(name, \{ timezone: timezone \|\| '', locale: locale \|\| '' \}\)/);
-  // 启动：只补空值
-  assert.match(mainJs, /applyEnvDefaultsHere\(name, \{ onlyIfEmpty: true \}\)/);
-  // 出口校准：用户填了就别覆盖
-  assert.match(mainJs, /timezone: timezone \|\| geo\.timezone/);
+  /**
+   * 2026-12-26 改：建环境时的时区来源从「用户填 → 国家级 geo」变成
+   * 「用户填 → 出口实测城市级时区 → 国家级兜底」，所以断言跟着改。
+   * 语义没变的一条是**顺序**：用户填的永远排第一。
+   */
+  assert.match(mainJs, /timezone: timezone \|\| exitTz \|\| fallbackTz/, '用户填的必须排在出口时区前面');
+  assert.match(mainJs, /const wantLocale = locale \|\| \(loadConfig\(\)\.geoMatchLocale/, '语言同理：填了就用他填的');
+  assert.match(mainJs, /const fallbackTz = String\(geo\?\.timezone \|\| ''\)\.trim\(\)/, '国家级时区只做兜底');
+  // 启动：探不到出口时退回「只补空值」
+  assert.match(mainJs, /\{ onlyIfEmpty: true \}/);
+  // 出口校准：用户填了就不许被出口覆盖；没填才纠正
+  assert.match(mainJs, /correctByExit: !timezone/);
+  assert.match(mainJs, /correctByExit: true/);
 });
 
 test('C5 applyEnvDefaults 的 onlyIfEmpty 真不覆盖已有值', async () => {

@@ -1640,7 +1640,11 @@ const modelState = reactive({ loading: false, ok: false, message: '', actual: ''
 // 推理型模型：会先花一大截 token 思考，max_tokens 给小了正文就是空的
 const isReasoning = computed(() => /(^|[-_])(pro|reasoner|r1|thinking)(-[\w.]+)?$/i.test(String(form.deepseekModel || '').trim()))
 
-async function refreshModels() {
+async function refreshModels(auto = false) {
+  // 自动探测（进页面时那次）在没 Key 的情况下必然失败，会把「请先填写 DeepSeek API Key 再刷新模型列表」
+  // 这行红字摆在新用户第一眼的位置 —— 2026-12-24 B 机实拍到的就是这个。
+  // 手动点「模型列表」时照旧报，那才是用户真想知道为什么没出来。
+  if (auto && !keyState.deepseek) return
   modelState.loading = true
   modelState.ok = false
   modelState.message = ''
@@ -1908,6 +1912,12 @@ onMounted(async () => {
     if (!form.foxWindow) form.foxWindow = '1292x994'
     if (cfgRaw.appVersion) appVersionText.value = cfgRaw.appVersion
     applyKeyState(config)
+    // 还没填 DeepSeek Key（新装机第一次点「配置」）：视口直接落到「AI 服务」段。
+    // 首页不再放引导卡（2026-12-24 老板），这一页就是引导本身 —— 第一眼必须是 Key 输入框，
+    // 别让人先看到「我的业务」那几栏。已配好的用户保持默认位置，不打扰。
+    if (!(cfgRaw && cfgRaw.hasDeepseekApiKey)) {
+      requestAnimationFrame(() => { try { jumpTo('sec-ai') } catch (_) {} })
+    }
     // 已存的接口地址反推出供应商，打开页面就是用户上次选的那个（不是永远显示 DeepSeek）
     syncProvidersFromConfig(config)
     } catch (e) {
@@ -1922,7 +1932,7 @@ onMounted(async () => {
   // 网络节点状态（内核在不在跑、出口 IP）
   loadProxyStatus()
   // 顺手探测一次「实际在跑哪个模型」（只花 1 个 token；慢也不阻塞页面）
-  refreshModels()
+  refreshModels(true)
 })
 
 // 读取浏览器内核环境列表（下拉选项）
