@@ -1,4 +1,4 @@
-# exit-watch.ps1 —— 出口巡检（只读，不改任何配置）
+﻿# exit-watch.ps1 —— 出口巡检（只读，不改任何配置）
 #
 # 每跑一次：逐个环境走自己的 socks5 端口问 ip-api，拿出口 IP / 城市 / 时区 / ASN，
 # 与 profiles.json 里写的 timezone 比对。时区不一致 = 平台扣分项，必须点名。

@@ -14,8 +14,8 @@
 - **复审降级**：`summer2` → 429、`qiniu-plan` → 522，两次零产出 → 主会话自查 `.tmp\review-exit-geo.md`（A~F 六问；必改 2 条已修：纠正要写日志、ip-api 超时 8s→5s）。
 - **已发布** <https://github.com/xiasummer740/xnowpost/releases/tag/v1.13.182> —— 非草稿、非预发布、Latest；资产 `XNOWPost-Setup-1.13.182.exe` 239.2 MB + blockmap + `latest.yml`。`npm run package` exit 0（第一次 nsis 报 ERR_ELECTRON_BUILDER_CANNOT_EXECUTE，脚本自动重试第 2 次过）。界面截图 `output\202612270020-dev-182-main.png`（979×639，左上角 v1.13.182）。
 - **A 机出口 ASN 全测（59 个端口，1 条没回）**：AS2914 NTT America **51 个（86%）**、AS3257 GTT 5 个、AS7018 AT&T 2 个；`157.238.0.0/16` 里挤了 **14 个号**、`198.65.0.0/16` 9 个 —— 「一号一个 SK5」只保证隧道独立，不保证线路分散。表：`.tmp\A机出口ASN全测-1227.md`。
+- **出口巡检已常驻 A 机（老板要求「检测不能停」）**：`scripts/exit-watch.ps1` 只读查每个环境的出口时区/ASN 并与 profiles.json 比对；A 机计划任务 `XNOWPost-ExitWatch` 每 **30 分钟**跑，产物 `C:\XNOWPost-data\logs\exit-watch\`（latest.json / 日汇总 / alert.log）。首跑 00:55：探到 57，**时区不符 19 个**（与 12-26 审计吻合），TK30/YT01 探不到。脚本须存 **UTF-8 BOM**（PS 5.1 读无 BOM 中文会解析失败退 1）。
 - **未做**：没装机（A 机正在跑养号，老板说先不打扰）；**没动 A 机 `profiles.json`**（19 个号等下次各自启动时由软件自动改对）。P2 界面「指纹巡检」按钮未做；git 提交/tag 仍欠（`npm run release` 自检报 48 个未提交文件）。
-- **PROGRESS 瘦身（老板批准）**：12-25 两条旧断点 + 12-26 22:20 断点原文存 `PROGRESS-archive\archived-2026-12-25-slim-warmup.md`、`archived-2026-12-26-boot-guard.md`，正文压成一行/三行引用；文件 13959 B → 6865 B（48 行）。
 
 ## 上一条断点（2026-12-26 22:20，1.13.181 = 启动守卫误报修复）原文一字未删：`PROGRESS-archive\archived-2026-12-26-boot-guard.md`
 - 病根：`src/renderer/public/boot-guard.js` 8 秒硬判 + 全屏遮盖层无撤除路径 → B 机慢挂载（43~73 秒）时整屏红字盖死真界面。改轮询（8 秒起/1.5 秒一次/看 5 分钟）+ 有内容立刻撤遮盖 + 真白屏阈值 90 秒。单测 2111/2111/0。
