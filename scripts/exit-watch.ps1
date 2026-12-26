@@ -109,16 +109,37 @@ Add-Content -LiteralPath $dayLog -Encoding UTF8 -Value (
     $stamp, $rows.Count, $probed.Count, $bad.Count, $noProbe.Count, $asnTop
 )
 
-$problems = @()
-foreach ($r in $bad)     { $problems += "疑似时区不符 $($r.env)：指纹写 $($r.profileTz)，实际出口 $($r.exitTz)（$($r.city) $($r.ip)）" }
-foreach ($r in $noProbe) { $problems += "出口探不到 $($r.env)：端口 $($r.port) 没有回应（可能没在跑，或代理挂了）" }
+$problemPairs = @()
+foreach ($r in $bad)     { $problemPairs += [pscustomobject]@{ env = [string]$r.env; text = "疑似时区不符 $($r.env)：指纹写 $($r.profileTz)，实际出口 $($r.exitTz)（$($r.city) $($r.ip)）" } }
+foreach ($r in $noProbe) { $problemPairs += [pscustomobject]@{ env = [string]$r.env; text = "出口探不到 $($r.env)：端口 $($r.port) 没有回应（可能没在跑，或代理挂了）" } }
+$problems = @($problemPairs | ForEach-Object { $_.text })
 
-if ($problems.Count -gt 0) {
-    Add-Content -LiteralPath (Join-Path $OutDir 'alert.log') -Encoding UTF8 -Value (
-        "[{0}] {1} 项异常" -f $stamp, $problems.Count
+# alert.log 只记「变化」：每 30 分钟跑一次，同一批问题不该反复刷屏。
+# 上一轮异常名单存在 latest.json 里，比对出新增和恢复，只有名单变了才落一行。
+$prevBad = @()
+$prevPath = Join-Path $OutDir 'latest.json'
+if (Test-Path -LiteralPath $prevPath) {
+    try {
+        $prev = Get-Content -LiteralPath $prevPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prevBad = @($prev.rows | Where-Object { $_.mismatch -or (-not $_.probed) } | ForEach-Object { [string]$_.env })
+    } catch { $prevBad = @() }
+}
+$curBad  = @($rows | Where-Object { $_.mismatch -or (-not $_.probed) } | ForEach-Object { [string]$_.env })
+$added   = @($curBad  | Where-Object { $prevBad -notcontains $_ })
+$recovered = @($prevBad | Where-Object { $curBad  -notcontains $_ })
+
+if ($added.Count -gt 0 -or $recovered.Count -gt 0) {
+    $alertPath = Join-Path $OutDir 'alert.log'
+    Add-Content -LiteralPath $alertPath -Encoding UTF8 -Value (
+        "[{0}] 异常 {1} 个（新增 {2}，恢复 {3}）" -f $stamp, $curBad.Count, $added.Count, $recovered.Count
     )
-    foreach ($p in $problems) {
-        Add-Content -LiteralPath (Join-Path $OutDir 'alert.log') -Encoding UTF8 -Value ("    " + $p)
+    foreach ($pp in $problemPairs) {
+        if ($added -contains $pp.env) {
+            Add-Content -LiteralPath $alertPath -Encoding UTF8 -Value ("    新增 · " + $pp.text)
+        }
+    }
+    foreach ($env in $recovered) {
+        Add-Content -LiteralPath $alertPath -Encoding UTF8 -Value ("    恢复 · " + $env)
     }
 }
 
