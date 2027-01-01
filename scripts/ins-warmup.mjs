@@ -43,6 +43,19 @@ const OUT_DIR = path.join(DATA, 'data', 'warmup');
 const CFG_PATH = path.join(DATA, 'config', 'user.json');
 fs.ensureDirSync(OUT_DIR);
 
+/**
+ * 2027-01-01：调度器点了「停止这一轮」= 温和停 —— 当前这个号养完就收手，后面排队的号一个都不再开。
+ * 调度器把信号写在 <数据目录>/data/stop-request.json；只认本轮开始之后写的，上次残留的不算。
+ */
+const RUN_STARTED_MS = Date.now();
+function stopRequestedByUser() {
+  try {
+    const f = path.join(DATA, 'data', 'stop-request.json');
+    if (!fs.existsSync(f)) return false;
+    return fs.statSync(f).mtimeMs >= RUN_STARTED_MS - 2000;
+  } catch (_) { return false; }
+}
+
 /* ───────────── 参数 ───────────── */
 const argv = process.argv.slice(2);
 const has = (k) => argv.includes(k.startsWith('--') ? k : `--${k}`);
@@ -826,6 +839,12 @@ async function main() {
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     const env = String(a.bitEnvId || a.browserEnv || a.name).toUpperCase();
+    // 2027-01-01：用户点了「停止这一轮」→ 当前号已养完，剩下的号一个都不再开（温和停）
+    if (stopRequestedByUser()) {
+      const rest = list.slice(i).map((x) => String(x.bitEnvId || x.browserEnv || x.name).toUpperCase());
+      console.log(`⏹️ 收到停止：当前号已养完，剩下的 ${rest.length} 个号这轮不养了（${rest.join(', ')}）`);
+      break;
+    }
     const minutes = pickMinutes();
     // Reels 平均约 20 秒/条 → 每分钟 3 条，下限仍是 12 条
     MAX_VIDEOS = videosCapFor(minutes, VIDEOS_EXPLICIT, { perMinute: 3, floor: 12 });
@@ -849,7 +868,25 @@ async function main() {
       sleep,
     });
     if (attempt.value) results.push(attempt.value);
-    else results.push({ env, platform: 'instagram', ok: false, error: attempt.lastError && attempt.lastError.message, summary: { videos: 0, watchedSec: 0, likes: 0, follows: 0 }, problems: [String(attempt.lastError && attempt.lastError.message || '')] });
+    else {
+      /**
+       * 兜底对象必须自带 verdict。
+       *
+       * 2026-12-30 21:26 实机（A 机）：INS04 / INS06 都因 `Page.goto: NS_ERROR_NET_RESET` 重试后仍失败，
+       * 汇总行打出来是 `❌ INS06  undefined  看 0 条/0 秒 · 赞 0 · 关注 0` —— 原因只进了 problems，
+       * 界面上那行字变成了 undefined，等于把真实原因吞掉（和 12-27「槽吞账号失败」同一类问题）。
+       */
+      const why = String((attempt.lastError && attempt.lastError.message) || '').split('\n')[0].slice(0, 60);
+      results.push({
+        env,
+        platform: 'instagram',
+        ok: false,
+        error: attempt.lastError && attempt.lastError.message,
+        verdict: why ? `一条视频都没播起来（${why}）` : '一条视频都没播起来',
+        summary: { videos: 0, watchedSec: 0, likes: 0, follows: 0 },
+        problems: [String(attempt.lastError && attempt.lastError.message || '')],
+      });
+    }
     const gapSec = GAP_RANGE
       ? Math.round(GAP_RANGE[0] + Math.random() * (GAP_RANGE[1] - GAP_RANGE[0]))
       : GAP_SEC;

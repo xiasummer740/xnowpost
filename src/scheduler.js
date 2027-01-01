@@ -324,12 +324,10 @@ async function handleStopCurrent({ force = false } = {}) {
   const { pid, label, jobId } = CURRENT_RUN;
 
   if (!force) {
-    // 养号是刷推荐页：打断零损失（不产半成品、不重复计费），养号脚本又不认停止信号，
-    // 所以这一类直接按硬停走 —— 否则用户点了停止，整轮 45 分钟照样跑完，等于没停
-    if (CURRENT_JOB_META && CURRENT_JOB_META.mode === 'warmup') {
-      log('⏹️ 养号中途打断没有损失，直接停（不等当前号）');
-      return handleStopCurrent({ force: true });
-    }
+    // 2027-01-01（老板定的口径）：点一下「停止这一轮」= 温和停 —— 当前这个号养完/做完就收手，
+    // 不砍它；后面排队的（同槽剩下的 IG/YT、以及队列里还没轮到的每一轮）全部清掉，
+    // 这个组暂停、不再自动排新槽。养号脚本每养完一个号会看一次 data/stop-request.json（见三个 warmup 脚本）。
+    // 连当前这个号也要立刻断：再点一次（第二下 = force）。
     const already = CURRENT_RUN.stopRequested;
     CURRENT_RUN.stopRequested = true;
     STOP_SIGNALLED = true;
@@ -339,9 +337,16 @@ async function handleStopCurrent({ force = false } = {}) {
       // 已经请求过又点一次 = 用户等不及，直接硬停
       return handleStopCurrent({ force: true });
     }
-    log(`⏹️ 收到「停止这一轮」：${label || jobId || ''}（PID ${pid}）—— 当前这个号跑完就停，不再开下一个`);
-    log('   卡住不动的话，再点一次「立刻停止」才会直接结束了它。');
-    return { ok: true, soft: true, message: '当前号跑完就停' };
+    // 清空后面排队的（正在跑的这一个不动）。不先清的话：这一轮收尾后队列里下一条马上接手，
+    // 界面上「正在跑」永远不会消失 —— 2027-01-01 A 机 14:38 停止后 14:40 就自动接上了下一槽。
+    let cleared = 0;
+    try { cleared = RUN_QUEUE.cancelPending(); } catch (_) { cleared = 0; }
+    // 组暂停：不再每小时排新槽（不然清完队列，下一个整点又排 3 个进来）
+    const groupId = CURRENT_JOB_META && CURRENT_JOB_META.groupId;
+    pauseGroupAfterStop(groupId);
+    log(`⏹️ 收到「停止这一轮」：${label || jobId || ''}（PID ${pid}）—— 当前这个号跑完就停，后面排队的 ${cleared} 个全部清掉`);
+    log('   连当前这个号也要立刻断的话，再点一次「立刻停止」。');
+    return { ok: true, soft: true, cleared, message: '当前号跑完就停，后面排队的已清空（想立刻断再点一次）' };
   }
 
   CURRENT_RUN.stopRequested = true;
@@ -1464,7 +1469,24 @@ async function runJobTracked(job) {
   // 串行队列：cron 到点就入队；前面还没跑完就排队等着（老实现是 spawnSync 占死事件循环，
   // 跨过下一轮的分钟 = 那一轮当天静默消失。宁可晚几分钟，也不能悄悄少发一条）。
   // guard.key 一起传下去：万一这轮因为「等锁超时」被放弃，要能把刚登记的键撤回（见 executeJob）。
-  return RUN_QUEUE.push(() => executeJob(job, guard.key), job);
+  return RUN_QUEUE.push((item) => {
+    // 2027-01-01：排队期间用户点了「停止这一轮」→ 这一条已被清掉，不跑，只留个结论。
+    // 复审 S1：停止后约 3.5 秒内（组还没被置 paused、cron 还没重建）新触发的槽不在
+    // cancelPending 的名单里 —— 只要 STOP_SIGNALLED 还立着，同样不跑。
+    if ((item && item.cancelled) || STOP_SIGNALLED) {
+      log(`⏹️ 「${job.label || job.id}」还在排队就被停止清掉了 —— 这一轮不跑`);
+      if (job._group) {
+        try {
+          const r = applyGroupSlot(job, { result: 'skipped', reason: '已手动停止，后面排队的这一轮清掉了' });
+          if (r && r.key) log(`📋 组「${job._group.label || job._group.id}」槽 ${job._group.slotTime}：${r.summary}${r.finished ? ' → 收尾' : ''}`);
+        } catch (e) {
+          log(`⚠️ 清空排队任务的组状态回写失败: ${e.message}`);
+        }
+      }
+      return { result: 'skipped', skipped: true, cancelled: true, reason: '已手动停止，后面排队的这一轮清掉了' };
+    }
+    return executeJob(job, guard.key);
+  }, job);
 }
 
 /**
@@ -1636,9 +1658,37 @@ function disableGroupOnce(group, slotKey) {
   }
 }
 
+/**
+ * 2027-01-01：手动停止后把这个组在配置文件里置 paused —— 后面的槽不再排。
+ * 不置的话清完队列，下一个整点（loop 每小时）又排 3 个进来，「停止」看起来像没停。
+ * 要再跑：任务设定页点「恢复」。写盘走原子写，和「只跑一次」自动停用同一套。
+ */
+function pauseGroupAfterStop(groupId) {
+  try {
+    if (!groupId || !fs.existsSync(GROUPS_FILE)) return false;
+    const raw = fs.readJsonSync(GROUPS_FILE);
+    const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.groups) ? raw.groups : []);
+    let hit = null;
+    for (const g of list) {
+      if (g && Number(g.id) === Number(groupId) && g.paused !== true) { g.paused = true; hit = g; }
+    }
+    if (!hit) return false;
+    const out = Array.isArray(raw) ? list : { ...raw, groups: list, updatedAt: new Date().toISOString() };
+    writeJsonAtomicSync(GROUPS_FILE, out, 2);
+    log(`⏸️ 组「${hit.label || hit.id}」已暂停：后面不再自动排新槽（要再跑请在任务设定页点「恢复」）`);
+    return true;
+  } catch (e) {
+    log(`⚠️ 停止后暂停组失败（下一个整点可能还会自动排新槽）: ${e.message}`);
+    return false;
+  }
+}
+
 /** 真正跑一轮（已进入串行队列，同一时刻只有一个） */
 async function executeJob(job, firedKey = '') {
-  CURRENT_JOB_META = { jobId: job.id ?? null, label: job.label || '', mode: job.mode || '' };
+  CURRENT_JOB_META = {
+    jobId: job.id ?? null, label: job.label || '', mode: job.mode || '',
+    groupId: (job._group && job._group.id) || null,   // 手动停止时用它把组置暂停
+  };
   /**
    * 账号占位：这一轮要碰的环境先占住，别的轮次看到就退让（退让记 deferred，还能补）。
    *
@@ -1764,6 +1814,13 @@ async function executeJob(job, firedKey = '') {
     // 逐号结论优先用流式收集的那份；流式一条都没收到（老路径/异常退出）再退回扫缓冲行
     const streamedAccounts = runAccounts ? runAccounts.list() : [];
     runAccounts = null;
+    /**
+     * 2026-12-28：逐号结论要**同时**给两处用 —— 轮次记录（界面「已完成任务」表）
+     * 和组槽状态（首页那几个槽）。原来只算给轮次记录，组槽那一层什么都不知道，
+     * 于是 56 个号里 8 个没养起来（okCount=48），槽还是写「完成 1」。
+     * 算一次存在这里，两处共用同一份，口径不可能分叉。
+     */
+    const accs = streamedAccounts.length ? streamedAccounts : parseAccountResults(lines);
     try {
       // 会话目录从引擎自己的 `📅 …/am_0830` 行里取：比"猜最新目录"准，
       // 也不会把上一轮（或手动发布）的会话算成本轮产物。
@@ -1782,7 +1839,7 @@ async function executeJob(job, firedKey = '') {
         logFile: getLogPath(),
         // 逐号结论（谁成了、谁没成）：首页「已完成任务」表读的就是这个字段。
         // ⚠️ 不能用 lines 现算：批量轮一个号几百行，captureLines 早把前面的完成行淘汰了。
-        accounts: streamedAccounts.length ? streamedAccounts : parseAccountResults(lines),
+        accounts: accs,
         // 计划覆盖哪些号：界面拿它和 accounts 对比，缺的号灰着列出来（别让它"什么都没说"）。
         // 2026-12-13：planned 一律写**闹钟原本要养的整批**，预检跳过的号进 dropped（带原因）。
         // 界面按 planned - dropped 推出实际下发，于是「28 个号 · 跳过 1（TK05 未登录）· 缺 0」，
@@ -1816,6 +1873,8 @@ async function executeJob(job, firedKey = '') {
         // 2026-12-24：记账整段挪进纯函数 applyGroupOutcome（src/lazy-groups.js）。日期钉在 job._runDay
         // （触发那一刻），不再用完成时刻的 todayStr()；被去重跳过的一件记 skippedIds 而不是直接 return。
         // 手动停止（interrupted）/ 等补（deferred）不凑数、不收尾、不停用组；凑齐件数才停用「只跑一次」。
+        // 2026-12-28：把逐号结论捎给组槽，让「8 个号没养起来」在首页也看得见，不只在轮次记录里。
+        outcome.accounts = accs;
         const r = applyGroupSlot(job, outcome);
         if (r) {
           log(`📋 组「${g.label || g.id}」槽 ${g.slotTime}：${r.summary}${r.finished ? ` → ${r.status === 'partial' ? '有跳过也算收尾' : '收尾'}` : ''}`);

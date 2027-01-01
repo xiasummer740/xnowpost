@@ -94,6 +94,19 @@ const ACCOUNT_GAP = (() => {
 const OUT_DIR = dataPath('data', 'warmup');
 const LOG_JSONL = dataPath('data', 'warmup-log.jsonl');
 
+/**
+ * 2027-01-01：调度器点了「停止这一轮」= 温和停 —— 当前这个号养完就收手，后面排队的号一个都不再开。
+ * 调度器把信号写在 <数据目录>/data/stop-request.json；只认本轮开始之后写的，上次残留的不算。
+ */
+const RUN_STARTED_MS = Date.now();
+function stopRequestedByUser() {
+  try {
+    const f = dataPath('data', 'stop-request.json');
+    if (!fs.existsSync(f)) return false;
+    return fs.statSync(f).mtimeMs >= RUN_STARTED_MS - 2000;
+  } catch (_) { return false; }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rng = Math.random;
 const nowIso = () => new Date().toISOString();
@@ -552,9 +565,19 @@ async function warmOne(env, minutes) {
     let stuckStreak = 0;
     let lastId = '';
     let loops = 0;
+    /**
+     * 提前退场的真原因，必须交给 judgeWarmupRun。
+     *
+     * 2026-12-29/30 A 机实测：YT01 连续四轮 `6 条 / 真播 0 条 / 0 秒`，
+     * 流水里只有一条 `⚠️ YT01 看了 6 条（真播 0 条，共 0 秒） · 无动作`，
+     * 看不出是「连续 6 条放不起来熔断了」还是「跑了 8 分钟一条没播」——
+     * 实际开跑 127 秒就退场了。这里跟 tk-warmup.mjs 的 giveUp 保持同一口径。
+     */
+    let giveUp = '';
 
     while (videosLeft > 0 && Date.now() - startedAt < budgetMs) {
       if (++loops > MAX_VIDEOS * 6) {
+        giveUp = `循环 ${loops} 次都推不动同一条视频`;
         log('⚠️ 循环次数到上限（一直在同一条上推不动），本轮提前结束');
         break;
       }
@@ -569,6 +592,7 @@ async function warmOne(env, minutes) {
           log(`↻ 还停在第 ${records.length} 条（推不动，连续 ${stuckStreak} 次）—— 不重复记账，再推一次`);
           if (await advance(page)) stuckStreak = 0;
           else if (stuckStreak >= 2) {
+            giveUp = '连续 2 次都推不动，Shorts 流不换内容';
             log('❌ 连续 2 次都推不动：Shorts 流现在不换内容，本轮提前结束');
             break;
           }
@@ -599,6 +623,7 @@ async function warmOne(env, minutes) {
         await advance(page);
         videosLeft--;
         if (noPlayStreak >= 6) {
+          giveUp = `连续 ${noPlayStreak} 条放不起来，首页不给播`;
           log('❌ 连续 6 条都放不起来：这个号的 Shorts 现在不给播（可能要验证/被拦），本轮提前结束');
           break;
         }
@@ -657,6 +682,7 @@ async function warmOne(env, minutes) {
   const verdict = judgeWarmupRun(records, caps, {
     stuck: stuckEvents,
     planSec: Math.max(0, Number(minutes) || 0) * 60,
+    giveUp,
   });
   log(`${verdict.ok ? '✅' : '⚠️'} ${summarizeWarmup(verdict, env)}`);
   if (verdict.problems.length) log(`↳ ${verdict.problems.join('；')}`);
@@ -699,6 +725,12 @@ async function main() {
   const results = [];
   for (let i = 0; i < envs.length; i++) {
     const env = envs[i];
+    // 2027-01-01：用户点了「停止这一轮」→ 当前号已养完，剩下的号一个都不再开（温和停）
+    if (stopRequestedByUser()) {
+      const rest = envs.slice(i);
+      log(`⏹️ 收到停止：当前号已养完，剩下的 ${rest.length} 个号这轮不养了（${rest.join(', ')}）`);
+      break;
+    }
     try {
       const minutesForThis = planAccountMinutes(rng, MINUTES_RANGE);
       log(`🎲 ${env} 这次养 ${minutesForThis} 分钟`);

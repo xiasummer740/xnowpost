@@ -222,6 +222,44 @@ export function judgeWarmupRun(records = [], budgets = null, extra = {}) {
     problems.push(`看了 ${played.length} 条但只出现 ${distinct} 种不同视频，翻页多半没生效`);
   }
   if (list.length && watchedSec < 5) problems.push(`总观看只有 ${watchedSec} 秒，基本等于没看`);
+  /**
+   * 2026-12-28（TK56 假成功）：`videos` 记的是「尝试条数」，`playedCount` 才是真播。
+   *
+   * TK56 那天看了 32 条、只播成 26 条，中途连续 6 条放不起来触发熔断提前退场，
+   * 用时 352 秒 / 计划 900 秒 —— 却因为 352 > 900×0.25 逃过了下面那条「提前退场」
+   * 判据，整号记成 `ok: true`，于是 `okCount=48` 里混进一个白跑的号。
+   *
+   * 拆成两条独立判据，都用**确定事实**而不是比例猜：
+   *  · 调用方明确说「熔断了」（`extra.giveUp`）→ 直接进问题，这是它亲眼看到的；
+   *  · 没播成的条数差额 —— 拿绝对值不用比例：12-28 八个号正常波动最大只差 2 条
+   *    （TK49 44/42），差到 3 条以上已经不是误差，是有一部分根本没播。
+   */
+  const notPlayed = Math.max(0, list.length - played.length);
+  /**
+   * 用「最大连续未播条数」而不是「总差额」当判据（2026-12-28 复审建议后改）。
+   *
+   * 总差额会误判两头：
+   *  · 正常号最后一条没播完就收工，差额 1~2 条但**分散**，不是毛病；
+   *  · 真出问题的是**连续**起不来（TK56 就是连着 6 条），差额可能是 3 也可能是 20。
+   * 按连续数判，正常轮次余量从 1 条变成"只要不连到 3"，也不会因为一轮里
+   * 零散抖两下就把号判死。
+   */
+  let maxNoPlayStreak = 0;
+  let runNoPlay = 0;
+  for (const r of list) {
+    if (r && r.played) {
+      runNoPlay = 0;
+      continue;
+    }
+    runNoPlay += 1;
+    if (runNoPlay > maxNoPlayStreak) maxNoPlayStreak = runNoPlay;
+  }
+  const giveUp = String((extra && extra.giveUp) || '').trim();
+  if (giveUp) problems.push(`中途熔断：${giveUp}`);
+  // 样本 <8 条时不判（验收/演练/--minutes 1 本来就只看几条，误伤没意义）
+  if (list.length >= 8 && maxNoPlayStreak >= 3) {
+    problems.push(`连续 ${maxNoPlayStreak} 条视频没能播放（播放被拦或白屏）`);
+  }
   // 2026-12-14：按钮读不到的条数必须进问题列表。
   // 原来只在日志里提示一次「页面结构可能变了」，台账里一个字都看不出来 ——
   // 16:28 那轮 TK01 看了 38 条 / 557 秒、零动作，事后只能翻日志猜是"概率没中"还是"选择器瞎了"。
@@ -262,6 +300,8 @@ export function judgeWarmupRun(records = [], budgets = null, extra = {}) {
     loginBlocked: !!(extra && extra.loginBlocked),
     videos: list.length,
     playedCount: played.length,
+    notPlayed,
+    maxNoPlayStreak,
     distinctVideos: distinct,
     stuck,
     watchedSec,

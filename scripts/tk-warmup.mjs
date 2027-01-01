@@ -116,6 +116,19 @@ const OUT_DIR = dataPath('data', 'warmup');
 const LOG_JSONL = dataPath('data', 'warmup-log.jsonl');
 
 /**
+ * 2027-01-01：调度器点了「停止这一轮」= 温和停 —— 当前这个号养完就收手，后面排队的号一个都不再开。
+ * 调度器把信号写在 <数据目录>/data/stop-request.json；只认本轮开始之后写的，上次残留的不算。
+ */
+const RUN_STARTED_MS = Date.now();
+function stopRequestedByUser() {
+  try {
+    const f = dataPath('data', 'stop-request.json');
+    if (!fs.existsSync(f)) return false;
+    return fs.statSync(f).mtimeMs >= RUN_STARTED_MS - 2000;
+  } catch (_) { return false; }
+}
+
+/**
  * 养号总截止时间（2026-12-14 老板要求）。
  *
  * 痛点：原来只有「每号几分钟」，没有「养到几点停」。12 个号 × 15~20 分钟
@@ -1103,6 +1116,10 @@ async function warmOne(env, minutes) {
   // 掉登录是靠 URL 抓到的（true），还是靠弹层特征抓到的（false）——
   // 收尾写证据时按这个决定文案，别把 /foryou 说成「被重定向到登录页」。
   let loginByUrl = false;
+  // 2026-12-28（TK56 假成功）：中途因为「连续放不起来」熔断退场时，把这个事实交给判定。
+  // 原来只有日志那一行 `❌ 连续 6 条都放不起来`，判定层完全不知道，
+  // 于是 352 秒 / 计划 900 秒的一轮只要过了 25% 的线就记成 ok。
+  let giveUp = '';
   const { page } = await openFoxPage(env, BASE);
   try {
     const opened = await openFeedAndPlay(page);
@@ -1146,6 +1163,7 @@ async function warmOne(env, minutes) {
       await dismissNotices(page);
       if (++loops > MAX_VIDEOS * 6) {
         log('   ⚠️ 循环次数到上限（一直在同一条上推不动），本轮提前结束');
+        giveUp = `循环 ${loops} 次都推不动同一条视频`;
         break;
       }
       // 上一条看完后没推动页面：这条视频已经看过了，不重复看、不重复记账，先把页面推过去
@@ -1196,6 +1214,7 @@ async function warmOne(env, minutes) {
               log('   ⌨️ 连推两次不动，改成只按 ↓ 键强推（不点箭头）');
               if (await nextVideo(page, { forceKey: true })) { stuckStreak = 0; continue; }
               log('   ❌ 箭头、键盘 ↓、JS 滚都不换条：这个号的推荐页现在不换内容，本轮提前结束');
+              giveUp = '箭头 / 键盘 ↓ / JS 滚都不换条，推荐页不换内容';
               break;
             }
           }
@@ -1221,6 +1240,7 @@ async function warmOne(env, minutes) {
         // 连续 6 条都放不起来就认输退出，把真相写进 problems。
         if (noPlayStreak >= 6) {
           log('   ❌ 连续 6 条都放不起来：这个号的首页现在不给播（大概率要验证/被拦），本轮提前结束');
+          giveUp = `连续 ${noPlayStreak} 条放不起来，首页不给播`;
           break;   // 不 throw：保留已看到的记录，由 judgeWarmupRun 判「一条都没播」
         }
         continue;
@@ -1352,6 +1372,9 @@ async function warmOne(env, minutes) {
   const verdict = judgeWarmupRun(records, caps, {
     stuck: stuckEvents,
     planSec: Math.max(0, Number(minutes) || 0) * 60,
+    // 2026-12-28：熔断退场必须在判定里留痕，否则「看了 32 条只播 26 条、
+    // 用时 352/900 秒」的一轮会因为 352 > 900×0.25 被判成功。
+    giveUp,
     // 2026-12-14 复审 P1：不加这一行，warmup.js 里那条「读不到动作按钮」判据永远拿 0，
     // 等于白加（TK01 38 条零动作那种情况在台账里还是看不出来）。
     noBtn: noBtnCount,
@@ -1475,6 +1498,12 @@ async function main() {
   }
   for (let i = 0; i < envs.length; i++) {
     const env = envs[i];
+    // 2027-01-01：用户点了「停止这一轮」→ 当前号已养完，剩下的号一个都不再开（温和停）
+    if (stopRequestedByUser()) {
+      const rest = envs.slice(i);
+      log(`⏹️ 收到停止：当前号已养完，剩下的 ${rest.length} 个号这轮不养了（${rest.join(', ')}）`);
+      break;
+    }
     // 总截止：到点就不再开下一个号（当前号已正常收尾，不强杀，成果都落盘了）
     if (Date.now() >= endBeforeMs()) {
       const rest = envs.slice(i);
@@ -1525,7 +1554,9 @@ async function main() {
   const evidence = flushEvidence(true);
   fs.appendFileSync(
     LOG_JSONL,
-    JSON.stringify({ at: evidence.at, accounts: envs, ok: okCount, videos: totalVideos, sec: totalSec, actions: totalActions, dryRun: DRY }) + '\n',
+    // 2026-12-28：补 platform —— 三条养号流水共写这个 jsonl，YouTube 那条本来就带，
+    // TikTok 这条没带，于是 167 行里 139 行看不出是哪个平台的。
+    JSON.stringify({ at: evidence.at, platform: 'tiktok', accounts: envs, ok: okCount, videos: totalVideos, sec: totalSec, actions: totalActions, dryRun: DRY }) + '\n',
     'utf-8',
   );
 

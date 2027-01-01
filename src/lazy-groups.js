@@ -218,9 +218,12 @@ export function applyGroupOutcome(state, { job, runDay, tasks, once = false, out
   if (!Array.isArray(cur.skippedIds)) cur.skippedIds = [];   // 老状态文件没这个字段
   if (!Array.isArray(cur.jobIds)) cur.jobIds = [];
   if (!Array.isArray(cur.failedIds)) cur.failedIds = [];      // 2026-12-25 新增：失败件单记一栏
+  if (!Array.isArray(cur.failedAccounts)) cur.failedAccounts = [];   // 2026-12-28 新增：账号级失败
   if (!cur.jobIds.includes(job.id)) cur.jobIds.push(job.id);
   st[key] = cur;
-  const line = () => `完成 ${cur.doneIds.length}、跳过 ${cur.skippedIds.length}` + (cur.failedIds.length ? `、失败 ${cur.failedIds.length}` : '');
+  const line = () => `完成 ${cur.doneIds.length}、跳过 ${cur.skippedIds.length}`
+    + (cur.failedIds.length ? `、失败 ${cur.failedIds.length}` : '')
+    + (cur.failedAccounts.length ? `、账号没养成 ${cur.failedAccounts.length}（${cur.failedAccounts.slice(0, 8).join(' ')}${cur.failedAccounts.length > 8 ? ' …' : ''}）` : '');
 
   if (outcome.result === 'interrupted') {
     // 手动停的组不自动禁用（老板可能还要接着跑），也不凑数
@@ -242,6 +245,44 @@ export function applyGroupOutcome(state, { job, runDay, tasks, once = false, out
   // 现在单记 failedIds：凑数口径不变（三件齐了照样收尾，失败号不会把组卡在 running），
   // 但完成数从此可信，槽状态至少是 partial。
   const isFail = outcome.result === 'failed';
+  /**
+   * 2026-12-28：件级 ok 不等于号级养成。
+   *
+   * 12-27 那轮 56 个 TK 号里 8 个没养起来（`okCount=48 / plannedCount=56`），
+   * 但那一件 job 自己判的是 `partial`（退出码 4），到这一层只判 `=== 'failed'`，
+   * 于是它落进下面的 else 分支 → 进 `doneIds` → 槽状态 `done`、`failedIds: []`。
+   * 界面上那一格写着「完成 1、跳过 0」，8 个白跑的号一个字都没有。
+   *
+   * 现在把 job 带回来的逐号结论（`outcome.accounts`，结构 `{env, level, text}`，
+   * level 取 ok/warn/error；来源同一份 `parseAccountResults`，和「已完成任务」表同口径）
+   * 里的 error 号单独记进 `failedAccounts`。**不改 doneIds 的口径** —— 那一件确实跑过了、
+   * 不该被重跑，只是结果得看得见。所以：
+   *   · 凑数照旧（不让一个部分失败的 job 把组卡在 running）；
+   *   · failedAccounts 非空 → 状态至少 partial，摘要带上号名。
+   */
+  const accs = Array.isArray(outcome.accounts) ? outcome.accounts : [];
+  /**
+   * ⚠️ 这里必须连 `warn` 一起算，不能只挑 `error`（2026-12-28 复审抓出来的阻断级）。
+   *
+   * 养号脚本的收尾行是 `${verdict.ok ? '✅' : '⚠️'} …`（scripts/tk-warmup.mjs:1365），
+   * 而 `parseAccountLine` 把 ⚠️ 映射成 `warn`、只有**抛异常**那条 catch 才打 `❌` → `error`
+   * （src/run-accounts.js:17-21、tk-warmup.mjs:1507）。
+   * 12-27 那 8 个号（TK23/25/26/27/35 掉登录、TK08/TK32/TK37 播放与按钮异常）
+   * 全是"跑完了但判定没过"，落到的都是 `warn` —— 只挑 error 等于一个都抓不到，
+   * 槽上照样只写「完成 1」，这次修的白修。
+   *
+   * 为什么 warn 就该算：`warn` 的定义就是「这个号 ok=false」（`run-level.js:111-112`
+   * 也靠它给整轮染黄牌）。真相在 `text` 里那句「掉登录 / N 条读不到动作按钮 / 提前退场」。
+   */
+  const badAccs = accs
+    .filter((a) => a && (a.level === 'error' || a.level === 'warn') && String(a.env || '').trim())
+    .map((a) => String(a.env).trim().toUpperCase());
+  if (badAccs.length) {
+    for (const env of badAccs) {
+      if (!cur.failedAccounts.includes(env)) cur.failedAccounts.push(env);
+    }
+  }
+  const accountFail = cur.failedAccounts.length > 0;
   let added = false;
   if (isSkip) {
     if (!cur.skippedIds.includes(job.id) && !cur.doneIds.includes(job.id)) {
@@ -268,7 +309,12 @@ export function applyGroupOutcome(state, { job, runDay, tasks, once = false, out
   const accounted = cur.doneIds.length + cur.skippedIds.length + cur.failedIds.length;
   // 只有「这一件真的让槽凑齐」才算收尾：同一件重复到账不再二次收尾/二次停用组
   const finished = added && accounted >= need;
-  cur.status = !finished ? 'running' : (cur.skippedIds.length > 0 || cur.failedIds.length > 0 ? 'partial' : 'done');
+  // 2026-12-28：账号级失败也算「这一槽没全成」—— 否则 8 个号白跑的一轮，槽照样报 done。
+  cur.status = !finished
+    ? 'running'
+    : (cur.skippedIds.length > 0 || cur.failedIds.length > 0 || accountFail || outcome.result === 'partial'
+      ? 'partial'
+      : 'done');
   cur.reason = outcome.result === 'ok' ? '' : String(outcome.reason || outcome.result || '');
   cur.updatedAt = now;
   if (finished) cur.finishedAt = now;
@@ -279,6 +325,7 @@ export function applyGroupOutcome(state, { job, runDay, tasks, once = false, out
     done: cur.doneIds.length,
     skipped: cur.skippedIds.length,
     failed: cur.failedIds.length,
+    failedAccounts: cur.failedAccounts.slice(),
     finished,
     summary: `${line()}${once ? '（只跑一次）' : ''}`,
   };

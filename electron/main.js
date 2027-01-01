@@ -3515,9 +3515,10 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
       } catch (_) { return null; }
     })();
     if (!cur || !cur.pid) return { ok: false, message: '现在没有正在跑的任务' };
-    // 养号打断没损失（不产半成品、不重复计费），养号脚本也不认停止信号 → 一律按硬停走
+    // 2027-01-01：养号也走温和停 —— 当前这个号养完再停，后面排队的全部清空（养号脚本每养完一个号看 stop-request.json）；
+    // 连当前这个号也要立刻断 = 再点一次（force）
     const isWarmup = String(cur.mode || '') === 'warmup';
-    const hard = force || isWarmup;
+    const hard = force;
 
     // 停止信号文件：engine 侧收尾用。force 时也写，它一看到就尽快退出，双保险
     try {
@@ -3537,12 +3538,12 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
     } catch (_) { sent = false; }
 
     if (sent && !hard) {
-      addLog('warning', `⏸️ 已请求停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）—— 当前这个号跑完就停，剩下的号不开了`);
-      return { ok: true, soft: true, message: '当前号跑完就停（想立刻断再点一次）' };
+      addLog('warning', `⏸️ 已请求停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）—— 当前这个号跑完就停，后面排队的全部清掉`);
+      return { ok: true, soft: true, message: '当前号跑完就停，后面排队的已清空（想立刻断再点一次）' };
     }
     if (sent && hard) {
-      addLog('warning', `🛑 已请求立刻停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）${isWarmup ? ' —— 养号打断没损失，不等当前号' : ''}`);
-      return { ok: true, message: isWarmup ? '已停止（养号打断没有损失）' : '已强制停止' };
+      addLog('warning', `🛑 已请求立刻停止：${cur.label || cur.jobId || ''}（PID ${cur.pid}）${isWarmup ? ' —— 连当前这个号一起断（养号打断没损失）' : ''}`);
+      return { ok: true, message: isWarmup ? '已停止（连当前这个号一起断了）' : '已强制停止' };
     }
     // 调度器不在（或 stdin 已关）：温和停没人执行，只能直接杀树 —— 否则这一轮会一直跑下去
     try {

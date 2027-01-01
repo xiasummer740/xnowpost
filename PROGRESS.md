@@ -4,30 +4,25 @@
 - 复查：`pwsh -NoProfile -File .tmp\check-b-pure.ps1` → 期望 `纯净=true 违规项=0`（装机脚本自己写的 `xn-*.txt/.reg` 探针要 `deleteFileInGuest` 清掉再复查）。
 - 以后验界面先本地单测/离线脚本，必须真机点一次就用 B 机，验完删 `%APPDATA%\xnowpost`。
 
-## 当前断点（2026-12-27 00:40，1.13.182 = 指纹时区跟随出口，**已发布 GitHub Release**）
+## 当前断点（2027-01-01，修「停止这一轮」= 温和停；A 机只读、没装，只装 B 机）
 
-- **「虚拟机逻辑层也有问题吧」的答案：不是虚拟机**。B 机那张 ipip.la 截图是 **Edge 裸浏览器**（进程只有 `msedge`，无 camoufox/XNOWPost）；B 机系统 `China Standard Time` + `zh-CN`，Edge 照实上报；而 B 机靠 VMware NAT 走宿主的美国全局代理（B 机公网出口 `204.202.4.94` San Jose，与宿主完全相同）→「北京时间 + 美国 IP」必然扣 55 分。任何中文 Windows 直连美国 IP 打开都一样，与虚拟化无关。
-- **顺手查出 A 机真问题（59 个号逐端口 `curl --socks5-hostname` 实测，零失败）**：**19 个号（32%）时区与出口不符**，每号白扣 30 分 —— 17 个是「指纹写洛杉矶、出口在东岸/中部」（INS04 INS06 TK04 TK18 TK24 TK25 TK32 TK34 TK38 TK41 TK44 TK45 TK47 TK48 TK52 TK54 TK56），2 个是「指纹写纽约、出口已漂到洛杉矶」（TK07 TK09）。`locale` 59 个全 `en-US`，语言这一项全对。表：`.tmp\A机时区审计-1226.md`；原始 `.tmp\vmA-tz-all.txt`。
-- **跟掉登录的对应**：TK25 命中（出口 Washington / 指纹洛杉矶）；TK23 TK26 TK27 出口与指纹都是洛杉矶 → **一致**，掉登录另有原因，别全算在这条上。
-- **改法（已实现）**：新增 `src/collector/exit-geo.js`（内核 `/profiles/<env>/ip-check` 拿 `exit_ip` → ip-api batch 直返 `timezone`，30 分钟缓存，失败返回 null 绝不猜）；`env-defaults.js` 加 `exitGeo` / `correctByExit` / `locale===null`；`main.js` 建环境改用城市级时区、**每次 `envs:start` 启动前按出口校正并 `addLog('warning')` 留痕**（`ipCheckTimeout: 8000` 不让启动陪等）；`account-health.js` 时区判据从「大洲」升级到「城市」，查不到出口时区退回大洲。
-- **单测**：`tests 2129 / pass 2129 / fail 0 / suites 105`（基线 2111，+18 条 `tests/unit/exit-geo.test.js`；`c-audit-fixes.test.js` 的 C5 断言跟着改）。
-- **复审降级**：`summer2` → 429、`qiniu-plan` → 522，两次零产出 → 主会话自查 `.tmp\review-exit-geo.md`（A~F 六问；必改 2 条已修：纠正要写日志、ip-api 超时 8s→5s）。
-- **已发布** <https://github.com/xiasummer740/xnowpost/releases/tag/v1.13.182> —— 非草稿、非预发布、Latest；资产 `XNOWPost-Setup-1.13.182.exe` 239.2 MB + blockmap + `latest.yml`。`npm run package` exit 0（第一次 nsis 报 ERR_ELECTRON_BUILDER_CANNOT_EXECUTE，脚本自动重试第 2 次过）。界面截图 `output\202612270020-dev-182-main.png`（979×639，左上角 v1.13.182）。
-- **A 机出口 ASN 全测（59 个端口，1 条没回）**：AS2914 NTT America **51 个（86%）**、AS3257 GTT 5 个、AS7018 AT&T 2 个；`157.238.0.0/16` 里挤了 **14 个号**、`198.65.0.0/16` 9 个 —— 「一号一个 SK5」只保证隧道独立，不保证线路分散。表：`.tmp\A机出口ASN全测-1227.md`。
-- **出口巡检已常驻 A 机（老板要求「检测不能停」）**：`scripts/exit-watch.ps1` 只读查每个环境的出口时区/ASN 并与 profiles.json 比对；A 机计划任务 `XNOWPost-ExitWatch` 每 **30 分钟**跑，产物 `C:\XNOWPost-data\logs\exit-watch\`（latest.json / 日汇总 / alert.log 只在异常名单变化时追加）。首跑 00:55：探到 57，**时区不符 19 个**（与 12-26 审计吻合），TK30/YT01 探不到。脚本须存 **UTF-8 BOM**（PS 5.1 读无 BOM 中文会解析失败退 1）。
-- **未做**：没装机（A 机正在跑养号，老板说先不打扰）；**没动 A 机 `profiles.json`**（19 个号等下次各自启动时由软件自动改对）。P2 界面「指纹巡检」按钮未做；git 提交/tag 仍欠（`npm run release` 自检报 48 个未提交文件）。
+- 现场（`.tmp\A机观察-20261228至1230.md`）：A 机 14:38 三次点停止都真杀了进程（PID 9892/5656），但同槽接着开 INS/YT，YT 14:40:45 收尾后队列下一槽「养号 1228·12:04」（56 号）立刻接手 → 界面「正在跑」从没消失。真因：①`electron/main.js` `hard = force || isWarmup` 把养号强转硬停；②`src/serial-queue.js` 只能 push 不能清；③组每整点还在排新槽（loop 硬编码 1 小时，本次没改）。
+- 口径（老板）：点一次 = 当前这个号做完就停、后面排队的全部清掉、组暂停（`paused:true` 写进 `config/schedule-groups.json`，要再跑点「恢复」）；**再点一次 = 硬停**。
+- 改动（备份 `.snapshot\20270101-155921-softstop\`）：`src/serial-queue.js` 加 `waiting/cancelPending()/pending`、`fn(item)`；`src/scheduler.js` `handleStopCurrent` 软停分支 + `pauseGroupAfterStop()` + `runJobTracked` 接 `item.cancelled`（回写 skipped）+ `CURRENT_JOB_META.groupId`；`electron/main.js` `const hard = force;`；`scripts/{tk,yt,ins}-warmup.mjs` 账号循环开头 `stopRequestedByUser()`（`data/stop-request.json` 的 mtime ≥ 本轮开始-2s → break）；新增 `tests/unit/softstop-0101.test.js` 6 例。
+- 单测 `tests 2151 / suites 105 / pass 2151 / fail 0`（动前基线 2145）。复审 `.tmp\review-softstop-0101.md`：可发布、0 阻断、5 建议；S1（停止后 ~3.5s 窗口新触发的槽会真跑）已采纳修掉（`runJobTracked` 加 `|| STOP_SIGNALLED`），S2–S5 记录未改。diff `.tmp\softstop-0101.diff`。离线重打包 `node scripts/package.mjs --no-publish`（`release\XNOWPost-Setup-1.13.182.exe`，版本号不 bump）。
+- **发布（2027-01-01）**：版本号 `1.13.183`，改动一次提交 + annotated tag `v1.13.183` + 推送 `origin public-clean` + `npm run package` 上传 GitHub release（`xiasummer740/xnowpost`）。A 机走内置 updater 自动升（它检查的就是这个 release）。
+- **欠着**：A 机没装新版（等拍板）；P0 loop 语义没修（排队积压 96，一天净增 30）；updater `1.13.182→1.13.182` 噪音；`yt-warmup` 的 `noBtn/loginBlocked` 未传 judge；`usermedia.test.js` 偶发 flaky；B 机没配代理 → 真跑一轮养号没验。
+- **B 机已验（2027-01-01 16:2x–16:3x）**：`release\XNOWPost-Setup-1.13.182.exe` 250,870,014 B mtime 16:21:56 md5 `11157742D408B4273DA3BB5D79134890`（包内 `win-unpacked\XNOWPost.exe` md5 `52951D8A60FAD3351CF1038DF8C35C8C`）；卸旧装新走 `B-prep.ps1`（杀进程+删安装目录+删旧安装包）→ 传包 143s → `B-repair.ps1` 轮询 `COMPLETE at i=40 src=147 scripts=20 config=6`；装后 6 个文件 MD5 与宿主 unpacked 完全一致（`src\scheduler.js` 9C15D177…、`src\serial-queue.js` 90187C91…、三 warmup 与 `src\platforms\index.js` 同）；`scheduler.js` 含 `cancelPending`/`pauseGroupAfterStop`/`if ((item && item.cancelled) || STOP_SIGNALLED)`/`groupId: (job._group`，三脚本含 `RUN_STARTED_MS`/`stopRequestedByUser`/`RUN_STARTED_MS - 2000`/中文「收到停止：当前号已养完」；`-interactive` 启动 pid 9984 存活 + `node#8360` 调度进程在跑、日志无 `platforms.json` 告警，截图 `output\B-ui-20270101-ss.png`（1182×789 65398 B，v1.13.182 控制台）；验完杀进程删 `%APPDATA%\xnowpost`（`data_after=False procs=空 exe=True cfree=31.72GB`），安装包副本已删。`verify-delivery --skip-tests` ✅（识别该截图）。
+
+## 上一条断点（2026-12-31 23:00，盯 A 机三天 + 修三处「失败原因看不见」+ B 机装机验证）原文一字未删：`PROGRESS-archive\archived-2026-12-31-warmfix.md`
+- 摘要：三处修复 = `ins-warmup.mjs` 重试兜底漏 `verdict`、`yt-warmup.mjs` 三处提前退场没传 `giveUp`（6 条 = `yt-warmup.mjs:601` 熔断阈值，127 秒退场）、`src/platforms/index.js` 打包后读不到 `config/platforms.json`（改读 `app.asar.unpacked/config/`）。单测 2145。B 机装 1.13.182 验过：6 处代码核对、`UNPACKED_MODULE` 六平台、`judgeWarmupRun` 三例、界面截图 `output\B-ui-20270101.png` 与 `-plat.png`（六平台卡片），验完杀进程删 `%APPDATA%\xnowpost`。
+- 上一条里的 A 机三日账（TikTok 五轮 48/49/47/49/50、YT 四轮 ok=0、死号 TK23/25/26/27/35、P0 排队雪崩两条路待拍、01-01 12:28 出口线路塌方 45 次 NET_RESET）见归档文件与 `.tmp\A机观察-20261228至1230.md`。
+
+## 上一条断点（2026-12-27 00:40，1.13.182 = 指纹时区跟随出口）原文一字未删：`PROGRESS-archive\archived-2026-12-27-exit-geo.md`
 
 ## 上一条断点（2026-12-26 22:20，1.13.181 = 启动守卫误报修复）原文一字未删：`PROGRESS-archive\archived-2026-12-26-boot-guard.md`
-- 病根：`src/renderer/public/boot-guard.js` 8 秒硬判 + 全屏遮盖层无撤除路径 → B 机慢挂载（43~73 秒）时整屏红字盖死真界面。改轮询（8 秒起/1.5 秒一次/看 5 分钟）+ 有内容立刻撤遮盖 + 真白屏阈值 90 秒。单测 2111/2111/0。
-- B 机 1.13.181 实测：启动 73 秒挂载正常、`MOUNT EMPTY|BOOT ERROR` 计数 0。新登记未修：updater「当前版本」显示不一致、下载残留约 750 MB 不清理。
 
-## 上一条断点（2026-12-26 19:55，1.13.179 已发布 GitHub Release，A 机等老板自己更新）
-
-- **已发布** <https://github.com/xiasummer740/xnowpost/releases/tag/v1.13.179> —— Latest、非草稿；资产 `XNOWPost-Setup-1.13.179.exe` 250,857,180 B + blockmap + latest.yml（version 1.13.179，releaseDate 2026-12-26T11:50:39Z）。`npm run package` 退出码 0（verify → verify-no-secrets → nsis → 上传）。
-- 内容：`scripts/tk-warmup.mjs` 的 `ensurePlaying` 改成每条视频 14,000ms 预算（原固定 3 次只等 4.5 秒）；本次另修 3 行缩进（无功能影响）。`npm test` 2102/2102/0（105 suites，基线 2102）；界面截图 `output\20261226114-dev-179-main.png`（左上角 1.13.179）。
-- 复审：子代理 4 次派单全被通道 429/522 挡下 → 主会话自查降级报告 `.tmp\review-179-release.md`（结论：可发布；建议级 1 条 = 连续白屏时 6×14 秒止损偏长，下版可动态缩短预算）。
-- **未做**：git 提交与 tag（`npm run release` 这半件在 178 时就欠着，本次也没补）；A 机更新由老板自己来；A 机 vmnat 假活自愈脚本仍没装（今天复发 2 次，重启即愈）。
-- A 机 12-25/26 全天账：47 条「没能播放」、4 个号掉登录（TK23/25/26/27）、4 个闹钟全 disabled；总结在 `.tmp\A机问题总结-20261226.md`，盯梢记录 `.tmp\watch-log.md`。
+## 上一条断点（2026-12-26 19:55，1.13.179 已发布）原文一字未删：`PROGRESS-archive\archived-2026-12-26-1.13.179.md`
 
 ## 上一条断点（2026-12-25 20:35，A 机瘦身 + B 机挂起 + 养号守门单测）原文一字未删：`PROGRESS-archive\archived-2026-12-25-slim-warmup.md`
 
@@ -48,3 +43,6 @@
 4. guest 端 `mouse_event` 的 `dwData` 必须声明成 `int`；点击前要 `ShowWindow` + `SetForegroundWindow`。
 5. `runProgramInGuest -File <ps1>` 偶发整段不执行（无输出无报错），可靠做法是 `-EncodedCommand <base64(UTF-16LE)>` 或写文件后拉回结果。
 6. 本机起 Electron 必须清 `ELECTRON_RUN_AS_NODE=1`，否则以 node 模式跑、报 `requestSingleInstanceLock` undefined 秒退。
+7. B 机装了 6 项校验全 OK 但 EXE 秒退 `code=-1073741701`（`0xC000007B`）= 安装被中途打断的半成品（`unpacked` 缺 `src`/`scripts`/`kernel`，EXE 哈希 ≠ 宿主）→ 删整目录重装，轮询到 `src`≥147 + `scripts`≥20 才算成；且 `runProgramInGuest` 不加 `-interactive` 落 session 0，软件自己写 `launch.log` 后让出锁退出（不是坏了）。
+8. B 机 `%APPDATA%\xnowpost\logs\crash.log` 能涨到 34 GB（把 C 盘吃到 1.13 GB）→ 装机前先看 C free，验完连目录一起删。
+9. `vmrun runProgramInGuest` 的 `-interactive` 必须放在 **vmx 路径之后**（`runProgramInGuest <vmx> -interactive <program> …`）；放子命令前会被当成 vmx 文件报 `unknown file suffix`。不加它落 session 0 → 软件写两行日志即退出。

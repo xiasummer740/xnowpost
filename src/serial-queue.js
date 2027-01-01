@@ -23,16 +23,22 @@ export function createSerialQueue(opts = {}) {
   let tail = Promise.resolve();
   let depth = 0;      // 正在跑 + 已排队
   let maxSeen = 0;
+  // 还没轮到的任务（2027-01-01：点「停止」时要把它们一次性清掉）
+  const waiting = new Set();
 
   return {
     /** 当前积压（含正在跑的那一个） */
     get depth() { return depth; },
     /** 历史最大积压，便于事后看"这轮到底排了多少" */
     get maxSeen() { return maxSeen; },
+    /** 还在排队、没轮到的个数（不含正在跑的那一个） */
+    get pending() { return waiting.size; },
 
     /**
      * 入队一个任务。返回的 Promise 就是该任务的最终结果（失败会 reject）。
      * 注意：即使 fn 抛错，队列本身也不会卡住（内部吞掉异常继续下一个）。
+     * fn 会收到 item（`{ cancelled, meta }`）：被 cancelPending() 清掉的那几项
+     * 由任务自己决定怎么收尾（跳过并记账），队列只负责把 cancelled 标出来。
      */
     push(fn, meta = null) {
       depth += 1;
@@ -42,10 +48,27 @@ export function createSerialQueue(opts = {}) {
           try { onQueued(depth - 1, meta); } catch (_) { /* 日志失败不影响队列 */ }
         }
       }
-      const run = tail.then(() => fn());
+      const item = { cancelled: false, meta };
+      waiting.add(item);
+      const run = tail.then(() => {
+        waiting.delete(item);
+        return fn(item);
+      });
       // 队列自身永不 reject：否则一次失败会把后面的任务全部带崩
       tail = run.then(() => {}, () => {}).finally(() => { depth -= 1; });
       return run;
+    },
+
+    /**
+     * 清空「还在排队、没轮到」的任务：轮到它们时 item.cancelled 为真，任务自己跳过。
+     * 正在跑的那一个不动。返回被清掉的个数。
+     */
+    cancelPending() {
+      let n = 0;
+      for (const it of waiting) {
+        if (!it.cancelled) { it.cancelled = true; n += 1; }
+      }
+      return n;
     },
   };
 }

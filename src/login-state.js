@@ -135,11 +135,42 @@ export async function checkLogin(env, opts = {}) {
     return out;
   }
 
-  /** 按一组 host 查一次；返回 {total, session} 或 null（读失败） */
+  /**
+   * 按一组 host 查一次；返回 `{total, session, alive}`，读失败返回 null。
+   *
+   * 2026-12-28（老板问「账号都显示已登录，没看到掉登录」）：
+   * 只判「cookie 存在」是不够的。TK23/25/26/27/35 五个号 12-27 凌晨 01:14 就掉了登录，
+   * 本地 cookies.sqlite 里四条 session cookie 一条不少，界面从早到晚一路报
+   * 「已登录（4 个 session cookie）」，直到晚上养号真打开页面撞上
+   * `[data-e2e="login-modal"]` 才暴露 —— 等于这一整天的预检都在说假话。
+   *
+   * 加一列 `alive`：session cookie 里**还没过期**的条数。`expiry=0` 是会话 cookie
+   * （关浏览器失效，浏览器持久化的库里通常不是 0），按「未过期」算。
+   * 老库/假库没有 `expiry` 列时（单测的假表就两列）查询会抛，这里退回原查询并把
+   * `alive` 记成 -1（= 没查出来），判定层照旧只看存在性 —— 不能因为读不到新列就误杀。
+   */
   const probeHosts = (db, hosts, sessionNames = SESSION_COOKIES) => {
+    const ph = sessionNames.map(() => '?').join(',');
+    const hostClause = hosts.map(() => 'host LIKE ?').join(' OR ');
     try {
-      const ph = sessionNames.map(() => '?').join(',');
-      const hostClause = hosts.map(() => 'host LIKE ?').join(' OR ');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN name IN (${ph}) THEN 1 ELSE 0 END) AS session,
+                  SUM(CASE WHEN name IN (${ph}) AND (expiry = 0 OR expiry > ?) THEN 1 ELSE 0 END) AS alive
+             FROM moz_cookies WHERE (${hostClause})`,
+        )
+        .get(...sessionNames, ...sessionNames, nowSec, ...hosts);
+      return {
+        total: Number(row?.total || 0),
+        session: Number(row?.session || 0),
+        alive: Number(row?.alive || 0),
+      };
+    } catch (_) {
+      /* 没有 expiry 列 → 退回只判存在性 */
+    }
+    try {
       // host / cookie 名都用参数传（不拼字符串）：同一个函数要服务多个平台
       const row = db
         .prepare(
@@ -148,7 +179,7 @@ export async function checkLogin(env, opts = {}) {
              FROM moz_cookies WHERE (${hostClause})`,
         )
         .get(...sessionNames, ...hosts);
-      return { total: Number(row?.total || 0), session: Number(row?.session || 0) };
+      return { total: Number(row?.total || 0), session: Number(row?.session || 0), alive: -1 };
     } catch (_) {
       return null;
     }
@@ -186,8 +217,13 @@ export async function checkLogin(env, opts = {}) {
       out.cookies = hit.total;
       out.session = hit.session;
       out.platform = usedPlatform;
-      out.state = out.session > 0 ? 'in' : 'out';
-      if (out.state === 'out') {
+      // 2026-12-28：session cookie 全过期 → 直接判「未登录」，不再说「已登录」。
+      // alive 查不出来（-1）时不参与判定，保持老口径。
+      const allExpired = hit.session > 0 && hit.alive === 0;
+      out.state = allExpired ? 'out' : (hit.session > 0 ? 'in' : 'out');
+      if (allExpired) {
+        out.note = `${hit.session} 个 session cookie 全部已过期（本地记录，需要重新登录）`;
+      } else if (out.state === 'out') {
         out.note = out.cookies
           ? `有 ${out.cookies} 条 ${usedLabel} cookie 但没有登录 session`
           : `没有任何 ${usedLabel} cookie`;
@@ -288,7 +324,10 @@ export function dropMissingAccounts(list, cfg) {
 
 /** 结果对象 → 一行说明 */
 export function describeLogin(one) {
-  if (one.state === 'in') return `${one.env} 已登录（${one.session} 个 session cookie）`;
+  // 2026-12-28：加「本地」两个字。这句只说「本地库里有 N 条 session cookie」，
+  // 不代表 TikTok 那边还认 —— TK23 那五个号就是本地四条齐全、页面是登录墙。
+  // 真判据只在打开页面那一刻（tk-warmup 的 probeLogin），预检不能替它下结论。
+  if (one.state === 'in') return `${one.env} 已登录（${one.session} 个 session cookie，本地预检）`;
   if (one.state === 'out') return `${one.env} 未登录（${one.note}）`;
   return `${one.env} 登录态未知（${one.note}）`;
 }

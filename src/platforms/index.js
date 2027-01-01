@@ -5,16 +5,38 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const configPath = path.join(__dirname, '..', '..', 'config', 'platforms.json');
 
+/**
+ * 2026-12-31 B 机装机首次暴露：打包后这里必然读不到 platforms.json。
+ *
+ * 打包后 `__dirname` 是 `.../resources/app.asar/src/platforms`（代码在 asar 里），
+ * `..\..\config` 落进 asar 内部 —— 而 `config/` 是 electron-builder.yml 的 extraResources
+ * 放到 `.../resources/app.asar.unpacked/config/` 的，两边对不上，ENOENT。
+ *
+ * 后果不是"少打一条日志"：内置 FALLBACK_CONFIG 只有 tiktok 一家、时长还是旧的 [40,60]
+ * （文件里是 [25,35]），另外 5 个平台（小红书/Instagram/YouTube/Facebook/X）在
+ * getAllPlatforms / getVideoPlatforms / getPostPlatforms 里直接消失。
+ * 所以按顺序试候选路径，第一个读得通的为准。
+ */
+const configCandidates = [
+  configPath,
+  path.join(__dirname.replace(/app\.asar(?!\.unpacked)/, 'app.asar.unpacked'), '..', '..', 'config', 'platforms.json'),
+  ...(process.resourcesPath ? [path.join(process.resourcesPath, 'app.asar.unpacked', 'config', 'platforms.json')] : []),
+];
+
 // 内置最小配置（文件损坏时回退）
 const FALLBACK_CONFIG = {
   tiktok: { name:'TikTok', video:{width:1080,height:1920,aspect:'9:16',duration:[40,60]}, post:{width:1080,height:1080,aspect:'1:1'}, subtitleLang:'cn+en', emoji:'🎵' }
 };
 
 let platformConfig;
-try {
-  platformConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-} catch (e) {
-  console.warn('⚠️ platforms.json 读取失败，使用内置配置:', e.message);
+for (const p of configCandidates) {
+  try {
+    platformConfig = JSON.parse(fs.readFileSync(p, 'utf-8'));
+    break;
+  } catch { /* 试下一个 */ }
+}
+if (!platformConfig) {
+  console.warn('⚠️ platforms.json 读取失败，使用内置配置:', `试过 ${configCandidates.join(' | ')}`);
   platformConfig = FALLBACK_CONFIG;
 }
 
