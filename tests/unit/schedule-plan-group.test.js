@@ -8,7 +8,9 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeGroupRows, groupAccountsText } from '../../electron/lib/schedule-plan-group.js';
+import {
+  mergeGroupRows, groupAccountsText, activeGroupSlots, groupSlotKey, upcomingRowFor,
+} from '../../electron/lib/schedule-plan-group.js';
 import { expandGroups } from '../../src/lazy-groups.js';
 
 const row = (over) => ({
@@ -189,4 +191,73 @@ test('老闹钟和组任务混在一张表里：只合并组任务，老闹钟�
   assert.equal(out.length, 2);
   assert.equal(out[0], legacy);
   assert.equal(out[1].groupBatch, 3);
+});
+
+/**
+ * 2027-01-01 老板截图：一个组显示 3 行。A 机 22:36 那一槽——
+ * TikTok 批在跑（今天）、同槽的 INS/YT 已经排队但 `at <= nowMin` 被判成「明天」，
+ * 合并键（gid|slotIdx|day）对不上就拆成两行，再加 loop 每小时一槽 → 3 行。
+ * 下面钉住新口径：同槽没跑完 = 今天。
+ */
+const jobsFrom = (groups, day = '2027-01-01') => expandGroups(groups, { day }).jobs;
+const slotOf = (key) => key;
+
+/** 复刻 main.js 的 upcoming 循环（只搬判据，不搬文案） */
+const upcomingRows = (jobs, { nowMin, runningJobId = null, runningAt = '', hasRecord = () => false }) => {
+  const active = activeGroupSlots(jobs, { runningJobId, runningAt, hasRecord });
+  return jobs.map((j) => upcomingRowFor({
+    base: {
+      id: j.id,
+      time: j.time,
+      group: { id: j._group.id, slotIdx: j._group.slotIdx, taskIdx: j._group.taskIdx },
+    },
+    at: Number(j.time.slice(0, 2)) * 60 + Number(j.time.slice(3)),
+    nowMin,
+    running: runningJobId != null ? j.id === runningJobId : (!!runningAt && runningAt === j.time),
+    runningAt,
+    slotActive: active.has(slotOf(groupSlotKey(j))),
+  }));
+};
+
+test('同槽一批在跑、兄弟批已到点 → 都算今天，合并回一行（A 机 3 行 bug）', () => {
+  const jobs = jobsFrom([groupWith(0, threeTasks)]);
+  const nowMin = 20 * 60 + 47;
+  const rows = upcomingRows(jobs, { nowMin, runningJobId: jobs[0].id, runningAt: '20:47:02' });
+  assert.deepEqual(rows.map((r) => r.day), ['今天', '今天', '今天'], '排队的兄弟批不许被写成明天');
+  assert.equal(rows.filter((r) => r.status === 'running').length, 1, '只有真在跑的那批算执行中');
+  assert.equal(mergeGroupRows(rows).length, 1, '一个槽 = 一行');
+  // 旧口径（不看 slotActive）会拆成两行 —— 这就是 bug 本身
+  const legacyRows = [rows[0], { ...rows[1], day: '明天' }, { ...rows[2], day: '明天' }];
+  assert.equal(mergeGroupRows(legacyRows).length, 2);
+});
+
+test('同槽三批全跑完 → 这一槽今天收工，下一次是明天', () => {
+  const jobs = jobsFrom([groupWith(0, threeTasks)]);
+  const done = new Set(jobs.map((j) => j.id));
+  const rows = upcomingRows(jobs, { nowMin: 20 * 60 + 50, hasRecord: (id) => done.has(id) });
+  assert.deepEqual(rows.map((r) => r.day), ['明天', '明天', '明天']);
+  assert.equal(rows[0].minsFromNow, 24 * 60 - (20 * 60 + 50) + (20 * 60 + 47));
+});
+
+test('同槽只跑完一批、另两批还在排队 → 仍算今天（跑到一半）', () => {
+  const jobs = jobsFrom([groupWith(0, threeTasks)]);
+  const rows = upcomingRows(jobs, { nowMin: 20 * 60 + 55, hasRecord: (id) => id === jobs[0].id });
+  assert.deepEqual(rows.map((r) => r.day), ['今天', '今天', '今天']);
+});
+
+test('老闹钟（无 _group）不参与槽判定，槽键为空', () => {
+  const jobs = jobsFrom([groupWith(0, threeTasks)]);
+  assert.equal(groupSlotKey({ id: 33, time: '20:47' }), '');
+  assert.equal(groupSlotKey(jobs[0]), `${jobs[0]._group.id}|${jobs[0]._group.slotIdx}`);
+  const active = activeGroupSlots([{ id: 33, time: '20:47', enabled: true }], { runningJobId: 33 });
+  assert.equal(active.size, 0);
+});
+
+test('点还没到 → 今天，剩余分钟数照算', () => {
+  const job = { id: 1, time: '21:30', _group: { id: 1, slotIdx: 0 } };
+  const r = upcomingRowFor({ base: { id: 1, time: '21:30' }, at: 21 * 60 + 30, nowMin: 21 * 60 });
+  assert.equal(r.day, '今天');
+  assert.equal(r.status, 'pending');
+  assert.equal(r.minsFromNow, 30);
+  assert.equal(groupSlotKey(job), '1|0');
 });

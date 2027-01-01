@@ -96,6 +96,10 @@
       <div class="rc-line">
         <span class="spin"></span>
         <b class="rc-title">{{ runProgress.current && runProgress.current.label ? runProgress.current.label : '批量任务进行中' }}</b>
+        <template v-if="warmupBatch">
+          <span class="rc-sep">·</span>
+          <span class="rc-who">正在养 {{ warmupBatch.account }}（{{ warmupBatch.index }}/{{ warmupBatch.total }} 号）</span>
+        </template>
         <span class="rc-sep">·</span>
         <span class="rc-pct">{{ runProgress.batch.percent }}%</span>
         <span class="rc-sep">·</span>
@@ -828,6 +832,14 @@ const ipProbeWhen = computed(() => (ipProbe.value?.at ? fmtStamp(ipProbe.value.a
 // 所以单独拉 schedule:progress —— 主进程读调度日志算好「第几个号 / 还要多久」。
 const runProgress = ref(null);
 let runProgressTimer = null;
+
+// 养号任务（2027-01-01）：运行卡要写清「正在养哪个号、第几个」。主进程给的 batch 带
+// kind:'warmup' 时才有账号字段；批量任务的 batch 没这个字段，照旧只显示百分比。
+const warmupBatch = computed(() => (
+  runProgress.value && runProgress.value.batch && runProgress.value.batch.kind === 'warmup'
+    ? runProgress.value.batch
+    : null
+));
 
 /** 秒 → 「3 分 18 秒」这种人话（老板看的是时间，不是秒数） */
 function fmtDur(sec) {
@@ -1847,6 +1859,7 @@ window.addEventListener('paste', onPaste);
 .rc-eta { font-weight: 600; color: var(--brand); white-space: nowrap; }
 .rc-pct { font-weight: 600; color: var(--brand); font-variant-numeric: tabular-nums; }
 .rc-dim { color: var(--text-3); white-space: nowrap; }
+.rc-who { color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .rc-sep { color: var(--text-3); }
 /* 自己撑开：.x-spacer 只在 .x-head / .x-card-head 下有 flex:1，这张卡两个都不是 */
 .rc-grow { flex: 1; }

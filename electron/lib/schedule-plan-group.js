@@ -139,3 +139,76 @@ export function mergeGroupRows(rows) {
   }
   return out;
 }
+
+/**
+ * 今天还有哪几个组槽「正在推进」（2027-01-01 加：同槽 3 批被拆成 3 行的根因）。
+ *
+ * 背景（A 机 2027-01-01 22:43 截图，组 1「养号 0101」22:36 那一槽）：
+ *   · TikTok 批在跑 → 一行「今天 22:36 · 1/3 批」；
+ *   · 同槽的 Instagram / YouTube 批已经排在队列里了，但 `at <= nowMin` 且不在跑 →
+ *     被判成「明天 22:36」→ 和 running 行 day 不同、合并键（gid|slotIdx|day）对不上 →
+ *     同一槽被拆成「今天 1/3 批」+「明天 2/3 批」两行；
+ *   · 再加 loop 每小时一槽的第二槽 → 一共 3 行，看着像发了 3 个任务。
+ *
+ * 这里一次算清「这个组槽今天是不是还在进行」：
+ *   · 槽里有一批正在跑 → 算；
+ *   · 槽里今天已有批跑完、又有批没跑（队列里/间隙里）→ 算；
+ *   · 全部批都已有今天的记录 → 这槽今天收工了，下一趟是明天 → 不算；
+ *   · 一批都没跑过、点也过了 → 今天没跑 → 不算（维持原口径）。
+ * 只影响首页任务表的展示口径（今天/明天），不碰调度器的触发与去重。
+ *
+ * @param {Array} jobs expandGroups() 展开后的普通 job（带 _group）
+ * @param {{runningJobId?: number|null, runningAt?: string, hasRecord?: (id:number)=>boolean}} ctx
+ * @returns {Set<string>} 槽键 `${gid}|${slotIdx}`
+ */
+export function activeGroupSlots(jobs, ctx = {}) {
+  const runningJobId = ctx && ctx.runningJobId != null ? ctx.runningJobId : null;
+  const runningAt = String((ctx && ctx.runningAt) || '');
+  const hasRecord = typeof (ctx && ctx.hasRecord) === 'function' ? ctx.hasRecord : () => false;
+  const total = new Map();
+  const recd = new Map();
+  const running = new Set();
+  for (const j of Array.isArray(jobs) ? jobs : []) {
+    if (!j || !/^\d{1,2}:\d{2}$/.test(String(j.time || ''))) continue;
+    if (j.enabled === false) continue;
+    const key = groupSlotKey(j);
+    if (!key) continue;
+    total.set(key, (total.get(key) || 0) + 1);
+    const id = Number(j.id) || 0;
+    const isRunning = runningJobId != null ? id === runningJobId : (!!runningAt && String(j.time) === runningAt);
+    if (isRunning) running.add(key);
+    if (hasRecord(id)) recd.set(key, (recd.get(key) || 0) + 1);
+  }
+  const active = new Set();
+  for (const [key, n] of total) {
+    if (running.has(key)) {
+      active.add(key);
+      continue;
+    }
+    const done = recd.get(key) || 0;
+    if (done > 0 && done < n) active.add(key);
+  }
+  return active;
+}
+
+/** 组的槽键：老闹钟（无 _group）返回空串 */
+export function groupSlotKey(job) {
+  const g = job && job._group;
+  const gid = Math.round(Number(g && g.id) || 0);
+  if (!gid) return '';
+  const slotIdx = Math.round(Number(g && g.slotIdx) || 0);
+  return `${gid}|${slotIdx}`;
+}
+
+/**
+ * 「接下来」那一行到底是今天还是明天（原 main.js schedule:plan 里的四分支，抽出来测）。
+ *
+ * 顺序：在跑 → 今天（running）；点还没到 → 今天（pending）；同槽还在推进（slotActive，见上）
+ * → 今天（pending，分钟数归零：它就在队列里）；否则 → 明天同一时刻。
+ */
+export function upcomingRowFor({ base, at, nowMin, running = false, runningAt = '', slotActive = false }) {
+  if (running) return { ...base, day: '今天', status: 'running', minsFromNow: 0, startedAt: runningAt };
+  if (at > nowMin) return { ...base, day: '今天', status: 'pending', minsFromNow: at - nowMin };
+  if (slotActive) return { ...base, day: '今天', status: 'pending', minsFromNow: 0 };
+  return { ...base, day: '明天', status: 'pending', minsFromNow: 24 * 60 - nowMin + at };
+}

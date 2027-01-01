@@ -39,7 +39,8 @@ import { createAccountCollector } from '../src/run-accounts.js';
 import { detectInterruptedRun, buildInterruptLine } from './lib/interrupted-run.js';
 // 同一任务「连续失败几轮」（纯函数 + 单测 run-streak.test.js）：首页任务表打标 + 页首降级
 import { computeRunStreaks, buildStreakView } from './lib/run-streak.js';
-import { mergeGroupRows } from './lib/schedule-plan-group.js';
+import { mergeGroupRows, activeGroupSlots, upcomingRowFor } from './lib/schedule-plan-group.js';
+import { parseWarmupProgress } from './lib/warmup-progress.js';
 // 待发队列按"真有账号的平台"过滤（纯函数 + 单测 publish-queue.test.js）
 import { resolveQueuePlatforms } from './lib/publish-queue.js';
 // 平台 → 养号脚本 的唯一映射（助手 run_warmup 用，和定时任务同一份；单测 warmup-scripts.test.js）
@@ -3128,6 +3129,10 @@ B. 方法段落 = 【怎么说】【绝对不许】【风格】【规格】
       runningJobId = matchRunningJobId({ at: runningAt, label: runningLabel }, jobs);
     }
 
+    // 2027-01-01：同槽里已经到点、还没轮到的批仍算「今天」——不然 running 批在「今天」、
+    // 排队的兄弟批在「明天」，合并键里的 day 对不上，一个槽被拆成两行（A 机 22:43 截图）。
+    const activeSlots = activeGroupSlots(jobs, { runningJobId, runningAt, hasRecord: (id) => byJob.has(id) });
+
     for (const j of Array.isArray(jobs) ? jobs : []) {
       if (!j || !/^\d{1,2}:\d{2}$/.test(str(j.time))) continue;
       if (j.enabled === false) continue;
@@ -3230,14 +3235,11 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
       const running = runningJobId != null
         ? base.id === runningJobId
         : (!!runningAt && runningAt === base.time);
-      if (running) {
-        out.upcoming.push({ ...base, day: '今天', status: 'running', minsFromNow: 0, startedAt: runningAt });
-      } else if (at > nowMin) {
-        out.upcoming.push({ ...base, day: '今天', status: 'pending', minsFromNow: at - nowMin });
-      } else {
-        // 今天的点已过（或正好到点）→ 下一次在明天同一时刻
-        out.upcoming.push({ ...base, day: '明天', status: 'pending', minsFromNow: 24 * 60 - nowMin + at });
-      }
+      const slotKey = base.group ? `${base.group.id}|${base.group.slotIdx}` : '';
+      // 在跑 → 今天；点还没到 → 今天；同槽还在推进（排在中途/间隙）→ 今天；否则 → 明天同一时刻
+      out.upcoming.push(upcomingRowFor({
+        base, at, nowMin, running, runningAt, slotActive: !!slotKey && activeSlots.has(slotKey),
+      }));
     }
 
     // 先把同一个组同一个槽的多平台批次合成一行，再排序（合并行的时间与原批次一致，不影响顺序）
@@ -3739,24 +3741,27 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
 
     // ① 读调度器日志尾部
     const logFile = path.join(DATA_DIR, 'logs', `scheduler-${today}.log`);
-    let lines = [];
-    try {
-      if (fs.existsSync(logFile)) {
+    // 只读尾部 400KB：界面每 6 秒刷一次，整份日志读不起（A 机一天 550KB+，长轮次能到 MB 级）。
+    // 养号要靠本轮起跑行和「账号 N 个（串行…」那行，窗口不够时由 ②.6 用大窗补读一次。
+    const readLogTail = (bytes) => {
+      try {
+        if (!fs.existsSync(logFile)) return [];
         const st = fs.statSync(logFile);
-        const start = Math.max(0, st.size - 400 * 1024);
+        const start = Math.max(0, st.size - bytes);
         const fd = fs.openSync(logFile, 'r');
         const buf = Buffer.alloc(st.size - start);
         fs.readSync(fd, buf, 0, buf.length, start);
         fs.closeSync(fd);
-        lines = buf
+        return buf
           .toString('utf8')
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean);
+      } catch (_) {
+        return [];
       }
-    } catch (_) {
-      /* 日志读不到不影响其它信息 */
-    }
+    };
+    const lines = readLogTail(400 * 1024);
     out.tail = lines.slice(-12);
 
     const START_RE = /🚀\s*(.+?)\s*任务开始/;
@@ -3888,6 +3893,52 @@ return '每号随机 ' + lo + '~' + hi + ' 分钟';
       }
     } catch (_) {
       /* 批次信息算不出来不影响其它进度 */
+    }
+
+    // ②.6 养号逐号进度（2027-01-01 加：老板「看不到当前执行哪个账号」）
+    //
+    // 养号不走批量那条路：日志里没有 `批量 · 账号 05（5/11）`，只有
+    //   `🏃 TK01 开始养号（9 分钟…）`、`▶️ 第 21 条 …（还剩约 2 分钟）`
+    // 所以 ②.5 对养号永远算不出东西，运行卡也就不显示。这里补上，并且**覆盖** ②.5 可能
+    // 捡到的旧批量信息（同一天早先跑过批量任务时，日志尾部还留着那些行）。
+    try {
+      const warmHint = (ls) => ls.some((l) => /🏃 .*开始养号|──── .*养号 \d+ 分钟/.test(l));
+      let wp = parseWarmupProgress(lines, Date.now());
+      // 10 小时的长轮里，本轮「账号 N 个（串行…」早被 400KB 窗口挤出去了 → 扫不到就补读大窗
+      if (!wp && warmHint(lines)) {
+        wp = parseWarmupProgress(readLogTail(8 * 1024 * 1024), Date.now());
+      }
+      if (wp) {
+        /**
+         * 养号轮里单个号失败会打 `❌ TK05 养号失败：…`，而上面 ① 的 END_RE 认「❌ … 失败」
+         * —— 一个号挂掉就会把整轮的 active 判成 false，运行卡当场消失。所以这里按养号自己的
+         * 证据把 active 补回来：当前号还在跑、没被停、日志 5 分钟内还在写。
+         */
+        const fresh = wp.lastAtMs > 0 && Date.now() - wp.lastAtMs < 5 * 60 * 1000;
+        /**
+         * 单号跑完/失败到下一条 `🏃 下一号 开始养号` 之间要歇 45~120 秒（`节奏：号之间歇 …`），
+         * 这段时间 `curFinished=true` —— 只认 !curFinished 会让运行卡闪没一下（复审 S2）。
+         * 所以「后面还有号没跑」时也把卡片留着，3 分钟（> 最长间歇 120s）内仍算在跑。
+         */
+        const gapOk =
+          wp.curFinished &&
+          wp.index < wp.total &&
+          wp.lastAtMs > 0 &&
+          Date.now() - wp.lastAtMs < 3 * 60 * 1000;
+        if ((!wp.curFinished || gapOk) && !wp.stopped && fresh) {
+          if (!out.active) {
+            out.active = true;
+            out.current = {
+              label: wp.label || '养号任务',
+              startedAt: wp.startedAt || '',
+              elapsedSec: wp.elapsedSec,
+            };
+          }
+          out.batch = { ...wp, kind: 'warmup', medSec: wp.perAccountSec };
+        }
+      }
+    } catch (_) {
+      /* 解析失败就当没这回事，不影响批量进度 */
     }
 
     // ③ 接下来的闹钟（按距现在多久排序）
